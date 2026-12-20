@@ -1,0 +1,101 @@
+# LanMac Pro
+
+超轻量、零第三方运行时依赖的 **跨平台（Windows ↔ macOS）全向多机远程监控墙 & 低延迟硬件编解码远程控制软件**。  
+Ultra-lightweight, native **Windows ↔ macOS** all-in-one multi-device surveillance video wall & low-latency hardware-accelerated remote desktop controller.
+
+---
+
+## 核心特性 (Highlights)
+
+- **全向四通 · 单程序二合一**：一台电脑只需运行 **1 个程序**，自动同时具备「主控监控墙」与「后台被控待机」能力，完整支持 `Win ↔ Win`、`Win ↔ Mac`、`Mac ↔ Win`、`Mac ↔ Mac`。
+- **多独立大屏并发操控**：支持在 2×2 / 3×3 监控墙中同时双击弹出 **多个独立大屏窗口**（可拖到不同显示器、各自独立全屏/切画质/切多屏）；点击大屏 `×` 或 `⊞ 缩回宫格` 仅将该台设备无损缩回监控墙，不中断连接也不暂停其他大屏。
+- **极致低功耗硬件管线**：
+  - **Windows**：纯原生 Win32 + Direct3D 11 + Media Foundation DXVA 硬解 + Intel QuickSync / NVENC / AMF 硬编 + DXGI Desktop Duplication，待机内存仅 **~12 MB**、空闲 **0% GPU**。
+  - **macOS**：纯原生 Swift + AppKit + ScreenCaptureKit + VideoToolbox 硬件编解码 + `AVSampleBufferDisplayLayer` 零拷贝渲染。
+- **桌面独立应用，无黑框终端**：
+  - **Windows**：支持编译为真正单文件独立 `LanMacPro.exe`（内置高分图标 + 内置 EasyTier 组件 + Win32 Job Object 自动清理子进程，无 `.cmd`、无 `.ico`、无残留）。
+  - **macOS**：一键打包生成桌面原生 `LanMac Pro.app`（带 `AppIcon.icns` 与内置 EasyTier 生命周期管理）。
+- **局域网 + 公网穿透（兼容增强模式 VPN）**：局域网支持多网卡定向广播自动发现；可选配置私有 EasyTier 加密组网（AES-256-GCM + `no_tun` + `use_smoltcp` + 本地 SOCKS5 网关），在增强模式 VPN 环境下依然毫秒级直连。
+- **防死机与安全机制**：
+  - 每台设备首次运行自动生成独立 8 位安全密码（PIN），支持 DPAPI / Keychain 级本机信任记忆，修改密码立即踢掉旧会话。
+  - 4 层防双向互控死机保护（互控拦截 + 非阻塞发送队列 + 合成输入回环熔断 + 断连自动释放修饰键/鼠标按键）。
+  - 全屏模式带顶部自动隐藏科技风悬浮退出条（`⤢ 退出全屏` / `⊞ 缩回宫格` / `📌 固定`）与全局热键。
+
+---
+
+## 项目结构 (Repository Structure)
+
+```text
+LanMac-Pro/
+├── src/
+│   ├── windows/
+│   │   ├── LanMacClient.cs        # Windows 原生 Win32/D3D11/DXVA 监控墙、多独立大屏与嵌入式 EasyTier 管理
+│   │   └── WinHostEngine.cs       # Windows 原生 DXGI 抓屏 + QuickSync/NVENC/AMF H.264 硬件编码被控引擎
+│   └── macos/
+│       ├── LanDeskMac.swift       # macOS 原生 AppKit/ScreenCaptureKit/VideoToolbox 二合一程序
+│       ├── build_mac_app.command  # 一键编译并打包桌面 ~/Desktop/LanMac Pro.app
+│       └── start_mac_lan.command  # macOS 纯局域网模式启动脚本
+├── assets/
+│   ├── LanMac.ico                 # Windows 4 分辨率高分图标 (256/48/32/16)
+│   └── LanMac.png                 # macOS AppIcon 源文件 (512x512)
+├── build_windows.ps1              # Windows 一键编译脚本（支持单文件封装 EasyTier 与私有 mesh.conf）
+├── mesh.example.conf              # 公网加密组网配置模板（复制为 mesh.conf 使用，已被 .gitignore 忽略）
+└── LICENSE
+```
+
+---
+
+## 快速构建与运行 (Build & Run)
+
+### 1. 配置公网私有组网（可选，纯局域网可跳过）
+如需跨公网/跨 VPN 自动发现并加密直连多台电脑，请复制模板并填入你自己的随机网络名与密钥：
+
+```bash
+cp mesh.example.conf mesh.conf
+# 编辑 mesh.conf，设置自定义的 network_name 和 network_secret（所有设备填写一致即可）
+```
+> **安全提示**：`mesh.conf` 已写入 `.gitignore`，切勿将你自己的私钥提交到公开仓库。也可以直接通过环境变量 `LANMAC_MESH_NAME` / `LANMAC_MESH_SECRET` 传入。
+
+### 2. Windows 构建（无需安装 Visual Studio）
+使用 Windows 自带 .NET Framework 4.x `csc.exe`，在 PowerShell 中执行：
+
+```powershell
+# 纯局域网 / 外置 mesh.conf 快速构建（约 150 KB 极简版）：
+.\build_windows.ps1
+
+# 完整单文件独立版（自动下载官方 EasyTier v2.6.4 并内嵌进单个 LanMacPro.exe，如本地存在 mesh.conf 也会一并封装）：
+.\build_windows.ps1 -BundleEasyTier
+```
+生成的可执行文件位于 `dist\LanMacPro.exe`，直接复制到桌面双击即可运行。
+
+### 3. macOS 构建（需要 Xcode Command Line Tools）
+在 Mac 上双击或在终端执行：
+
+```bash
+chmod +x src/macos/build_mac_app.command src/macos/start_mac_lan.command
+./src/macos/build_mac_app.command
+```
+脚本会自动编译 `LanDeskMac.swift`、下载对应架构（Apple Silicon / Intel）的官方 EasyTier、生成图标并在桌面创建 **`~/Desktop/LanMac Pro.app`**，以后直接双击图标启动即可。
+
+> 首次在 macOS 上允许被其他电脑控制时，请在「系统设置 → 隐私与安全性」中授予 `LanMac Pro` **屏幕录制** 与 **辅助功能** 权限。
+
+---
+
+## 常用快捷键 (Shortcuts)
+
+| 功能 | Windows | macOS |
+|---|---|---|
+| 切换全屏 / 退出全屏 | `Ctrl+Alt+F`（监控墙支持 `Esc` / `F11`） | `⌃⌥F` / `⌃⌥Esc` |
+| 将当前大屏缩回监控宫格 | `Ctrl+Alt+G`（或点大屏 `×`） | `⌃⌥G`（或点大屏 `×`） |
+| 切换画质（自动 / 1920 / 1600 / 1280） | `Ctrl+Alt+0` ~ `3` | `⌃⌥0` ~ `3` |
+| 切换远端下一块物理显示器 | `Ctrl+Alt+M` | `⌃⌥M` |
+| 切换远端虚拟桌面（上/下） | `Ctrl+Alt+[` / `Ctrl+Alt+]` | `⌃⌥[` / `⌃⌥]` |
+| 切换远端输入法 | `Ctrl+Alt+Space` | `⌃⌥Space` |
+| 强制刷新关键帧 | `Ctrl+Alt+R` | `⌃⌥R` |
+| 一键复制本机密码 (PIN) | 右键顶栏 `PIN` 胶囊 | 点击顶栏 `PIN` → 复制密码 |
+
+---
+
+## License
+
+MIT License

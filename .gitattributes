@@ -1,0 +1,7 @@
+* text=auto
+*.command text eol=lf
+*.sh text eol=lf
+*.swift text eol=lf
+*.ps1 text eol=crlf
+*.ico binary
+*.png binary

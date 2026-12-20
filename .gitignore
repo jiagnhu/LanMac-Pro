@@ -1,0 +1,22 @@
+# Local private mesh credentials (NEVER commit!)
+mesh.conf
+wan_secret.txt
+*.toml
+
+# Build outputs & bundled third-party binaries
+dist/
+build/
+easytier/
+easytier_bundle.gz
+*.exe
+*.dll
+*.sys
+*.zip
+*.app/
+
+# OS & editor files
+.DS_Store
+Thumbs.db
+*.user
+*.suo
+.vs/

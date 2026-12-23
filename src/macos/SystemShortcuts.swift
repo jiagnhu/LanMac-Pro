@@ -2,7 +2,7 @@ import CoreGraphics
 import Darwin
 
 // macOS handles shortcuts such as Mission Control and switching desktops before any
-// app sees them. While a remote screen fills this Mac, they are meant for that screen.
+// app sees them. While a remote screen has the keyboard, they are meant for that screen.
 //
 // This is the switch virtual machine apps use. Unlike an event tap it needs no
 // permission and keeps working during secure keyboard input. It is a private call, so

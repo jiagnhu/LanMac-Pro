@@ -2871,7 +2871,6 @@ final class PopoutBigScreenController: NSObject, NSWindowDelegate {
     var actBtn: TechPillButton!
     var fullBtn: TechPillButton!
     var isFullscreen = false
-    private(set) var fillsScreen = false // Turns false as soon as full screen starts to close.
     var closingProgrammatically = false
 
     init(session: RemoteTileSession, controller: UnifiedAppController, cascadeIdx: Int) {
@@ -3158,21 +3157,14 @@ final class PopoutBigScreenController: NSObject, NSWindowDelegate {
         controller?.applyAutoPausePolicy(for: s)
     }
     func windowDidEnterFullScreen(_ notification: Notification) {
-        isFullscreen = true; fillsScreen = true; fsExpanded = true; fullBtn.title = "⤢ 退出全屏"
+        isFullscreen = true; fsExpanded = true; fullBtn.title = "⤢ 退出全屏"
         rootView.needsLayout = true; layoutContent()
         if !fsPinned { scheduleFsCollapse(delay: 3.5) }
-        controller?.updateSystemShortcuts()
-    }
-    func windowWillExitFullScreen(_ notification: Notification) {
-        fillsScreen = false
-        controller?.updateSystemShortcuts()
     }
     func windowDidExitFullScreen(_ notification: Notification) {
-        fillsScreen = false
         fsCollapseTimer?.invalidate(); fsCollapseTimer = nil
         isFullscreen = false; fullBtn.title = "⛶ 全屏"
         rootView.needsLayout = true; layoutContent()
-        controller?.updateSystemShortcuts()
     }
 }
 
@@ -3498,12 +3490,12 @@ final class UnifiedAppController: NSObject, NSApplicationDelegate, NSWindowDeleg
 
     func applicationDidBecomeActive(_ notification: Notification) { updateSystemShortcuts() }
     func applicationDidResignActive(_ notification: Notification) { systemShortcuts.forward(false) }
-    // Only while a connected remote screen fills this Mac and has the keyboard.
+    // Only while the big window of a connected remote screen has the keyboard.
     func updateSystemShortcuts() {
         let tile = focusedPopoutTile
         systemShortcuts.forward(forwardShortcuts && NSApp.isActive && !hostServer.isBeingControlled
             && tile?.connected == true && tile?.hostControl?.inputAllowed != false
-            && tile?.popoutController?.fillsScreen == true && tile?.popoutController?.window.isOnActiveSpace == true)
+            && tile?.popoutController?.window.isKeyWindow == true && tile?.popoutController?.window.isOnActiveSpace == true)
     }
     func applicationWillTerminate(_ notification: Notification) {
         systemShortcuts.forward(false)
@@ -4641,7 +4633,7 @@ final class UnifiedAppController: NSObject, NSApplicationDelegate, NSWindowDeleg
         menu.addItem(.separator()); menu.addItem(i5); menu.addItem(i6)
         let overview = menu.addItem(withTitle: "↑ 任务视图 / 调度中心", action: #selector(menuTaskView(_:)), keyEquivalent: "")
         overview.target = self; overview.representedObject = tile
-        let keys = menu.addItem(withTitle: "全屏时系统快捷键发给远端", action: #selector(menuToggleShortcuts(_:)), keyEquivalent: "")
+        let keys = menu.addItem(withTitle: "操作远端时，系统快捷键发给远端", action: #selector(menuToggleShortcuts(_:)), keyEquivalent: "")
         keys.target = self; keys.state = forwardShortcuts ? .on : .off
         menu.addItem(.separator()); menu.addItem(i7); menu.addItem(i8)
         menu.popUp(positioning: nil, at: NSPoint(x: 0, y: -4), in: sender)

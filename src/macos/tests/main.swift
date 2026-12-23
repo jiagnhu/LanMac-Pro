@@ -1,0 +1,321 @@
+import Foundation
+
+var checks = 0
+func check(_ pass: Bool, _ name: String) {
+    guard pass else { fatalError("FAIL \(name)") }
+    checks += 1
+}
+let fallback = DisplayCandidate(id: 8, vendor: 0x756e6b6e, model: 0x76697274, builtIn: false)
+let external = DisplayCandidate(id: 6, vendor: 0x410, model: 1234, builtIn: false)
+let internalLCD = DisplayCandidate(id: 1, vendor: 0x756e6b6e, model: 0, builtIn: true)
+let virtual = DisplayCandidate(id: 9, vendor: 0x4c4d, model: 0x1080, builtIn: false)
+check(DisplayMode.automatic.wantsVirtual([]), "empty list")
+check(DisplayMode.automatic.wantsVirtual([fallback]), "headless placeholder")
+check(DisplayMode.automatic.wantsVirtual([DisplayCandidate(id: 5, vendor: 0, model: 0, builtIn: false)]), "zero identifiers")
+check(!DisplayMode.automatic.wantsVirtual([internalLCD]), "built-in LCD")
+check(!DisplayMode.automatic.wantsVirtual([fallback, external]), "external monitor")
+check(DisplayMode.virtual.wantsVirtual([external]), "forced mode")
+check(!DisplayMode.system.wantsVirtual([]), "system only")
+check(preferredID([fallback, external], main: 8, virtual: nil) == 6, "prefer real screen")
+check(preferredID([internalLCD, external], main: 6, virtual: nil) == 6, "prefer main display")
+check(preferredID([fallback, external, virtual], main: 6, virtual: 9) == 9, "new ID takes priority")
+check(preferredID([external], main: 6, virtual: 9) == nil, "wait for exact ID")
+check(preferredID([fallback], main: 8, virtual: nil) == 8, "keep system fallback if unavailable")
+var w = CaptureWatchdog()
+w.arm(0)
+check(w.poll(2.9) == nil, "startup grace")
+check(w.poll(3.1) == .noFirstFrame, "no initial frame")
+w.arm(4)
+w.frame(4.1)
+check(w.poll(500) == nil, "idle desktop")
+w.input(500)
+check(w.poll(500.1) == nil && w.poll(503) == nil, "isolated input")
+for i in 1...8 { w.input(504 + Double(i) / 4) }
+check(w.poll(506) == .frozen, "drag on frozen desktop")
+w.arm(507)
+w.frame(507.1)
+for i in 1...8 { w.input(510 + Double(i) / 4) }
+w.frame(512)
+check(w.poll(512) == nil, "fresh video clears stale inputs")
+w.failed()
+check(w.poll(520, blocked: true) == nil, "paused, switching or congested")
+check(w.poll(520) == .stopped, "stream failure")
+var retry = CaptureWatchdog()
+retry.arm(0)
+retry.failed()
+check(retry.poll(1) == .stopped, "first restart")
+retry.arm(1)
+retry.frame(1.1)
+retry.failed()
+check(retry.poll(1.2) == nil, "no loop on single frame then stop")
+check(retry.poll(4) == .stopped, "second restart")
+retry.arm(4)
+retry.failed()
+check(retry.poll(6) == nil && retry.poll(9) == .stopped, "increasing backoff")
+retry.arm(9)
+retry.failed()
+check(retry.poll(13) == nil, "grace for final restart")
+check(retry.poll(50) == .giveUp, "bounded retries end a dead session")
+retry.frame(51)
+retry.frame(52)
+retry.frame(57)
+retry.failed()
+check(retry.poll(59) == .stopped, "healthy video restores budget")
+
+var pause = CaptureWatchdog()
+pause.arm(0)
+pause.frame(0.5)
+pause.arm(120)
+check(pause.poll(121) == nil && pause.poll(123.1) == .noFirstFrame, "resume waits for fresh video")
+var stale = CaptureWatchdog()
+stale.arm(0)
+stale.frame(1)
+stale.input(5)
+stale.input(6)
+check(stale.poll(6, inputAllowed: false) == nil, "untrusted input does not cause a restart")
+check(stale.poll(6) == .frozen, "trusted input on stale frame")
+check(nextDisplayIndex([8, 9], oldID: 8, oldVirtual: nil, virtual: 9, requested: nil) == 1, "switch off placeholder")
+check(nextDisplayIndex([9, 1], oldID: 1, oldVirtual: 9, virtual: 9, requested: nil) == 1, "preserve explicitly selected physical screen")
+check(nextDisplayIndex([9, 1], oldID: 9, oldVirtual: 9, virtual: 9, requested: 3) == 1, "manual display cycling")
+check(nextDisplayIndex([9], oldID: 1, oldVirtual: nil, virtual: 9, requested: nil) == 0, "monitor unplugged")
+
+let status = HostControlStatus(canPost: true, accessibility: true, virtual: true, main: false, clicks: 300)
+check(HostControlStatus(payload: status.payload) == status, "status roundtrip with click count and display")
+check(status.inputAllowed && status.extended, "input permission and secondary display")
+check(HostControlStatus(payload: Data()) == nil, "invalid status")
+check(HostControlStatus(payload: Data([2, 3, 0, 0])) == nil, "unknown status version")
+for hasAX in [true, false] {
+    let ro = HostControlStatus(canPost: false, accessibility: hasAX, virtual: false, main: true, clicks: 0)
+    check(!ro.inputAllowed && !ro.extended, "missing event posting permission")
+}
+let normalized = HostControlStatus(canPost: true, accessibility: false, virtual: false, main: true, clicks: .max)
+check(HostControlStatus(payload: normalized.payload) == normalized, "maximum click counter")
+
+let sharpHost = HostControlStatus(canPost: true, accessibility: true, virtual: false, main: true, clicks: 7, sharp: true)
+check(HostControlStatus(payload: sharpHost.payload) == sharpHost, "host offers levels above 1920")
+check(HostControlStatus(payload: Data([1, 11, 0, 7]))?.sharp == false, "older hosts do not")
+
+let wide = CGRect(x: 0, y: 0, width: 2560, height: 1440)
+func size(_ tier: UInt8, _ native: Int, _ b: CGRect = wide) -> [Int] { let r = computeHostStreamSize(bounds: b, nativeWidth: native, tier: tier); return [r.0, r.1] }
+check(size(1, 2560) == [1920, 1080] && size(4, 2560) == [480, 270], "existing levels unchanged")
+check(size(5, 2560) == [2560, 1440] && size(6, 2560) == [2560, 1440], "2560 monitor")
+check(size(5, 5120) == [2560, 1440] && size(6, 5120) == [3840, 2160], "4K monitor in Retina mode")
+check(size(6, 1920) == [1920, 1080] && size(5, 1440) == [1920, 1080], "small monitors are not enlarged past 1920")
+check(size(6, 3840, CGRect(x: 0, y: 0, width: 1920, height: 1200)) == [3686, 2304], "encoder height limit")
+let portrait = CGRect(x: 0, y: 0, width: 1080, height: 1920)
+check(size(6, 1080, portrait) == [1080, 1920] && size(5, 1080, portrait) == [1080, 1920], "portrait monitors are not enlarged")
+check(hostTierBitrate(tier: 1, isWan: false) == 9_000_000 && hostTierBitrate(tier: 3, isWan: true) == 1_100_000 && hostTierBitrate(tier: 4, isWan: false, fast: true) == 220_000, "existing bitrates unchanged")
+for (fast, wan) in [(true, false), (false, false), (false, true)] {
+    let rates = [6, 5, 1, 2, 3, 4].map { hostTierBitrate(tier: $0, isWan: wan, fast: fast) }
+    check(rates == rates.sorted(by: >), "bitrate follows the level")
+}
+check(hostTierBitrate(tier: 6, isWan: true) <= 4_500_000, "relay keeps its encoder settings")
+check(automaticStart(fast: true) == 5 && automaticStart(fast: false) == 1, "automatic start")
+check(automaticStep(from: 5, down: true, fast: true) == 1 && automaticStep(from: 1, down: false, fast: true) == 5, "cable steps through 2560")
+check(automaticStep(from: 1, down: false, fast: false) == nil && automaticStep(from: 3, down: true, fast: false) == nil && automaticStep(from: 4, down: true, fast: true) == nil, "automatic limits")
+check(Set(qualityChoices.map(\.tier)) == [0, 1, 2, 3, 5, 6], "every level has a menu entry")
+func delivered(_ hz: Double, _ rate: Int) -> Double { let i = eagerCaptureInterval(refresh: hz, rate: rate), p = 1 / (hz > 0 ? hz : 60); return 1 / ((i / p).rounded(.up) * p) }
+check(abs(delivered(60, 60) - 60) < 0.1 && abs(delivered(0, 60) - 60) < 0.1 && abs(delivered(120, 60) - 60) < 0.1 && abs(delivered(60, 30) - 30) < 0.1, "capture rate matches common displays")
+check([75.0, 100, 144, 165, 240].allSatisfy { (48...83).contains(delivered($0, 60)) }, "capture rate stays near 60 on other displays")
+check(controlPermissionName(OperatingSystemVersion(majorVersion: 27, minorVersion: 3, patchVersion: 0)) == "系统与 App 保护覆盖"
+    && controlPermissionName(OperatingSystemVersion(majorVersion: 27, minorVersion: 2, patchVersion: 1)) == "设备控制和数据访问"
+    && controlPermissionName(OperatingSystemVersion(majorVersion: 15, minorVersion: 6, patchVersion: 0)) == "辅助功能", "permission name")
+
+var link = VideoFlowControl()
+check(link.canEncode(encoding: 0, sending: 0, now: 0), "empty connection")
+check(!link.canEncode(encoding: 1, sending: 1, now: 0), "bound local encoder plus writes")
+for n in 0..<30 { link.queued(at: Double(n) / 60) }
+check(link.canEncode(encoding: 0, sending: 0, now: 1), "non-ACK clients remain usable")
+check(!link.acknowledge(31, at: 1), "reject future ACK")
+check(link.acknowledge(30, at: 1), "late ACK support")
+check(!link.acknowledge(29, at: 1), "reject stale ACK")
+check(!link.acknowledge(30, at: 1), "ignore repeated ACK")
+check(link.outstanding == 0, "ACK drains pending frames")
+var wifi = VideoFlowControl()
+wifi.enableFeedback()
+for n in 0..<3 { wifi.queued(at: Double(n) / 60) }
+check(!wifi.canEncode(encoding: 0, sending: 0, now: 0.08), "LAN limits unacknowledged frames")
+check(wifi.acknowledge(1, at: 0.09), "first ACK")
+check(wifi.canEncode(encoding: 0, sending: 0, now: 0.09), "resume immediately")
+check(wifi.outstanding == 2 && wifi.window <= 6, "ACK count and bounded window")
+check(wifi.acknowledge(3, at: 0.15) && wifi.outstanding == 0, "cumulative ACK")
+check(abs((wifi.lastAckMs ?? 0) - 116.67) < 0.1, "timed ACK")
+var rollover = VideoFlowControl(sequence: UInt32.max - 1)
+rollover.enableFeedback()
+rollover.queued(at: 2)
+rollover.queued(at: 2.01)
+check(rollover.acknowledge(0, at: 2.02) && rollover.outstanding == 0, "32-bit wrap")
+check(!rollover.acknowledge(UInt32.max, at: 2.03), "ignore stale wrapped ACK")
+var jam = VideoFlowControl()
+jam.enableFeedback()
+for n in 0..<600 {
+    let now = Double(n) / 60
+    if jam.canEncode(encoding: 0, sending: 0, now: now) { jam.queued(at: now) }
+}
+check(jam.outstanding <= 8 && jam.outstanding >= 3, "long stall remains bounded")
+var bitrate = VideoRateController()
+let top: Int32 = 9_000_000
+var rate = top
+for _ in 0..<3 {
+    rate = bitrate.adapt(current: rate, ceiling: top, floor: 1_100_000,
+                         latencyMs: 290, blockedMs: 30, replaced: 8, sent: 5)
+}
+check(rate < top / 2, "sustained RTT congestion cuts bitrate")
+let reduced = rate
+for _ in 0..<8 {
+    rate = bitrate.adapt(current: rate, ceiling: top, floor: 1_100_000,
+                         latencyMs: nil, blockedMs: 0, replaced: 0, sent: 0)
+}
+check(reduced == rate, "idle does not raise bitrate")
+for _ in 0..<3 {
+    rate = bitrate.adapt(current: rate, ceiling: top, floor: 1_100_000,
+                         latencyMs: 20, blockedMs: 0, replaced: 0, sent: 25)
+}
+check(rate > reduced && rate < top, "gradual recovery")
+for _ in 0..<15 {
+    rate = bitrate.adapt(current: rate, ceiling: top, floor: 1_100_000,
+                         latencyMs: 170, blockedMs: 120, replaced: 20, sent: 4)
+}
+check(rate == 1_100_000, "bitrate floor")
+rate = bitrate.adapt(current: 220_000, ceiling: 220_000, floor: 140_000,
+                     latencyMs: 900, blockedMs: 200, replaced: 2, sent: 2)
+check(rate <= 220_000 && rate >= 140_000, "preview stays within the preview budget")
+check(!jam.lostFeedback(at: 11.9), "allow time for delayed ACKs")
+check(jam.lostFeedback(at: 12.1), "end a stalled feedback session instead of freezing")
+check(jam.acknowledge(8, at: 12.2) && !jam.lostFeedback(at: 12.2), "cumulative progress clears stall")
+check(bitrate.adapt(current: 650_000, ceiling: 6_000_000, floor: 1_100_000,
+                    latencyMs: 360, blockedMs: 160, replaced: 7, sent: 3) <= 650_000,
+      "never raise bitrate during congestion after changing resolution")
+for delay in [0.015, 0.05, 0.1, 0.25, 0.8] {
+    var f = VideoFlowControl()
+    f.enableFeedback()
+    var due: [(Double,UInt32)] = []
+    var seq: UInt32 = 0
+    var peak = 0
+    for tick in 0..<600 {
+        let now = Double(tick) / 60
+        while let first = due.first, first.0 <= now {
+            f.acknowledge(first.1, at: now)
+            due.removeFirst()
+        }
+        if f.canEncode(encoding: 0, sending: 0, now: now) {
+            f.queued(at: now)
+            seq &+= 1
+            due.append((now + delay,seq))
+        }
+        peak = max(peak,f.outstanding)
+    }
+    check(peak <= 6 && seq >= 30, "bounded progress under delayed feedback")
+    if delay <= 0.05 { check(seq >= 550, "healthy links retain smooth throughput") }
+}
+// A direct LAN link with slow round trips is usually jittery, not full. Three
+// frames per round trip would look frozen, so more than double that rate.
+func simulate(direct: Bool, seconds: Int, bytes: Int = 12_000, rtt: (Double) -> Double) -> (sent: Int, peak: Int) {
+    var f = VideoFlowControl(direct: direct)
+    f.enableFeedback()
+    var due: [(Double, UInt32)] = []
+    var seq: UInt32 = 0
+    var peak = 0, last = 0.0
+    for tick in 0..<(seconds * 60) {
+        let now = Double(tick) / 60
+        while let first = due.first, first.0 <= now { f.acknowledge(first.1, at: first.0); due.removeFirst() }
+        if f.canEncode(encoding: 0, sending: 0, now: now) {
+            f.queued(at: now, bytes: bytes)
+            seq &+= 1
+            last = max(last + 0.002, now + rtt(now)) // in order, like TCP
+            due.append((last, seq))
+        }
+        peak = max(peak, f.outstanding)
+    }
+    return (Int(seq), peak)
+}
+check(simulate(direct: true, seconds: 10) { _ in 0.05 }.sent >= 580, "fast link is not limited")
+for delay in [0.236, 0.5] {
+    let old = simulate(direct: false, seconds: 10) { _ in delay }, new = simulate(direct: true, seconds: 10) { _ in delay }
+    check(new.peak <= 16 && new.sent > old.sent * 2, "constant \(delay) s round trip, \(old.sent) to \(new.sent)")
+}
+// Wi-Fi contention: mostly quick, with regular spikes of several hundred ms.
+let spikes: (Double) -> Double = { $0.truncatingRemainder(dividingBy: 1) < 0.4 ? 0.35 : 0.06 }
+let shallow = simulate(direct: false, seconds: 20, rtt: spikes), deep = simulate(direct: true, seconds: 20, rtt: spikes)
+check(deep.peak <= 16 && Double(deep.sent) > Double(shallow.sent) * 1.3, "jittery link, \(shallow.sent) to \(deep.sent)")
+// 12 KB frames on a 3 Mbps link: every frame takes 32 ms, so queued frames only
+// add delay. The window must not follow the latency that it causes itself.
+var slow = VideoFlowControl(direct: true)
+slow.enableFeedback()
+var slowDue: [(Double, UInt32)] = []
+var slowSeq: UInt32 = 0, slowPeak = 0, free = 0.0
+for tick in 0..<1200 {
+    let now = Double(tick) / 60
+    while let first = slowDue.first, first.0 <= now { slow.acknowledge(first.1, at: first.0); slowDue.removeFirst() }
+    if slow.canEncode(encoding: 0, sending: 0, now: now) {
+        slow.queued(at: now, bytes: 12_000)
+        slowSeq &+= 1
+        free = max(free, now) + 0.032
+        slowDue.append((free + 0.01, slowSeq))
+    }
+    if now > 2 { slowPeak = max(slowPeak, slow.outstanding) }
+}
+check(slowPeak <= 5 && slowSeq >= 550, "a full link keeps a short queue, sent \(slowSeq), peak \(slowPeak)")
+var bunched = VideoFlowControl(direct: true)
+bunched.enableFeedback()
+slowDue = []; slowSeq = 0; slowPeak = 0; free = 0
+for tick in 0..<1200 {
+    let now = Double(tick) / 60
+    let held = now.truncatingRemainder(dividingBy: 0.5) < 0.1
+    while !held, let first = slowDue.first, first.0 <= now { bunched.acknowledge(first.1, at: now); slowDue.removeFirst() }
+    if bunched.canEncode(encoding: 0, sending: 0, now: now) {
+        bunched.queued(at: now, bytes: 12_000)
+        slowSeq &+= 1
+        free = max(free, now) + 0.032
+        slowDue.append((free + 0.01, slowSeq))
+    }
+    if now > 2 { slowPeak = max(slowPeak, bunched.outstanding) }
+}
+// Two 100 ms spans of data plus the probe. The bitrate control, which is not
+// part of this loop, brings the real figure down to between 4 and 7.
+check(slowPeak <= 9, "bunched ACKs do not open the window on a full link, peak \(slowPeak)")
+for size in [0, 12_000] {
+    var stalled = VideoFlowControl(direct: true)
+    stalled.enableFeedback()
+    stalled.queued(at: 0, bytes: size)
+    stalled.acknowledge(1, at: 0.9)
+    for n in 0..<900 {
+        let now = 1 + Double(n) / 60
+        if stalled.canEncode(encoding: 0, sending: 0, now: now) { stalled.queued(at: now, bytes: size) }
+    }
+    check(stalled.outstanding <= 16, "stall is bounded on a direct link")
+    check(abs(stalled.oldestAgeMs(at: 14) - 13_000) < 1, "age of the oldest frame is kept")
+    check(stalled.lostFeedback(at: 14), "a dead direct link still ends the session, \(size) bytes")
+}
+
+let table = """
+[{"ipv4":"10.126.126.1/24","hostname":"MacBook-Pro","cost":"Local","lat_ms":"-"},
+ {"ipv4":"","hostname":"PublicServer_x","cost":"p2p","lat_ms":"171.58"},
+ {"ipv4":"10.126.126.3/24","hostname":"mini","cost":"relay(2)","lat_ms":"157.40"},
+ {"ipv4":"10.126.126.2/24","hostname":"","cost":"p2p","lat_ms":"-"}]
+"""
+let mesh = MeshPeer.parse(Data(table.utf8))
+check(mesh?.local == "10.126.126.1" && mesh?.peers.count == 2, "local address, no public servers")
+check(mesh?.peers.first { $0.name == "mini" }?.routeText == "公网中继 157ms", "relayed peer")
+check(mesh?.peers.first { $0.ip == "10.126.126.2" } == MeshPeer(ip: "10.126.126.2", name: "设备-10.126.126.2", relayed: false, latencyMs: nil), "direct peer without a name")
+check(MeshPeer.parse(Data("error".utf8)) == nil, "tunnel not running")
+check(isMeshAddress("10.126.126.2") && !isMeshAddress("192.168.1.82"), "LAN addresses are not on the mesh")
+for relay in [true, false] {
+    check(meshConfig(hostname: "a", network: "n", secret: "s", relayOnly: relay).contains("\ndisable_p2p = \(relay)\n"), "relay flag")
+}
+var systemCalls: [Bool] = [], systemWorks = true
+let shortcuts = SystemShortcuts { systemCalls.append($0); return systemWorks }
+shortcuts.forward(false)
+check(systemCalls.isEmpty, "shortcuts are left alone until a remote screen needs them")
+shortcuts.forward(true); shortcuts.forward(true)
+check(systemCalls == [false] && shortcuts.forwarding, "local shortcuts are turned off once")
+systemWorks = false; shortcuts.forward(false)
+check(shortcuts.forwarding, "a failed restore is not forgotten")
+systemWorks = true; shortcuts.forward(false); shortcuts.forward(false)
+check(systemCalls == [false, true, true] && !shortcuts.forwarding, "a failed restore is tried again")
+
+if CommandLine.arguments.count == 3, CommandLine.arguments[1] == "--print-config" {
+    print(meshConfig(hostname: "check", network: "check", secret: "check", relayOnly: CommandLine.arguments[2] == "relay"))
+    exit(0)
+}
+print("PASS \(checks) display, input, recovery and video flow checks")

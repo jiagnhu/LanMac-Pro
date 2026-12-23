@@ -1,0 +1,46 @@
+#!/bin/bash
+# Opt-in local capture test. Optional argument: another checkout's src/macos.
+set -euo pipefail
+tests="$(cd "$(dirname "$0")" && pwd)"
+cd "${1:-$tests/..}"
+dir="$(mktemp -d)"
+trap 'rm -rf "$dir"' EXIT
+modules="$dir/modules"
+# Compile just the authenticated session. No TCP/UDP, input injection,
+# clipboard access or general screen capture is allowed in this executable.
+sed -e '/^final class MacHostServer/,$d' \
+    -e '/^func getLocalIPv4/,/^}/d' \
+    -e '/^func connectTcp/,/^}/d' \
+    -e '/^func connectViaSocks5/,/^}/d' \
+    -e '/^final class MacInputInjector/,/^}/d' \
+    -e '/injector\.wakeDisplayNudge()/d' \
+    -e '/injector\.releaseAllInputs()/d' \
+    -e '/case PKT_MOUSE_MOVE:/,/case PKT_KEY_EVENT:/d' \
+    -e '/injector\.handleKey/d' \
+    -e '/injector\.trigger/d' \
+    -e '/case PKT_CLIP_TEXT:/,/case PKT_PING:/d' \
+    -e '/let cc = NSPasteboard.general.changeCount/,/^            }$/d' \
+    -e 's/cfg.showsCursor = true/cfg.showsCursor = false/' \
+    -e 's/guard let \([a-zA-Z]*\) = CMSampleBufferGetImageBuffer(sampleBuffer) else { return }/&; guard acceptTestFrame(\1) else { return }/' \
+    -e 's/let filter = SCContentFilter(display: display, excludingWindows: \[\])/let filter = try await testFilter(display)/' \
+    LanDeskMac.swift > "$dir/main.swift"
+grep -q 'try await testFilter(display)' "$dir/main.swift"
+grep -q 'guard acceptTestFrame(' "$dir/main.swift"
+# Reuse the smoke test's virtual-screen window and process/window ID checks.
+# Keep green reserved for the very last static image.
+sed -n '/^private var testID:/,/^private extension MacHostSession/p' "$tests/StreamSmoke.swift" |
+    sed -e '/^private extension MacHostSession/d' \
+        -e 's/window.backgroundColor = NSColor(calibratedHue:.*$/window.backgroundColor = phaseColor()/' \
+        -e 's/window.orderFrontRegardless()/window.ignoresMouseEvents = true; window.orderFrontRegardless()/' >> "$dir/main.swift"
+cat "$tests/H264Decoder.swift" "$tests/SlowLink.swift" >> "$dir/main.swift"
+if grep -En 'excludingWindows:|NSPasteboard|\.post\(tap:|Darwin\.(connect|socket)\(|cfg.showsCursor = true' "$dir/main.swift"; then
+    echo "Refusing to run an unrestricted probe" >&2
+    exit 1
+fi
+test "$(grep -c 'SCContentFilter(' "$dir/main.swift")" = 1
+grep -Fq 'SCContentFilter(display: display, including: [window])' "$dir/main.swift"
+clang -fobjc-arc -fmodules -fmodules-cache-path="$modules" -c VirtualDisplay.m -o "$dir/bridge.o"
+flags=(-module-cache-path "$modules" -import-objc-header VirtualDisplay.h)
+if [[ $# == 1 ]] && ! grep -q '^struct HostVideoMetrics' CapturePolicy.swift; then flags+=(-D LEGACY_HOST); fi
+swiftc "${flags[@]}" "$dir/main.swift" CapturePolicy.swift "$dir/bridge.o" -framework AppKit -framework CoreGraphics -o "$dir/slow-link"
+if [[ "${BUILD_ONLY:-0}" != 1 ]]; then "$dir/slow-link"; fi

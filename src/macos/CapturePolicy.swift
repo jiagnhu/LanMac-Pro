@@ -1,0 +1,358 @@
+import CoreGraphics
+import Foundation
+
+struct DisplayCandidate {
+    let id: UInt32
+    let vendor: UInt32
+    let model: UInt32
+    let builtIn: Bool
+
+    // WindowServer can expose a synthetic "virt" display even with no cable.
+    var placeholder: Bool {
+        !builtIn && (model == 0x76697274 || vendor == 0x756e6b6e || (vendor == 0 && model == 0))
+    }
+}
+
+enum DisplayMode: Int, CaseIterable {
+    case automatic, virtual, system
+    static let defaultsKey = "LanMacHostDisplayMode"
+    static var current: DisplayMode {
+        DisplayMode(rawValue: UserDefaults.standard.integer(forKey: defaultsKey)) ?? .automatic
+    }
+
+    func wantsVirtual(_ displays: [DisplayCandidate]) -> Bool {
+        switch self {
+        case .automatic: return displays.allSatisfy { $0.placeholder }
+        case .virtual: return true
+        case .system: return false
+        }
+    }
+}
+
+func preferredID(_ displays: [DisplayCandidate], main: UInt32, virtual: UInt32?) -> UInt32? {
+    if let id = virtual { return displays.contains { $0.id == id } ? id : nil }
+    let real = displays.filter { !$0.placeholder }
+    let choices = real.isEmpty ? displays : real
+    return (choices.first { $0.id == main } ?? choices.first)?.id
+}
+
+// If a replacement virtual screen just appeared, follow its ID instead of
+// continuing to capture the old headless placeholder.
+func nextDisplayIndex(_ ids: [UInt32], oldID: UInt32, oldVirtual: UInt32?,
+                      virtual: UInt32?, requested: Int?) -> Int {
+    precondition(!ids.isEmpty)
+    if let index = requested { return index % ids.count }
+    if let id = virtual, id != oldVirtual { return ids.firstIndex(of: id) ?? 0 }
+    return ids.firstIndex(of: oldID) ?? 0
+}
+
+struct CaptureWatchdog {
+    enum Reason: String { case noFirstFrame, frozen, stopped, giveUp }
+    private var started: TimeInterval = 0
+    private var lastFrame: TimeInterval?
+    private var firstInput: TimeInterval?
+    private var lastInput: TimeInterval = 0
+    private var stopped = false
+    private var retryAfter: TimeInterval = 0
+    private var attempts = 0
+    private var healthySince: TimeInterval?
+
+    mutating func arm(_ now: TimeInterval) {
+        started = now
+        lastFrame = nil
+        firstInput = nil
+        healthySince = nil
+        stopped = false
+    }
+
+    mutating func input(_ now: TimeInterval) {
+        if firstInput == nil || now - lastInput > 1 { firstInput = now }
+        lastInput = now
+    }
+
+    mutating func frame(_ now: TimeInterval) {
+        if healthySince == nil || now - (lastFrame ?? now) > 5 { healthySince = now }
+        if let since = healthySince, now - since >= 5 {
+            attempts = 0
+            retryAfter = 0
+        }
+        lastFrame = now
+        firstInput = nil
+        stopped = false
+    }
+
+    mutating func failed() { stopped = true }
+
+    // A static desktop can remain unchanged indefinitely. Only persistent input
+    // without fresh video, a missing first frame or an actual failure warrants a reset.
+    mutating func poll(_ now: TimeInterval, blocked: Bool = false, inputAllowed: Bool = true) -> Reason? {
+        guard !blocked, now >= retryAfter else { return nil }
+        let reason: Reason
+        if stopped { reason = .stopped }
+        else if let last = lastFrame {
+            guard inputAllowed, now - last >= 3, let first = firstInput,
+                  lastInput - first >= 1, now - lastInput <= 1 else { return nil }
+            reason = .frozen
+        } else {
+            guard now - started >= 3 else { return nil }
+            reason = .noFirstFrame
+        }
+        guard attempts < 3 else { return .giveUp }
+        attempts += 1
+        retryAfter = now + Double(1 << attempts)
+        return reason
+    }
+}
+
+// Optional status packet for authenticated sessions. No coordinates, keys,
+// clipboard or desktop contents are included. Older clients skip this packet.
+struct HostControlStatus: Equatable {
+    let canPost: Bool
+    let accessibility: Bool
+    let virtual: Bool
+    let main: Bool
+    let clicks: UInt16
+    var sharp = false // offers the quality levels above 1920
+    var inputAllowed: Bool { canPost }
+    var extended: Bool { virtual && !main }
+
+    init(canPost: Bool, accessibility: Bool, virtual: Bool, main: Bool, clicks: UInt16, sharp: Bool = false) {
+        self.canPost = canPost
+        self.accessibility = accessibility
+        self.virtual = virtual
+        self.main = main
+        self.clicks = clicks
+        self.sharp = sharp
+    }
+
+    var payload: Data {
+        var flags: UInt8 = 0
+        if canPost { flags |= 1 }
+        if accessibility { flags |= 2 }
+        if virtual { flags |= 4 }
+        if main { flags |= 8 }
+        if sharp { flags |= 16 }
+        return Data([1, flags, UInt8(clicks >> 8), UInt8(truncatingIfNeeded: clicks)])
+    }
+
+    init?(payload: Data) {
+        guard payload.count == 4, payload.first == 1 else { return nil }
+        let bytes = Array(payload)
+        let flags = bytes[1]
+        self.init(canPost: flags & 1 != 0, accessibility: flags & 2 != 0,
+                  virtual: flags & 4 != 0, main: flags & 8 != 0,
+                  clicks: UInt16(bytes[2]) << 8 | UInt16(bytes[3]), sharp: flags & 16 != 0)
+    }
+}
+
+// A cumulative sequence belongs to the connection, not to a particular display
+// or encoder. Preserve it across quality changes. Serialized by the host lock.
+struct VideoFlowControl {
+    private var sent: UInt32
+    private var acked: UInt32
+    private var feedback = false
+    private var history: [(sequence: UInt32, time: TimeInterval, bytes: Int)] = []
+    private var smoothedMs: Double?
+    private(set) var lastAckMs: Double?
+    // Relayed connections keep the short window. Their buffers are not ours.
+    private let direct: Bool
+    private var deliveries: [(time: TimeInterval, bytes: Int)] = []
+    private var budget = 0
+    private var budgetTime: TimeInterval = 0
+
+    init(sequence: UInt32 = 0, direct: Bool = false) {
+        sent = sequence; acked = sequence
+        self.direct = direct
+    }
+
+    mutating func enableFeedback() { feedback = true }
+
+    var outstanding: Int { feedback ? Int(sent &- acked) : 0 }
+    var window: Int {
+        guard let latency = smoothedMs else { return 3 }
+        // Fill a modest bandwidth-delay product on healthy links, but avoid
+        // stacking up extra frames when the latency itself indicates a stall.
+        if !direct && latency >= 150 { return 3 }
+        // Wi-Fi contention can delay a nearly idle LAN by hundreds of ms. Three
+        // frames per round trip would then look frozen, so cover the whole trip.
+        return min(direct ? 16 : 6, max(3, Int(ceil(latency / 16.67)) + 1))
+    }
+
+    // A full link also has slow round trips. Go beyond three frames only while
+    // the link has recently delivered as much as is in flight within 100 ms.
+    // Each window that does arrive in time makes room for one more frame.
+    var limit: Int {
+        let bytes = history.reduce(0) { $0 + $1.bytes }
+        return bytes > budget ? min(3, window) : window
+    }
+
+    func canEncode(encoding: Int, sending: Int, now: TimeInterval) -> Bool {
+        guard encoding + sending < 2 else { return false }
+        guard feedback else { return true }
+        if outstanding + encoding < limit { return true }
+        // Allow a sparse recovery frame, never an unbounded stream of probes.
+        return outstanding < 8 && encoding == 0 && sending == 0 &&
+            now - (history.last?.time ?? now) >= 1.2
+    }
+
+    mutating func queued(at time: TimeInterval, bytes: Int = 0) {
+        sent &+= 1
+        if history.count == 32 { history.removeFirst() }
+        history.append((sent, time, bytes))
+    }
+
+    @discardableResult
+    mutating func acknowledge(_ seq: UInt32, at now: TimeInterval) -> Bool {
+        let delta = seq &- acked
+        guard delta > 0, delta <= sent &- acked else { return false }
+        feedback = true
+        acked = seq
+        lastAckMs = nil
+        if let index = history.firstIndex(where: { $0.sequence == seq }) {
+            let sample = max(0, (now - history[index].time) * 1000)
+            lastAckMs = sample
+            smoothedMs = 0.8 * (smoothedMs ?? sample) + 0.2 * sample
+            measure(history[...index].reduce(0) { $0 + $1.bytes }, at: now)
+            history.removeFirst(index + 1)
+        }
+        return true
+    }
+
+    // Most bytes acknowledged within any 100 ms of the last three seconds. ACKs
+    // often arrive in bunches, so the gap between two of them says little.
+    private mutating func measure(_ bytes: Int, at now: TimeInterval) {
+        deliveries.removeAll { now - $0.time > 0.1 }
+        deliveries.append((now, bytes))
+        let total = deliveries.reduce(0) { $0 + $1.bytes }
+        if total >= budget || now - budgetTime > 3 { budget = total; budgetTime = now }
+    }
+
+    func lostFeedback(at now: TimeInterval) -> Bool {
+        outstanding >= limit && oldestAgeMs(at: now) >= 12_000
+    }
+
+    func oldestAgeMs(at now: TimeInterval) -> Double {
+        guard feedback, outstanding > 0, let oldest = history.first else { return 0 }
+        return max(0, (now - oldest.time) * 1000)
+    }
+}
+
+// Run twice per second. The selected resolution is a ceiling, not a promise
+// to fill the connection. A quiet desktop contains no evidence of recovery.
+struct VideoRateController {
+    private var healthyTicks = 0
+
+    mutating func adapt(current: Int32, ceiling: Int32, floor: Int32,
+                        latencyMs: Double?, blockedMs: Double, replaced: Int, sent: Int) -> Int32 {
+        guard sent + replaced > 0 || blockedMs > 0 else { healthyTicks = 0; return current }
+        let latency = latencyMs ?? 0
+        let starved = replaced >= 4 && replaced >= sent
+        if latency >= 180 || blockedMs >= 130 || (starved && latency >= 90) {
+            healthyTicks = 0
+            return max(min(floor, current), Int32(Double(current) * 0.65))
+        }
+        if latency >= 100 || blockedMs >= 55 || starved {
+            healthyTicks = 0
+            return max(min(floor, current), Int32(Double(current) * 0.82))
+        }
+        if sent >= 2 && replaced <= 1 && latency < 70 && blockedMs < 25 {
+            healthyTicks += 1
+        } else { healthyTicks = 0 }
+        guard healthyTicks >= 3 else { return current }
+        healthyTicks = 0
+        return min(ceiling, current + max(40_000, ceiling / 12))
+    }
+}
+
+struct VideoMean {
+    private var total = 0.0
+    private(set) var count = 0
+    var value: Double? { count == 0 ? nil : total / Double(count) }
+
+    mutating func add(_ sample: Double?) {
+        guard let x = sample, x.isFinite, x >= 0 else { return }
+        count += 1
+        total += x
+    }
+}
+
+// Each time interval is measured on one computer's monotonic clock. The
+// receiving side must never subtract clocks belonging to different Macs.
+struct HostVideoMetrics: Codable, Equatable {
+    let captureMs: Double?
+    let waitMs: Double?
+    let encodeMs: Double?
+    let writeMs: Double?
+    let ackMs: Double?
+    let targetKbps: Int
+    let inFlight: Int
+    let replaced: Int
+}
+
+// Quality levels on the wire. 1 to 4 exist since the first version: 1920, 1600,
+// 1280 and the thumbnail. 5 and 6 need a host that reports `sharp`.
+let qualityChoices: [(title: String, tier: UInt8)] = [
+    ("画质: 自动", 0), ("原生画质", 6), ("2560 2K", 5), ("1920 超清", 1), ("1600 高清", 2), ("1280 流畅", 3)
+]
+
+// nativeWidth counts pixels, bounds may count points. The levels above 1920 never
+// enlarge the picture. H.264 encoders stop at 2304 lines.
+func computeHostStreamSize(bounds: CGRect, nativeWidth: Int, tier: UInt8) -> (Int, Int) {
+    let targetW: Int, maxH: Int, minW: Int, minH: Int
+    let aspect = Double(bounds.width) / max(1.0, Double(bounds.height))
+    let tallest = max(1440, Int(round(Double(nativeWidth) / aspect)))
+    switch tier {
+    case 2: targetW = 1600; maxH = 1200; minW = 640; minH = 480
+    case 3: targetW = 1280; maxH = 960;  minW = 640; minH = 480
+    case 4: targetW = 480;  maxH = 360;  minW = 320; minH = 200
+    case 5: targetW = min(2560, max(1920, nativeWidth)); maxH = min(1920, tallest); minW = 640; minH = 480
+    case 6: targetW = min(3840, max(1920, nativeWidth)); maxH = min(2304, tallest); minW = 640; minH = 480
+    default: targetW = 1920; maxH = 1440; minW = 640; minH = 480
+    }
+    var outW = targetW, outH = Int(round(Double(outW) / aspect))
+    if outH > maxH { outH = maxH; outW = Int(round(Double(outH) * aspect)) }
+    return (max(minW, outW & ~1), max(minH, outH & ~1))
+}
+
+func hostTierFps(tier: UInt8, baseFps: Int) -> Int { return tier == 4 ? 5 : max(30, min(60, baseFps)) }
+
+func hostTierBitrate(tier: UInt8, isWan: Bool, fast: Bool = false) -> Int32 {
+    let mbps: Double
+    switch tier {
+    case 4: return 220_000
+    case 6: mbps = fast ? 70 : (isWan ? 4.4 : 22)
+    case 5: mbps = fast ? 45 : (isWan ? 3.6 : 14)
+    case 3: mbps = fast ? 16 : (isWan ? 1.1 : 3.5)
+    case 2: mbps = fast ? 24 : (isWan ? 1.8 : 6)
+    default: mbps = fast ? 30 : (isWan ? 2.6 : 9)
+    }
+    return Int32(mbps * 1_000_000)
+}
+
+// Automatic quality moves along this list. Over a cable it begins at 2560.
+private func automaticTiers(fast: Bool) -> [UInt8] { fast ? [5, 1, 2, 3] : [1, 2, 3] }
+
+func automaticStart(fast: Bool) -> UInt8 { automaticTiers(fast: fast)[0] }
+
+func automaticStep(from tier: UInt8, down: Bool, fast: Bool) -> UInt8? {
+    let tiers = automaticTiers(fast: fast)
+    guard let i = tiers.firstIndex(of: tier) else { return nil }
+    let next = down ? i + 1 : i - 1
+    return tiers.indices.contains(next) ? tiers[next] : nil
+}
+
+// ScreenCaptureKit holds back frames if the interval equals the display refresh,
+// which costs about 7 ms at 60 Hz. Aim between two refreshes instead. Faster
+// displays must not deliver more frames than the encoder is meant to take, or the
+// surplus looks like congestion.
+func eagerCaptureInterval(refresh: Double, rate: Int) -> Double {
+    let period = 1 / (refresh > 0 ? refresh : 60)
+    let refreshes = max(1, (0.75 / Double(rate) / period).rounded(.up))
+    return (refreshes - 0.5) * period
+}
+
+// Where System Settings lists the permission to control this Mac.
+func controlPermissionName(_ v: OperatingSystemVersion = ProcessInfo.processInfo.operatingSystemVersion) -> String {
+    if v.majorVersion > 27 || (v.majorVersion == 27 && v.minorVersion >= 3) { return "系统与 App 保护覆盖" }
+    return v.majorVersion == 27 ? "设备控制和数据访问" : "辅助功能"
+}

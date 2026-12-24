@@ -16,8 +16,9 @@ Ultra-lightweight, native **Windows ↔ macOS** all-in-one multi-device surveill
   - **Windows**：支持编译为真正单文件独立 `LanMacPro.exe`（内置高分图标 + 内置 EasyTier 组件 + Win32 Job Object 自动清理子进程，无 `.cmd`、无 `.ico`、无残留）。
   - **macOS**：一键打包生成桌面原生 `LanMac Pro.app`（带 `AppIcon.icns` 与内置 EasyTier 生命周期管理）。
 - **局域网 + 公网穿透（兼容增强模式 VPN）**：局域网支持多网卡定向广播自动发现；可选配置私有 EasyTier 加密组网（AES-256-GCM + `no_tun` + `use_smoltcp` + 本地 SOCKS5 网关），在增强模式 VPN 环境下依然毫秒级直连。
+- **Mac 之间的完整连接（5.0 起）**：全程加密（X25519 + AES-256-GCM，密码不在网络上发送），断线自动重连，复制粘贴图片和文件，拖文件进大窗即可发送，远端声音同步播放。Windows 端暂不支持这些功能，连接时会提示未加密。
 - **防死机与安全机制**：
-  - 每台设备首次运行自动生成独立 8 位安全密码（PIN），支持 DPAPI / Keychain 级本机信任记忆，修改密码立即踢掉旧会话。
+  - 每台设备首次运行自动生成独立 8 位安全密码（PIN），可记住对方密码（Windows 用 DPAPI 加密保存，macOS 存在当前账户的偏好设置里），修改密码立即踢掉旧会话。
   - 4 层防双向互控死机保护（互控拦截 + 非阻塞发送队列 + 合成输入回环熔断 + 断连自动释放修饰键/鼠标按键）。
   - 全屏模式带顶部自动隐藏科技风悬浮退出条（`⤢ 退出全屏` / `⊞ 缩回宫格` / `📌 固定`）与全局热键。
 
@@ -33,7 +34,13 @@ LanMac-Pro/
 │   │   └── WinHostEngine.cs       # Windows 原生 DXGI 抓屏 + QuickSync/NVENC/AMF H.264 硬件编码被控引擎
 │   └── macos/
 │       ├── LanDeskMac.swift       # macOS 原生 AppKit/ScreenCaptureKit/VideoToolbox 二合一程序
-│       ├── build_mac_app.command  # 一键编译并打包桌面 ~/Desktop/LanMac Pro.app
+│       ├── SecureLink.swift       # 加密握手与数据包保护
+│       ├── FileExchange.swift     # 剪贴板图片、文件与拖放传送
+│       ├── RemoteAudio.swift      # 远端声音采集与播放
+│       ├── Reconnect.swift        # 断线重连策略
+│       ├── AppInstall.swift       # 安装到「应用程序」、应用内更新、登录时自动打开
+│       ├── build_mac_app.command  # 一键编译并安装到 /Applications/LanMac Pro.app
+│       ├── release_mac.sh         # 签名打包并发布到 GitHub Releases（供 App 内更新）
 │       └── start_mac_lan.command  # macOS 纯局域网模式启动脚本
 ├── assets/
 │   ├── LanMac.ico                 # Windows 4 分辨率高分图标 (256/48/32/16)
@@ -75,7 +82,7 @@ cp mesh.example.conf mesh.conf
 chmod +x src/macos/build_mac_app.command src/macos/start_mac_lan.command
 ./src/macos/build_mac_app.command
 ```
-脚本会自动编译 `LanDeskMac.swift`、下载对应架构（Apple Silicon / Intel）的官方 EasyTier、生成图标并在桌面创建 **`~/Desktop/LanMac Pro.app`**，以后直接双击图标启动即可。
+脚本会自动编译 `LanDeskMac.swift`、下载对应架构（Apple Silicon / Intel）的官方 EasyTier、生成图标并安装到 **`/Applications/LanMac Pro.app`**，以后从启动台或「应用程序」打开即可。
 
 > 首次在 macOS 上允许被其他电脑控制时，请在「系统设置 → 隐私与安全性」中授予 `LanMac Pro` **屏幕录制** 与 **辅助功能** 权限。
 

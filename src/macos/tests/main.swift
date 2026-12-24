@@ -299,7 +299,7 @@ check(mesh?.local == "10.126.126.1" && mesh?.peers.count == 2, "local address, n
 check(mesh?.peers.first { $0.name == "mini" }?.routeText == "公网中继 157ms", "relayed peer")
 check(mesh?.peers.first { $0.ip == "10.126.126.2" } == MeshPeer(ip: "10.126.126.2", name: "设备-10.126.126.2", relayed: false, latencyMs: nil), "direct peer without a name")
 check(MeshPeer.parse(Data("error".utf8)) == nil, "tunnel not running")
-check(isMeshAddress("10.126.126.2") && !isMeshAddress("192.168.1.82"), "LAN addresses are not on the mesh")
+check(isMeshAddress("10.126.126.2") && !isMeshAddress("192.168.1.20"), "LAN addresses are not on the mesh")
 for relay in [true, false] {
     check(meshConfig(hostname: "a", network: "n", secret: "s", relayOnly: relay).contains("\ndisable_p2p = \(relay)\n"), "relay flag")
 }
@@ -313,6 +313,37 @@ systemWorks = false; shortcuts.forward(false)
 check(shortcuts.forwarding, "a failed restore is not forgotten")
 systemWorks = true; shortcuts.forward(false); shortcuts.forward(false)
 check(systemCalls == [false, true, true] && !shortcuts.forwarding, "a failed restore is tried again")
+
+// Connecting again
+var policy = ReconnectPolicy()
+check(policy.wait(after: .lost, at: 0) == nil, "a first attempt that fails is reported at once")
+policy.connected(at: 0)
+check(policy.wait(after: .lost, at: 100) == 0.5, "a lost connection comes back quickly")
+var clock = 100.0, waits: [Double] = []
+while let wait = policy.wait(after: .lost, at: clock) { waits.append(wait); clock += wait + 1 }
+check(waits.prefix(5) == [1, 2, 4, 8, 15] && waits.allSatisfy { $0 <= 15 }, "waits get longer: \(waits.prefix(6))")
+check(clock > 700 && clock < 720, "gives up after ten minutes: \(clock)")
+policy = ReconnectPolicy(); policy.connected(at: 0)
+check(policy.wait(after: .final, at: 5) == nil, "sent away by the host")
+policy = ReconnectPolicy(); policy.connected(at: 0)
+check(policy.wait(after: .lost, at: 30_000, heard: 100) == nil, "a Mac that slept for hours does not come back by itself")
+policy = ReconnectPolicy(); policy.connected(at: 0)
+check(policy.wait(after: .lost, at: 400, heard: 100) == 0.5, "after a short sleep it does")
+policy = ReconnectPolicy(); policy.connected(at: 0)
+check(policy.wait(after: .rerouting, at: 50) == 0, "another route is used at once")
+policy.connected(at: 51)
+check(policy.wait(after: .rerouting, at: 52) == 1, "but not back and forth without a pause")
+policy = ReconnectPolicy()
+check(policy.wait(after: .rerouting, at: 3) == 0, "a cable that is plugged in right away")
+check(policy.wait(after: .lost, at: 4) != nil, "is not the end if the next attempt fails")
+// A connection that works for a moment, over and over
+policy = ReconnectPolicy(); policy.connected(at: 0); clock = 60
+var short = 0
+while let wait = policy.wait(after: .lost, at: clock) { clock += wait; policy.connected(at: clock); clock += 2; short += 1 }
+check(short < 60 && clock < 700, "is given up as well: \(short) times")
+policy = ReconnectPolicy(); policy.connected(at: 0)
+_ = policy.wait(after: .lost, at: 20); _ = policy.wait(after: .lost, at: 30); policy.connected(at: 40)
+check(policy.wait(after: .restarting, at: 900) == 0.5, "a connection that lasted starts from the beginning")
 
 if CommandLine.arguments.count == 3, CommandLine.arguments[1] == "--print-config" {
     print(meshConfig(hostname: "check", network: "check", secret: "check", relayOnly: CommandLine.arguments[2] == "relay"))

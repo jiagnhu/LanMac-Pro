@@ -1,5 +1,5 @@
 #!/bin/bash
-# Run without arguments for a desktop install. Offline packaging:
+# Run without arguments to install into Applications. Offline packaging:
 # LANMAC_BUILD_ONLY=1 LANMAC_APP_PATH="/existing/dir/LanMac Pro.app" \
 # LANMAC_EASYTIER_DIR="/path/to/MacOS" LANMAC_ICON_PATH="/path/to/AppIcon.icns" \
 # /bin/bash build_mac_app.command
@@ -18,7 +18,8 @@ if [ "$build_only" = 1 ] && [ -z "${LANMAC_APP_PATH:-}" ]; then
     fail "Set LANMAC_APP_PATH to a staging .app outside the Desktop."
 fi
 
-target="${LANMAC_APP_PATH:-$HOME/Desktop/LanMac Pro.app}"
+if [ -w /Applications ]; then applications=/Applications; else applications="$HOME/Applications"; mkdir -p "$applications"; fi
+target="${LANMAC_APP_PATH:-$applications/LanMac Pro.app}"
 [[ "$target" == *.app ]] || fail "The destination must end in .app."
 parent="$(cd "$(dirname "$target")" && pwd -P)" || fail "Create the destination's parent directory first."
 target="$parent/$(basename "$target")"
@@ -27,14 +28,23 @@ if [ "$build_only" = 1 ] && [ -d "$HOME/Desktop" ]; then
     case "$parent/" in "$desktop/"*) fail "Use a staging directory outside the Desktop." ;; esac
 fi
 identifier=com.lanmac.desk
-version=4.9.1
+version=5.0
 [ ! -L "$target" ] || fail "Refusing to replace a symlink."
 if [ -e "$target" ]; then
     [ -x "$target/Contents/MacOS/LanDeskMac" ] &&
         [ "$(/usr/bin/plutil -extract CFBundleIdentifier raw "$target/Contents/Info.plist")" = "$identifier" ] ||
         fail "Refusing to replace a different app or folder."
 fi
-for file in LanDeskMac.swift CapturePolicy.swift MeshRoute.swift DirectLink.swift SystemShortcuts.swift VirtualDisplay.h VirtualDisplay.m; do
+is_certified() { /usr/bin/codesign -d -r- "$1" 2>/dev/null | grep -q 'certificate leaf'; }
+if [ "$build_only" = 0 ]; then
+    for id in $(/usr/bin/pgrep -U "$UID" -x LanDeskMac || true); do
+        running="$(/bin/ps -o comm= -p "$id" || true)"
+        case "$running" in ""|"$target/"*) ;; *) fail "Quit the other copy first: ${running%/Contents/*}" ;; esac
+    done
+fi
+sources=(LanDeskMac.swift AppInstall.swift CapturePolicy.swift DirectLink.swift FileExchange.swift MeshRoute.swift Reconnect.swift
+         RemoteAudio.swift SecureLink.swift SystemShortcuts.swift VirtualDisplay.h VirtualDisplay.m)
+for file in "${sources[@]}"; do
     [ -r "$src/$file" ] || fail "Missing source: $file"
 done
 # Stop only a process whose executable is inside the app being updated.
@@ -56,7 +66,7 @@ stop_installed_tool() {
 if [ "$build_only" = 0 ] && [ "${1:-}" = --lan ] && [ -x "$target/Contents/MacOS/LanDeskMac" ]; then
     installed="$target/Contents/MacOS/LanDeskMac"
     current="$(/usr/bin/plutil -extract CFBundleShortVersionString raw "$target/Contents/Info.plist" || true)"
-    for file in LanDeskMac.swift CapturePolicy.swift MeshRoute.swift DirectLink.swift SystemShortcuts.swift VirtualDisplay.h VirtualDisplay.m build_mac_app.command; do
+    for file in "${sources[@]}" build_mac_app.command; do
         if [ "$src/$file" -nt "$installed" ]; then current=""; fi
     done
     if [ "$current" = "$version" ] && /usr/bin/codesign --verify --deep --strict "$target"; then
@@ -64,6 +74,11 @@ if [ "$build_only" = 0 ] && [ "${1:-}" = --lan ] && [ -x "$target/Contents/MacOS
         stop_installed_tool easytier-core
         open "$target" --args --lan
         exit 0
+    fi
+fi
+if [ "$build_only" = 0 ]; then
+    if [ -z "${LANMAC_SIGN_IDENTITY:-}" ] && [ "${LANMAC_ALLOW_ADHOC:-0}" != 1 ] && is_certified "$target"; then
+        fail "The installed app is signed with a certificate. An unsigned build would lose its permissions and in-app updates. Set LANMAC_SIGN_IDENTITY, or LANMAC_ALLOW_ADHOC=1 to go ahead."
     fi
 fi
 
@@ -141,7 +156,8 @@ cp "$src/LanDeskMac.swift" "$stage/main.swift"
 clang -target "$triple" -isysroot "$sdk" -O2 -fobjc-arc -fmodules \
     -fmodules-cache-path="$stage/clang-modules" -c "$src/VirtualDisplay.m" -o "$stage/VirtualDisplay.o"
 swiftc -target "$triple" -sdk "$sdk" -O -module-cache-path "$stage/swift-modules" \
-    -import-objc-header "$src/VirtualDisplay.h" "$stage/main.swift" "$src/CapturePolicy.swift" "$src/MeshRoute.swift" "$src/DirectLink.swift" "$src/SystemShortcuts.swift" \
+    -import-objc-header "$src/VirtualDisplay.h" "$stage/main.swift" "$src/CapturePolicy.swift" "$src/MeshRoute.swift" "$src/DirectLink.swift" "$src/SystemShortcuts.swift" "$src/AppInstall.swift" \
+    "$src/SecureLink.swift" "$src/Reconnect.swift" "$src/FileExchange.swift" "$src/RemoteAudio.swift" \
     "$stage/VirtualDisplay.o" -framework AppKit -framework CoreGraphics -framework IOKit -o "$bin/LanDeskMac"
 
 echo "[2/3] Packaging resources"
@@ -178,6 +194,7 @@ PLIST
 /usr/bin/plutil -lint "$bundle/Contents/Info.plist"
 echo "[3/3] Signing and verifying"
 sign_as="${LANMAC_SIGN_IDENTITY:--}"
+chmod -R go+rX "$bundle" # Other accounts on this Mac may open it too.
 /usr/bin/codesign --force --sign "$sign_as" --identifier "$identifier" "$bundle"
 if [ "$sign_as" = - ]; then
     echo "Ad-hoc signature: macOS asks for screen recording and accessibility again after every update."
@@ -195,6 +212,9 @@ fi
 mv -n "$bundle" "$target"
 [ ! -e "$bundle" ] || fail "Failed to install the new build."
 echo "Built $target"
+if [ "$build_only" = 0 ] && [ -e "$HOME/Desktop/LanMac Pro.app" ] && [ "$parent" != "$HOME/Desktop" ]; then
+    echo "An older copy is still on the Desktop. Move it to the Trash."
+fi
 if [ "$build_only" = 0 ]; then
     if [ "${1:-}" = --lan ]; then
         open "$target" --args --lan

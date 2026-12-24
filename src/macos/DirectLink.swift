@@ -25,6 +25,12 @@ struct WiredInterface: Equatable {
     let name: String
     let label: String
 
+    var isUp: Bool {
+        var up = false
+        forEachIPv6Address { found, flags, _ in if found == name && flags & IFF_UP != 0 && flags & IFF_RUNNING != 0 { up = true } }
+        return up
+    }
+
     static func active() -> [WiredInterface] {
         let links = macLinks()
         guard !links.isEmpty else { return [] }

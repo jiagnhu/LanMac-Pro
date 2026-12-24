@@ -39,6 +39,7 @@ let PKT_KEY_EVENT: UInt8    = 0x23
 let PKT_REQ_KEYFRAME: UInt8 = 0x24
 let PKT_SET_CONFIG: UInt8   = 0x25
 let PKT_CLIP_TEXT: UInt8    = 0x30
+let PKT_BYE: UInt8          = 0x42 // The host ends the connection: 1 for good, 2 it will be back.
 let PKT_PING: UInt8         = 0x40
 let PKT_PONG: UInt8         = 0x41
 let LANMAC_INJECTED_TAG: Int64 = 0x4C414E4D // "LANM" tag to prevent synthetic CGEvent echo loops
@@ -133,13 +134,19 @@ func sendAll(_ fd: Int32, _ data: Data) -> Bool {
     }
 }
 
-func recvExact(_ fd: Int32, _ count: Int) -> Data? {
+// A deadline limits the time for all of it. The socket's own limit applies to each piece.
+func recvExact(_ fd: Int32, _ count: Int, deadline: TimeInterval = .infinity) -> Data? {
     if count == 0 { return Data() }
     var data = Data(count: count)
     let ok = data.withUnsafeMutableBytes { raw -> Bool in
         guard let base = raw.baseAddress else { return false }
         var got = 0
         while got < count {
+            if deadline < .infinity {
+                let left = deadline - ProcessInfo.processInfo.systemUptime
+                var ready = pollfd(fd: fd, events: Int16(POLLIN), revents: 0)
+                guard left > 0, Darwin.poll(&ready, 1, Int32(min(left, 60) * 1000) + 1) > 0 else { return false }
+            }
             let n = Darwin.recv(fd, base.advanced(by: got), count - got, 0)
             if n <= 0 { return false }
             got += n
@@ -161,12 +168,13 @@ func buildPacket(_ type: UInt8, _ payload: Data) -> Data {
     return out
 }
 
-func readPacket(_ fd: Int32) -> (UInt8, Data)? {
-    guard let hdr = recvExact(fd, 5) else { return nil }
+let maxPacketBytes = 8 * 1024 * 1024
+func readPacket(_ fd: Int32, limit: Int = maxPacketBytes, deadline: TimeInterval = .infinity) -> (UInt8, Data)? {
+    guard let hdr = recvExact(fd, 5, deadline: deadline) else { return nil }
     let type = hdr[0]
     let len = (Int(hdr[1]) << 24) | (Int(hdr[2]) << 16) | (Int(hdr[3]) << 8) | Int(hdr[4])
-    if len < 0 || len > 8 * 1024 * 1024 { return nil }
-    guard let payload = recvExact(fd, len) else { return nil }
+    if len < 0 || len > limit { return nil }
+    guard let payload = recvExact(fd, len, deadline: deadline) else { return nil }
     return (type, payload)
 }
 
@@ -762,6 +770,12 @@ private final class MacHostSession: NSObject, SCStreamOutput, SCStreamDelegate {
     private var lastRemoteClip = ""
     private var clipTimer: DispatchSourceTimer?
     private var sleepActivity: NSObjectProtocol?
+    private let channel: PacketChannel
+    // Only on encrypted connections. Set before the receive loop starts.
+    private var copies: FileExchange?, drops: FileExchange?
+    private var stopAudio: (() -> Void)?
+    private var pendingAudio = 0
+    private var ending = false
 
     private func locked<T>(_ body: () throws -> T) rethrows -> T {
         frameLock.lock()
@@ -769,7 +783,8 @@ private final class MacHostSession: NSObject, SCStreamOutput, SCStreamDelegate {
         return try body()
     }
 
-    init(fd: Int32, screens: HostDisplays, streamW: Int, streamH: Int, fps: Int, isWan: Bool, initialTier: UInt8, bounds: CGRect, fast: Bool = false) {
+    init(fd: Int32, screens: HostDisplays, streamW: Int, streamH: Int, fps: Int, isWan: Bool, initialTier: UInt8, bounds: CGRect, fast: Bool = false, channel: PacketChannel? = nil) {
+        self.channel = channel ?? PacketChannel(fd: fd)
         self.fd = fd; self.isFastLink = fast; self.screens = screens; self.streamW = streamW; self.streamH = streamH
         self.fps = fps; self.isWanMode = isWan; self.activeTier = initialTier
         self.flow = VideoFlowControl(direct: !isWan)
@@ -782,14 +797,58 @@ private final class MacHostSession: NSObject, SCStreamOutput, SCStreamDelegate {
     }
 
     func start() {
+        let lanes = channel.isEncrypted ? (exchange(PKT_FILE), exchange(PKT_DROP)) : nil
         locked {
             guard running else { return }
+            (copies, drops) = (lanes?.0, lanes?.1)
             sleepActivity = ProcessInfo.processInfo.beginActivity(options: [.idleDisplaySleepDisabled, .idleSystemSleepDisabled], reason: "LanDesk Remote Control")
             startClipboardAndAutoTimer()
         }
         guard alive else { return }
         injector.wakeDisplayNudge()
         reconfigureStream(SwitchRequest())
+    }
+
+    private func exchange(_ type: UInt8) -> FileExchange {
+        FileExchange(slow: isWanMode, accepts: { ($0 == .drop) == (type == PKT_DROP) }, send: { [weak self] in self?.sendPacketAsync(type, $0) },
+                     deliver: { [weak self] purpose, urls in
+            guard self?.alive == true else { throw TransferError("连接已断开。") }
+            if purpose == .drop {
+                try ClipboardFiles.moveToDownloads(urls)
+                return "已存到对方的「下载」"
+            }
+            try DispatchQueue.main.sync {
+                let count = try ClipboardFiles.write(purpose, urls)
+                self?.lastClipCount = count
+                self?.lastRemoteClip = "" // The same text may be copied again afterwards.
+            }
+            return "已放入对方的剪贴板"
+        }, status: { _ in })
+    }
+
+    // 0 stops the sound. 1 plays it on the viewer only, 2 on both Macs.
+    private func setAudio(_ mode: UInt8) {
+        guard #available(macOS 13.0, *), channel.isEncrypted, (1...2).contains(mode) else {
+            locked { let stop = stopAudio; stopAudio = nil; return stop }?()
+            HostSpeaker.shared.restore(for: self)
+            return
+        }
+        if locked({ stopAudio }) == nil {
+            let audio = HostAudio(slow: isWanMode) { [weak self] in self?.sendAudio($0) }
+            guard locked({ if running { stopAudio = { audio.stop() } }; return running }) else { return }
+            audio.start()
+        }
+        if mode == 1 { HostSpeaker.shared.mute(for: self) } else { HostSpeaker.shared.restore(for: self) }
+        if !alive { HostSpeaker.shared.restore(for: self) } // It ended just now.
+    }
+    // Late sound is worthless. Leave some out while the connection is blocked.
+    private func sendAudio(_ packet: Data) {
+        guard locked({ if pendingAudio < 10 { pendingAudio += 1; return true }; return false }) else { return }
+        sendQueue.async { [weak self] in
+            guard let self = self else { return }
+            self.locked { self.pendingAudio -= 1 }
+            if self.alive, !self.channel.send(PKT_AUDIO, packet) { self.stop() }
+        }
     }
 
     private func sendStreamInfo() {
@@ -836,7 +895,7 @@ private final class MacHostSession: NSObject, SCStreamOutput, SCStreamDelegate {
                 } catch {
                     let code = (error as NSError).code
                     NSLog("LanMac: capture configuration failed (%ld)", code)
-                    if HostDisplayError.shouldStop(error) { self.stop(); return }
+                    if HostDisplayError.shouldStop(error) { self.end(3); return }
                     self.locked { self.watchdog.failed() }
                 }
                 next = self.locked {
@@ -996,7 +1055,7 @@ private final class MacHostSession: NSObject, SCStreamOutput, SCStreamDelegate {
             return true
         }) else { return }
         NSLog("LanMac: capture stopped (%ld)", (error as NSError).code)
-        if HostDisplayError.shouldStop(error) { stop() }
+        if HostDisplayError.shouldStop(error) { end(3) }
     }
 
     private func requestKeyframe(refresh: Bool = false) {
@@ -1184,7 +1243,7 @@ private final class MacHostSession: NSObject, SCStreamOutput, SCStreamDelegate {
             var payload = Data(capacity: data.count + 1)
             payload.append(key ? 1 : 0)
             payload.append(data)
-            let ok = sendAll(self.fd, buildPacket(PKT_H264_AU, payload))
+            let ok = self.channel.send(PKT_H264_AU, payload)
             let elapsed = (ProcessInfo.processInfo.systemUptime - now) * 1000
             self.locked {
                 self.pendingVideoFrames -= 1
@@ -1230,10 +1289,9 @@ private final class MacHostSession: NSObject, SCStreamOutput, SCStreamDelegate {
     }
 
     func sendPacketAsync(_ type: UInt8, _ payload: Data) {
-        let pkt = buildPacket(type, payload)
         sendQueue.async { [weak self] in
             guard let self = self, self.alive else { return }
-            if !sendAll(self.fd, pkt) { self.stop() }
+            if !self.channel.send(type, payload) { self.stop() }
         }
     }
 
@@ -1246,7 +1304,13 @@ private final class MacHostSession: NSObject, SCStreamOutput, SCStreamDelegate {
             if self.lastClipCount < 0 { self.lastClipCount = cc }
             else if cc != self.lastClipCount {
                 self.lastClipCount = cc
-                if let str = NSPasteboard.general.string(forType: .string), !str.isEmpty, str != self.lastRemoteClip, str.utf8.count <= 262144 {
+                // Finder also puts the names of copied files there as text.
+                let found = self.copies == nil ? nil : ClipboardFiles.read()
+                if let found = found {
+                    self.lastRemoteClip = ""
+                    self.copies?.offer(found.purpose, found.files)
+                } else if ClipboardFiles.hasTextOnly() { self.copies?.withdraw() }
+                if found == nil, ClipboardFiles.hasTextOnly(), let str = NSPasteboard.general.string(forType: .string), !str.isEmpty, str != self.lastRemoteClip, str.utf8.count <= 262144 {
                     self.lastRemoteClip = str
                     self.sendPacketAsync(PKT_CLIP_TEXT, Data(str.utf8))
                 }
@@ -1298,8 +1362,11 @@ private final class MacHostSession: NSObject, SCStreamOutput, SCStreamDelegate {
             sendQueue.async { [fd] in Darwin.close(fd) }
         }
         while alive {
-            guard let (type, p) = readPacket(fd), alive else { break }
+            guard let (type, p) = channel.read(), alive else { break }
+            if locked({ ending }) { continue } // No more input, just wait for the viewer to hang up.
             switch type {
+            case PKT_FILE: if copies?.handle(p) == false { return }
+            case PKT_DROP: if drops?.handle(p) == false { return }
             case PKT_FRAME_ACK:
                 if p.count >= 4 {
                     let seq = (UInt32(p[0]) << 24) | (UInt32(p[1]) << 16) | (UInt32(p[2]) << 8) | UInt32(p[3])
@@ -1353,6 +1420,7 @@ private final class MacHostSession: NSObject, SCStreamOutput, SCStreamDelegate {
                     case 0x04: injector.triggerMacSpace(val)
                     case 0x05: reconfigureStream(SwitchRequest(refresh: true))
                     case 0x07: injector.triggerRemoteSystemAction(val)
+                    case 0x0A: setAudio(val)
                     case 0x09 where val == 1:
                         // Opt in to timing data and ACK gating before the first video burst.
                         locked { reportMetrics = true; flow.enableFeedback() }
@@ -1365,13 +1433,11 @@ private final class MacHostSession: NSObject, SCStreamOutput, SCStreamDelegate {
                     }
                 }
             case PKT_CLIP_TEXT:
-                if let txt = String(data: p, encoding: .utf8), txt != lastRemoteClip {
-                    lastRemoteClip = txt
-                    DispatchQueue.main.async {
-                        NSPasteboard.general.clearContents()
-                        NSPasteboard.general.setString(txt, forType: .string)
-                        self.lastClipCount = NSPasteboard.general.changeCount
-                    }
+                guard let txt = String(data: p, encoding: .utf8) else { break }
+                DispatchQueue.main.async {
+                    guard self.alive, txt != self.lastRemoteClip else { return }
+                    self.lastRemoteClip = txt
+                    self.lastClipCount = ClipboardFiles.writeText(txt)
                 }
             case PKT_PING: sendPacketAsync(PKT_PONG, p)
             default: break
@@ -1379,10 +1445,27 @@ private final class MacHostSession: NSObject, SCStreamOutput, SCStreamDelegate {
         }
     }
 
+    // Tells the viewer why, so that it knows whether to come back. Takes 0.3 s at most.
+    // Tells the viewer why: 1 sent away, 2 comes back soon, 3 the screen may not be recorded.
+    func end(_ reason: UInt8) {
+        locked { ending = true }
+        let told = DispatchSemaphore(value: 0)
+        sendQueue.async { [weak self] in
+            if let self = self, self.alive, self.channel.send(PKT_BYE, Data([reason])) { Darwin.shutdown(self.fd, SHUT_WR) }
+            told.signal()
+        }
+        let limit = Date() + 0.3
+        _ = told.wait(timeout: .now() + 0.3)
+        // Closing with unread data around could discard the message on its way.
+        while alive, Date() < limit { usleep(5_000) }
+        stop()
+    }
+
     func stop() {
         frameLock.lock()
         guard running else { frameLock.unlock(); return }
         running = false
+        let quiet = stopAudio; stopAudio = nil
         latest = nil; cached = nil
         let stream = scStream
         scStream = nil
@@ -1392,6 +1475,9 @@ private final class MacHostSession: NSObject, SCStreamOutput, SCStreamDelegate {
         screens = HostDisplays(mode: screens.mode, list: screens.list, owner: nil)
         Darwin.shutdown(fd, SHUT_RDWR)
         frameLock.unlock()
+        quiet?()
+        HostSpeaker.shared.restore(for: self)
+        copies?.close(); drops?.close()
         DispatchQueue.main.async { [videoProbe] in videoProbe.close() }
         if let act = activity { ProcessInfo.processInfo.endActivity(act) }
         captureQueue.async { [self] in
@@ -1405,6 +1491,15 @@ private final class MacHostSession: NSObject, SCStreamOutput, SCStreamDelegate {
     }
 }
 
+let hostTakenReason = "另一台电脑正在控制它"
+let mutualBlockReason = "对方当前正在控制其他电脑，为防双向互控死机已自动拦截（请先在对方断开控制连接后再试）"
+
+// Names and reasons come from the other computer. Keep them to one short line.
+func oneLine(_ text: String, _ limit: Int = 64) -> String {
+    let hidden = CharacterSet.controlCharacters.union(.newlines).union(.illegalCharacters)
+    return String(String.UnicodeScalarView(text.unicodeScalars.filter { !hidden.contains($0) }).prefix(limit)).trimmingCharacters(in: .whitespaces)
+}
+
 final class MacHostServer {
     private let lock = NSLock()
     private var serverFd: Int32 = -1
@@ -1414,6 +1509,13 @@ final class MacHostServer {
     private var enabled = false
     private var _isBeingControlled = false
     var isBeingControlled: Bool { lock.lock(); defer { lock.unlock() }; return _isBeingControlled }
+    private var encrypted = false
+    var isEncrypted: Bool { lock.lock(); defer { lock.unlock() }; return encrypted } // the active connection
+    private var starts = 0
+    private let admission = DispatchQueue(label: "lanmac.host.admission", qos: .userInteractive)
+    private var greeting = 0 // connections that have not shown the PIN yet
+    private var failedAuth = 0, lockoutUntil: TimeInterval = 0
+    private var activeViewer = Data(), activeAttempt: UInt32 = 0
     private var standbyActivity: NSObjectProtocol? = nil
     private var pin: String = ""
     private let hostName = Host.current().localizedName ?? "Mac"
@@ -1421,6 +1523,8 @@ final class MacHostServer {
     var checkCanAcceptInbound: (() -> String?)?
 
     var isEnabled: Bool { lock.lock(); defer { lock.unlock() }; return enabled }
+    // False for the threads of an earlier start. Hosting may be off for just a moment.
+    private func isCurrent(_ start: Int) -> Bool { lock.lock(); defer { lock.unlock() }; return enabled && starts == start }
     var currentPin: String { lock.lock(); defer { lock.unlock() }; return pin }
     static func generateUniquePin() -> String {
         let chars = Array("abcdefghjkmnpqrstuvwxyz23456789")
@@ -1443,6 +1547,7 @@ final class MacHostServer {
         if enabled { lock.unlock(); return }
         self.pin = pin.isEmpty ? MacHostServer.generateUniquePin() : pin
         self.enabled = true
+        starts += 1
         // 24/7 Standby Anti-Sleep: allow display to dim/turn off to save battery while keeping Wi-Fi/EasyTier awake!
         if self.standbyActivity == nil {
             self.standbyActivity = ProcessInfo.processInfo.beginActivity(options: [.idleSystemSleepDisabled], reason: "LanDesk Host Standby")
@@ -1460,7 +1565,8 @@ final class MacHostServer {
         startTcpAccept()
     }
 
-    func stop() {
+    // restarting: the app is about to quit, and viewers should try again for a while.
+    func stop(restarting: Bool = false) {
         lock.lock()
         enabled = false
         let sfd = serverFd; serverFd = -1
@@ -1474,7 +1580,7 @@ final class MacHostServer {
         if sfd >= 0 { Darwin.shutdown(sfd, SHUT_RDWR); Darwin.close(sfd) }
         if ufd >= 0 { Darwin.close(ufd) }
         if lfd >= 0 { Darwin.close(lfd) }
-        sess?.stop()
+        sess?.end(restarting ? 2 : 1)
         notifyControlled(false)
     }
 
@@ -1483,7 +1589,7 @@ final class MacHostServer {
         lock.lock()
         let sess = activeSession; activeSession = nil
         lock.unlock()
-        sess?.stop()
+        sess?.end(1)
         notifyControlled(false)
     }
 
@@ -1507,14 +1613,26 @@ final class MacHostServer {
 
     private func startLinkDiscovery() {
         let answer = discoveryAnswer
-        let fd = openLinkDiscovery(port: DISCOVERY_PORT)
-        guard fd >= 0 else { return }
-        lock.lock(); linkFd = fd; lock.unlock()
-        DispatchQueue.global(qos: .userInitiated).async { answerLinkDiscovery(fd, reply: answer) }
+        lock.lock(); let start = starts; lock.unlock()
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            var fd = openLinkDiscovery(port: DISCOVERY_PORT)
+            while fd < 0 { // Another copy may still be quitting.
+                sleep(2)
+                guard self?.isCurrent(start) == true else { return }
+                fd = openLinkDiscovery(port: DISCOVERY_PORT)
+            }
+            guard let self = self else { Darwin.close(fd); return }
+            self.lock.lock()
+            guard self.enabled, self.starts == start else { self.lock.unlock(); Darwin.close(fd); return }
+            self.linkFd = fd
+            self.lock.unlock()
+            answerLinkDiscovery(fd, reply: answer)
+        }
     }
 
     private func startUdpDiscovery() {
         let reply = discoveryAnswer
+        lock.lock(); let start = starts; lock.unlock()
         DispatchQueue.global(qos: .utility).async { [weak self] in
             let fd = Darwin.socket(AF_INET, SOCK_DGRAM, 0)
             guard fd >= 0 else { return }
@@ -1525,19 +1643,25 @@ final class MacHostServer {
             addr.sin_family = sa_family_t(AF_INET)
             addr.sin_port = DISCOVERY_PORT.bigEndian
             addr.sin_addr.s_addr = INADDR_ANY
-            let ok = withUnsafePointer(to: &addr) {
+            while withUnsafePointer(to: &addr, {
                 $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { Darwin.bind(fd, $0, socklen_t(MemoryLayout<sockaddr_in>.size)) }
+            }) != 0 {
+                sleep(2)
+                guard self?.isCurrent(start) == true else { Darwin.close(fd); return }
             }
-            guard ok == 0 else { Darwin.close(fd); return }
-            self?.lock.lock(); self?.udpFd = fd; self?.lock.unlock()
+            guard let self = self else { Darwin.close(fd); return }
+            self.lock.lock()
+            guard self.enabled, self.starts == start else { self.lock.unlock(); Darwin.close(fd); return }
+            self.udpFd = fd
+            self.lock.unlock()
 
             var buf = [UInt8](repeating: 0, count: 128)
-            while self?.isEnabled == true {
+            while self.isCurrent(start) {
                 var src = sockaddr_in(); var srcLen = socklen_t(MemoryLayout<sockaddr_in>.size)
                 let n = withUnsafeMutablePointer(to: &src) {
                     $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { Darwin.recvfrom(fd, &buf, buf.count, 0, $0, &srcLen) }
                 }
-                if n <= 0 { break }
+                if n < 0 { break } // An empty packet is harmless.
                 if let msg = String(bytes: buf[0..<n], encoding: .utf8), msg.hasPrefix("LANMAC_DISCOVER") {
                     _ = reply.withUnsafeBytes { raw in
                         withUnsafePointer(to: &src) {
@@ -1546,26 +1670,34 @@ final class MacHostServer {
                     }
                 }
             }
-            Darwin.close(fd)
+            // stop() closes it too. By now the number may belong to another connection.
+            self.lock.lock()
+            let mine = self.udpFd == fd && self.starts == start
+            if mine { self.udpFd = -1 }
+            self.lock.unlock()
+            if mine { Darwin.close(fd) }
         }
     }
 
     private func startTcpAccept() {
+        lock.lock(); let start = starts; lock.unlock()
         DispatchQueue.global(qos: .userInteractive).async { [weak self] in
             guard let self = self else { return }
-            let sfd = openHostListener(port: DEFAULT_PORT)
-            guard sfd >= 0 else {
-                self.lock.lock(); self.enabled = false; self.lock.unlock()
-                return
+            // Another copy may still hold the port, for instance while it is being replaced.
+            var sfd = openHostListener(port: DEFAULT_PORT)
+            while sfd < 0 {
+                sleep(2)
+                guard self.isCurrent(start) else { return }
+                sfd = openHostListener(port: DEFAULT_PORT)
             }
-            self.lock.lock(); self.serverFd = sfd; self.lock.unlock()
+            self.lock.lock()
+            guard self.enabled, self.starts == start else { self.lock.unlock(); Darwin.close(sfd); return }
+            self.serverFd = sfd
+            self.lock.unlock()
 
-            var failedAuth = 0
-            var lockoutUntil: TimeInterval = 0
-
-            while self.isEnabled {
+            while self.isCurrent(start) {
                 let cfd = acceptHostPeer(sfd)
-                if cfd < 0 { if !self.isEnabled { break } else { continue } }
+                if cfd < 0 { continue }
 
                 var nd: Int32 = 1; setsockopt(cfd, IPPROTO_TCP, TCP_NODELAY, &nd, socklen_t(MemoryLayout<Int32>.size))
                 var ns: Int32 = 1; setsockopt(cfd, SOL_SOCKET, SO_NOSIGPIPE, &ns, socklen_t(MemoryLayout<Int32>.size))
@@ -1573,96 +1705,160 @@ final class MacHostServer {
                 var sb: Int32 = 128 * 1024; setsockopt(cfd, SOL_SOCKET, SO_SNDBUF, &sb, socklen_t(MemoryLayout<Int32>.size))
                 setSocketTimeouts(cfd, readSec: 5, writeSec: 5)
 
-                let now = ProcessInfo.processInfo.systemUptime
-                if now < lockoutUntil {
-                    let rem = Int(ceil(lockoutUntil - now))
-                    _ = sendAll(cfd, buildPacket(PKT_HELLO_ERR, Data("密码错误次数过多，请 \(rem) 秒后再试".utf8)))
-                    Darwin.close(cfd); continue
-                }
-
-                guard let (t, p) = readPacket(cfd), t == PKT_HELLO_REQ, p.count >= 6 else { Darwin.close(cfd); continue }
-                let pinLen = Int(p[0])
-                guard p.count >= 1 + pinLen + 5 else { Darwin.close(cfd); continue }
-                let clientPin = String(data: p.subdata(in: 1..<(1 + pinLen)), encoding: .utf8) ?? ""
-                if clientPin != self.pin {
-                    failedAuth += 1; usleep(300_000)
-                    if failedAuth >= 5 { lockoutUntil = ProcessInfo.processInfo.systemUptime + 60.0; failedAuth = 0 }
-                    _ = sendAll(cfd, buildPacket(PKT_HELLO_ERR, Data("密码 (PIN) 不正确".utf8)))
-                    Darwin.close(cfd); continue
-                }
-                failedAuth = 0
-
-                // Layer 1 Anti-Deadlock Guard: reject reverse/mutual control while THIS Mac is actively controlling others!
-                if let blockReason = self.checkCanAcceptInbound?(), !blockReason.isEmpty {
-                    _ = sendAll(cfd, buildPacket(PKT_HELLO_ERR, Data(blockReason.utf8)))
-                    Darwin.close(cfd); continue
-                }
-
+                // Someone who connects and says nothing must not keep the others waiting.
                 self.lock.lock()
-                let prev = self.activeSession; self.activeSession = nil
+                let waiting = self.greeting
+                if waiting < 32 { self.greeting += 1 }
                 self.lock.unlock()
-                if let old = prev { old.stop(); self.notifyControlled(false); usleep(120_000) }
-
-                setSocketTimeouts(cfd, readSec: 12, writeSec: 5)
-                let off = 1 + pinLen
-                let reqW = Int((UInt16(p[off]) << 8) | UInt16(p[off + 1]))
-                let reqFps = max(5, min(60, Int(p[off + 4])))
-                var reqBps = 8000
-                if p.count >= off + 7 {
-                    let kb = Int((UInt16(p[off + 5]) << 8) | UInt16(p[off + 6]))
-                    if kb >= 150 && kb <= 16000 { reqBps = kb }
-                }
-                let isWan = reqBps <= 4500, isFast = reqBps >= 16000
-                if isWan { var wb: Int32 = 64 * 1024; setsockopt(cfd, SOL_SOCKET, SO_SNDBUF, &wb, socklen_t(MemoryLayout<Int32>.size)) }
-
-                let sources: HostDisplays
-                do { sources = try HostDisplays.prepare() }
-                catch {
-                    let reason = (error as? HostDisplayError)?.rawValue ?? "无法获取被控 Mac 的显示器列表"
-                    _ = sendAll(cfd, buildPacket(PKT_HELLO_ERR, Data(reason.utf8)))
-                    Darwin.close(cfd); continue
-                }
-                guard self.isEnabled, self.currentPin == clientPin else { Darwin.close(cfd); continue }
-                let display = sources.list[0]
-                let initialTier: UInt8 = (reqW > 0 && reqW <= 640) ? 4 : ((reqW > 0 && reqW <= 1280) ? 3 : ((reqW > 0 && reqW <= 1600) ? 2 : automaticStart(fast: isFast)))
-                let baseFps = (initialTier == 4) ? 60 : reqFps
-                let bounds = CGDisplayBounds(display.displayID)
-                guard !bounds.isEmpty, !bounds.isInfinite else {
-                    _ = sendAll(cfd, buildPacket(PKT_HELLO_ERR, Data(HostDisplayError.unavailable.rawValue.utf8)))
-                    Darwin.close(cfd); continue
-                }
-                let (outW, outH) = computeHostStreamSize(bounds: bounds, nativeWidth: nativePixelWidth(display.displayID), tier: initialTier)
-
-                var okP = Data()
-                okP.append(UInt8((outW >> 8) & 0xFF)); okP.append(UInt8(outW & 0xFF))
-                okP.append(UInt8((outH >> 8) & 0xFF)); okP.append(UInt8(outH & 0xFF))
-                let sw = Int(bounds.width), sh = Int(bounds.height)
-                okP.append(UInt8((sw >> 8) & 0xFF)); okP.append(UInt8(sw & 0xFF))
-                okP.append(UInt8((sh >> 8) & 0xFF)); okP.append(UInt8(sh & 0xFF))
-                okP.append(Data("MAC|\(self.hostName)".utf8))
-                guard sendAll(cfd, buildPacket(PKT_HELLO_OK, okP)) else { Darwin.close(cfd); continue }
-
-                let session = MacHostSession(fd: cfd, screens: sources, streamW: outW, streamH: outH, fps: baseFps, isWan: isWan, initialTier: initialTier, bounds: bounds, fast: isFast)
-                self.lock.lock()
-                guard self.enabled, self.serverFd == sfd, self.pin == clientPin else {
-                    self.lock.unlock(); Darwin.close(cfd); continue
-                }
-                self.activeSession = session
-                self.lock.unlock()
-                self.notifyControlled(true)
-                session.start()
-
-                DispatchQueue.global(qos: .userInteractive).async { [weak self] in
-                    session.runReceiveLoop()
-                    guard let self = self else { return }
-                    var cleared = false
-                    self.lock.lock()
-                    if self.activeSession === session { self.activeSession = nil; cleared = true }
-                    self.lock.unlock()
-                    if cleared { self.notifyControlled(false) }
+                guard waiting < 32 else { Darwin.close(cfd); continue }
+                DispatchQueue.global(qos: .userInteractive).async {
+                    if waiting >= 16 { self.turnAway(cfd, "对方正忙，请稍后再试") }
+                    let login = waiting >= 16 ? nil : self.greet(cfd)
+                    self.lock.lock(); self.greeting -= 1; self.lock.unlock()
+                    guard let login = login else { Darwin.close(cfd); return }
+                    self.admission.async { if !self.admit(login, listener: sfd) { Darwin.close(cfd) } }
                 }
             }
         }
+    }
+
+    private struct Login {
+        let channel: PacketChannel
+        let pin: String
+        let request: Data // without the PIN or its proof
+    }
+
+    // Seconds until PINs are accepted again.
+    private var lockout: Int { lock.lock(); defer { lock.unlock() }; return Int(ceil(max(0, lockoutUntil - ProcessInfo.processInfo.systemUptime))) }
+
+    // Gives the reason before anything has been read. Closing right away could discard it,
+    // and a viewer would take that for a version without encryption.
+    private func turnAway(_ cfd: Int32, _ reason: String) {
+        guard sendAll(cfd, buildPacket(PKT_HELLO_ERR, Data(reason.utf8))) else { return }
+        Darwin.shutdown(cfd, SHUT_WR)
+        let deadline = ProcessInfo.processInfo.systemUptime + 1
+        for _ in 0..<1024 { if recvExact(cfd, 1, deadline: deadline) == nil { return } }
+    }
+
+    // Lets in only who knows the PIN. If not, the caller closes the connection.
+    private func greet(_ cfd: Int32) -> Login? {
+        let limit = 1024, deadline = ProcessInfo.processInfo.systemUptime + 10
+        func tooMany() -> String? { let wait = lockout; return wait > 0 ? "密码错误次数过多，请 \(wait) 秒后再试" : nil }
+        // Encrypted viewers prove that they know the PIN. Windows and older versions send it.
+        let pin = currentPin
+        var channel = PacketChannel(fd: cfd), keys: LinkKeys?
+        if let reason = tooMany() { turnAway(cfd, reason); return nil }
+        guard var (t, p) = readPacket(cfd, limit: limit, deadline: deadline) else { return nil }
+        if t == PKT_KEY_REQ {
+            guard let (sealed, agreed) = acceptEncryption(cfd, request: p) else { return nil }
+            (channel, keys) = (sealed, agreed)
+            guard let hello = sealed.read(limit: limit, deadline: deadline) else { return nil }
+            (t, p) = hello
+        }
+        guard t == PKT_HELLO_REQ, p.count >= 6 else { return nil }
+        let pinLen = Int(p[0])
+        guard p.count >= 1 + pinLen + 5 else { return nil }
+        let secret = p.subdata(in: 1..<(1 + pinLen))
+        let proofs = keys?.proofs(pin: pin)
+        let right = proofs?.accepts(secret) ?? (String(data: secret, encoding: .utf8) == pin)
+        // Several may be guessing at the same time.
+        if let reason = tooMany() { _ = channel.send(PKT_HELLO_ERR, Data(reason.utf8)); return nil }
+        lock.lock()
+        failedAuth = right ? 0 : failedAuth + 1
+        if failedAuth >= 5 { lockoutUntil = ProcessInfo.processInfo.systemUptime + 60; failedAuth = 0 }
+        lock.unlock()
+        guard right else {
+            usleep(300_000)
+            _ = channel.send(PKT_HELLO_ERR, Data("密码 (PIN) 不正确".utf8))
+            return nil
+        }
+        if let proofs = proofs { guard channel.send(PKT_HOST_PROOF, proofs.own) else { return nil } }
+        return Login(channel: channel, pin: pin, request: p.subdata(in: (1 + pinLen)..<p.count))
+    }
+
+    // Starts the session, in place of an earlier one. If not, the caller closes the connection.
+    private func admit(_ login: Login, listener: Int32) -> Bool {
+        let channel = login.channel, cfd = channel.fd, p = login.request, pin = login.pin
+        // Layer 1 Anti-Deadlock Guard: reject reverse/mutual control while THIS Mac is actively controlling others!
+        if let blockReason = checkCanAcceptInbound?(), !blockReason.isEmpty {
+            _ = channel.send(PKT_HELLO_ERR, Data(blockReason.utf8))
+            return false
+        }
+        // On a bad network an attempt may arrive after the viewer has given up on it.
+        var next: UInt8 = 0
+        if Darwin.recv(cfd, &next, 1, MSG_PEEK | MSG_DONTWAIT) == 0 { return false }
+        let viewer = p.count >= 20 ? Data(p[8..<16]) : Data()
+        let attempt = p.count >= 20 ? p[16..<20].reduce(UInt32(0)) { $0 << 8 | UInt32($1) } : 0
+        // An attempt nobody made by hand must not throw out someone else.
+        lock.lock()
+        let prev = activeSession
+        if prev != nil, !viewer.isEmpty, viewer == activeViewer, attempt <= activeAttempt { lock.unlock(); return false }
+        let taken = prev != nil && p.count >= 20 && p[7] & 1 == 1 && viewer != activeViewer
+        if !taken { activeSession = nil }
+        lock.unlock()
+        if taken { _ = channel.send(PKT_HELLO_ERR, Data(hostTakenReason.utf8)); return false }
+        if let old = prev { old.end(1); self.notifyControlled(false); usleep(120_000) }
+
+        setSocketTimeouts(cfd, readSec: 12, writeSec: 5)
+        let reqW = Int((UInt16(p[0]) << 8) | UInt16(p[1]))
+        let reqFps = max(5, min(60, Int(p[4])))
+        var reqBps = 8000
+        if p.count >= 7 {
+            let kb = Int((UInt16(p[5]) << 8) | UInt16(p[6]))
+            if kb >= 150 && kb <= 16000 { reqBps = kb }
+        }
+        let isWan = reqBps <= 4500, isFast = reqBps >= 16000
+        if isWan { var wb: Int32 = 64 * 1024; setsockopt(cfd, SOL_SOCKET, SO_SNDBUF, &wb, socklen_t(MemoryLayout<Int32>.size)) }
+
+        let sources: HostDisplays
+        do { sources = try HostDisplays.prepare() }
+        catch {
+            let reason = (error as? HostDisplayError)?.rawValue ?? "无法获取被控 Mac 的显示器列表"
+            _ = channel.send(PKT_HELLO_ERR, Data(reason.utf8))
+            return false
+        }
+        guard self.isEnabled, self.currentPin == pin else { return false }
+        let display = sources.list[0]
+        let initialTier: UInt8 = (reqW > 0 && reqW <= 640) ? 4 : ((reqW > 0 && reqW <= 1280) ? 3 : ((reqW > 0 && reqW <= 1600) ? 2 : automaticStart(fast: isFast)))
+        let baseFps = (initialTier == 4) ? 60 : reqFps
+        let bounds = CGDisplayBounds(display.displayID)
+        guard !bounds.isEmpty, !bounds.isInfinite else {
+            _ = channel.send(PKT_HELLO_ERR, Data(HostDisplayError.unavailable.rawValue.utf8))
+            return false
+        }
+        let (outW, outH) = computeHostStreamSize(bounds: bounds, nativeWidth: nativePixelWidth(display.displayID), tier: initialTier)
+
+        var okP = Data()
+        okP.append(UInt8((outW >> 8) & 0xFF)); okP.append(UInt8(outW & 0xFF))
+        okP.append(UInt8((outH >> 8) & 0xFF)); okP.append(UInt8(outH & 0xFF))
+        let sw = Int(bounds.width), sh = Int(bounds.height)
+        okP.append(UInt8((sw >> 8) & 0xFF)); okP.append(UInt8(sw & 0xFF))
+        okP.append(UInt8((sh >> 8) & 0xFF)); okP.append(UInt8(sh & 0xFF))
+        okP.append(Data("MAC|\(self.hostName)".utf8))
+        guard channel.send(PKT_HELLO_OK, okP) else { return false }
+
+        let session = MacHostSession(fd: cfd, screens: sources, streamW: outW, streamH: outH, fps: baseFps, isWan: isWan, initialTier: initialTier, bounds: bounds, fast: isFast, channel: channel)
+        self.lock.lock()
+        guard self.enabled, self.serverFd == listener, self.pin == pin else {
+            self.lock.unlock(); return false
+        }
+        self.activeSession = session
+        self.activeViewer = viewer; self.activeAttempt = attempt
+        self.encrypted = channel.isEncrypted
+        self.lock.unlock()
+        self.notifyControlled(true)
+        session.start()
+
+        DispatchQueue.global(qos: .userInteractive).async { [weak self] in
+            session.runReceiveLoop()
+            guard let self = self else { return }
+            var cleared = false
+            self.lock.lock()
+            if self.activeSession === session { self.activeSession = nil; cleared = true }
+            self.lock.unlock()
+            if cleared { self.notifyControlled(false) }
+        }
+        return true
     }
 }
 
@@ -1966,6 +2162,8 @@ final class RemoteTileSession {
     var startZoomed: Bool
     var qualityPending = false // chosen while the picture is paused
     var name: String, routeInfo: String
+    var knownName: String // from before the host said who it is. Finds the saved PIN.
+    var pinToRemember: String? // once it has worked
     var isWindowsHost = false, connecting = false, connected = false, isZoomed = false, isPaused = false, usedSavedPin = false
     var isPoppedOut = false, popoutFocused = false, popoutMinimized = false
     var relayOnly = false // mesh sessions only
@@ -1987,9 +2185,24 @@ final class RemoteTileSession {
         ProcessInfo.processInfo.systemUptime - metricsTime < 3 ? latestMetrics : nil
     }
     var statusText = "在线待连（双击输入密码连接）"
+    private(set) var ended = false // and statusText says why
+    var refusedPins = Set<String>()
 
     let renderer = H264HardwareRenderer()
     var containerView: TileContainerView!
+    // Set while a lost connection is being restored. "connecting" stays true as well.
+    private(set) var reconnecting = false
+    private(set) var isEncrypted = false
+    private(set) var copies: FileExchange?, drops: FileExchange? // main thread
+    // The last change of this Mac's clipboard that both sides have, and the last text.
+    var clipCount = -1, clipText = "", clipTime: TimeInterval = 0, clipFromRemote = false
+    private var clipLost = false, lastFocus: TimeInterval = 0
+    private var pastes = 0, waitingPaste = 0
+    private var heard: TimeInterval = 0, refusal: String? // only used by the session's thread
+    private var player: RemoteAudioPlayer?, audioMode: UInt8 = 0
+    private var channel: PacketChannel? // with sockFd, protected by sendLock
+    private var cable: WiredInterface?, knownCables: [WiredInterface] = [], rerouting = false, checkingCable = false
+    private var secondsConnected = 0
     private var alive = false, sockFd: Int32 = -1, frameCounter = 0
     private var sessionGen: UInt64 = 0
     private var lastMoveTime: TimeInterval = 0
@@ -2000,7 +2213,8 @@ final class RemoteTileSession {
 
     init(key: String, host: String, port: UInt16, pin: String, name: String, routeInfo: String, wanMode: Bool, useSocks5: Bool, startZoomed: Bool, isWanAutoDiscovered: Bool, controller: UnifiedAppController) {
         self.key = key; self.host = host; self.port = port; self.pin = pin
-        self.name = name.isEmpty ? host : name; self.routeInfo = routeInfo
+        self.name = name.isEmpty ? host : oneLine(name); self.routeInfo = routeInfo
+        knownName = self.name
         self.wanMode = wanMode; self.useSocks5 = useSocks5; self.startZoomed = startZoomed
         self.isWanAutoDiscovered = isWanAutoDiscovered; self.controller = controller
     }
@@ -2012,6 +2226,8 @@ final class RemoteTileSession {
         let myGen = sessionGen
         sendLock.unlock()
         self.pin = newPin
+        self.ended = false
+        self.clipLost = !clipFromRemote // It may have copied something newer meanwhile.
         self.hostControl = nil
         self.latestMetrics = nil
         self.lastRttMs = 0
@@ -2022,6 +2238,7 @@ final class RemoteTileSession {
         self.usedSavedPin = usedSavedPin
         self.alive = true
         self.connecting = true
+        self.reconnecting = false
         self.connected = false
         self.statusText = usedSavedPin ? "正在使用记住的密码连接..." : "正在验证密码并连接..."
         controller?.setOutboundActive(key: key, active: true)
@@ -2037,22 +2254,23 @@ final class RemoteTileSession {
     }
     func failRouteChange(_ reason: String) {
         connecting = false
-        statusText = reason
+        statusText = reason; ended = true
         notifyUI()
     }
 
     func stop() {
-        alive = false; connecting = false; connected = false
-        sendLock.lock(); let fd = sockFd; sendLock.unlock()
+        sendLock.lock()
+        alive = false; connecting = false; connected = false; reconnecting = false
         // Only shutdown here so sessionLoop's defer drains sendQueue and closes fd exactly once!
-        if fd >= 0 { Darwin.shutdown(fd, SHUT_RDWR) }
+        if sockFd >= 0 { Darwin.shutdown(sockFd, SHUT_RDWR) }
+        sendLock.unlock()
         controller?.setOutboundActive(key: key, active: false)
     }
 
     func disconnectToStandby() {
         stop()
         lastFps = 0; lastRttMs = 0
-        statusText = "在线待连（双击输入密码连接）"
+        statusText = "在线待连（双击输入密码连接）"; ended = false
         notifyUI()
     }
     func takeFpsAndPing() {
@@ -2066,7 +2284,106 @@ final class RemoteTileSession {
         let perf = renderer.takePerformance()
         lastFps = Int((Double(perf.displayed) / interval).rounded())
         decodeMs = perf.decodeMs; displayMs = perf.displayMs; skipped = perf.skipped
-        if connected { sendPing() }
+        if controller?.focusedPopoutTile === self { lastFocus = now }
+        if connected { sendPing(); checkCable() }
+    }
+    // What was copied there belongs here while the user works with that screen. It may
+    // arrive just after they have moved on to another one.
+    private var takesClipboard: Bool {
+        guard isPoppedOut else { return false }
+        let focus = controller?.focusedPopoutTile
+        return focus == nil || focus === self || ProcessInfo.processInfo.systemUptime - lastFocus < 3
+    }
+    // Once a second. TCP would take several seconds to notice a pulled cable, and would
+    // never move to one that is plugged in later.
+    private func checkCable() {
+        guard isEncrypted, !useSocks5, !wanMode, !checkingCable else { return }
+        secondsConnected += 1
+        sendLock.lock(); let current = cable, known = knownCables; sendLock.unlock()
+        guard current != nil || secondsConnected % 5 == 0 else { return }
+        checkingCable = true
+        let host = self.host, port = self.port, gen = sessionGen, again = secondsConnected % 60 == 0
+        DispatchQueue.global(qos: .utility).async { [weak self] in
+            var leave = false
+            if let current { leave = !current.isUp }
+            else {
+                // One that was there before may just not have answered in time.
+                let active = WiredInterface.active()
+                if !active.isEmpty, again || active.contains(where: { !known.contains($0) }),
+                   let path = findDirectPath(to: host, port: DISCOVERY_PORT, interfaces: active) {
+                    let test = path.connect(port: port)
+                    leave = test >= 0
+                    if test >= 0 { Darwin.close(test) }
+                }
+            }
+            DispatchQueue.main.async {
+                guard let self = self else { return }
+                self.checkingCable = false
+                guard leave, self.connected, self.isActiveGeneration(gen) else { return }
+                self.sendLock.lock()
+                self.rerouting = true
+                if self.sockFd >= 0 { Darwin.shutdown(self.sockFd, SHUT_RDWR) }
+                self.sendLock.unlock()
+            }
+        }
+    }
+
+    // MARK: Sound, pictures and files. Main thread only.
+
+    // Follows the state of the window and the settings. Called at least once a second.
+    func updateAudio() {
+        let wanted: UInt8 = connected && isEncrypted && isPoppedOut ? (controller?.soundMode ?? 0) : 0
+        guard wanted != audioMode else { return }
+        audioMode = wanted
+        if connected { sendSetConfig(0x0A, wanted) }
+        sendLock.lock(); let old = player; sendLock.unlock()
+        let new = wanted == 0 ? nil : old ?? RemoteAudioPlayer(reserveMs: wanMode ? 120 : 40) // takes a moment
+        sendLock.lock(); player = new; sendLock.unlock()
+        if new == nil { old?.stop() }
+    }
+
+    // Holds back Cmd+V while the copied files are still on their way. Returns false if
+    // there is nothing to wait for.
+    func pasteWhenDelivered() -> Bool {
+        guard connected, let copies, copies.isDelivering else { return false }
+        guard waitingPaste == 0 else { return true } // Pressed again, or held down.
+        pastes += 1
+        let mine = pastes
+        waitingPaste = mine
+        copies.whenDelivered { [weak self] ok in
+            DispatchQueue.main.async {
+                guard let self = self, self.waitingPaste == mine else { return }
+                self.waitingPaste = 0
+                guard ok, self.copies === copies, self.connected, self.isPoppedOut else { return }
+                // The key may have been released meanwhile.
+                self.sendKeyRaw(vk: 0x5B, down: true, ext: true)
+                self.sendKeyRaw(vk: 0x56, down: true); self.sendKeyRaw(vk: 0x56, down: false)
+                if !NSEvent.modifierFlags.contains(.command) { self.sendKeyRaw(vk: 0x5B, down: false, ext: true) }
+            }
+        }
+        return true
+    }
+
+    // Clicking or typing elsewhere meanwhile would make the paste land in the wrong place.
+    func forgetPaste() { waitingPaste = 0 }
+
+    private func makeExchanges(gen: UInt64, over link: PacketChannel) -> (copies: FileExchange, drops: FileExchange) {
+        func make(_ type: UInt8) -> FileExchange {
+            // Only what was copied over there may arrive here, never dropped files.
+            FileExchange(slow: wanMode, accepts: { [weak self] purpose in
+                type == PKT_FILE && purpose != .drop && self?.takesClipboard == true
+            }, send: { [weak self] in self?.sendUncounted(type, $0, over: link) }, deliver: { [weak self] purpose, urls in
+                guard let self = self, self.isActiveGeneration(gen), let controller = self.controller else { throw TransferError("连接已断开。") }
+                try DispatchQueue.main.sync { try controller.applyRemoteFiles(purpose, urls, from: self) }
+                return "已复制到本机，可以粘贴"
+            }, status: { [weak self] state in
+                DispatchQueue.main.async {
+                    guard let self = self, self.isActiveGeneration(gen) else { return }
+                    self.popoutController?.showTransfer(state, lane: type)
+                }
+            })
+        }
+        return (make(PKT_FILE), make(PKT_DROP))
     }
     private func isActiveGeneration(_ gen: UInt64) -> Bool {
         sendLock.lock(); defer { sendLock.unlock() }
@@ -2075,41 +2392,50 @@ final class RemoteTileSession {
 
     private final class Outgoing {
         let type: UInt8
-        var packet: Data
-        init(_ type: UInt8, _ packet: Data) { self.type = type; self.packet = packet }
+        var payload: Data
+        init(_ type: UInt8, _ payload: Data) { self.type = type; self.payload = payload }
     }
     private var sendTail: Outgoing?
 
     // Collapse only adjacent unsent moves or cumulative ACKs. A button, key,
     // or configuration event is an ordering boundary and cannot be crossed.
     func sendPacket(_ type: UInt8, _ payload: Data = Data(), expected: UInt64? = nil) {
-        let packet = buildPacket(type, payload)
         sendLock.lock()
         defer { sendLock.unlock() }
-        let fd = sockFd, gen = sessionGen
-        guard fd >= 0, alive, connected, expected == nil || expected == gen else { return }
+        let gen = sessionGen
+        guard let link = channel, alive, connected, expected == nil || expected == gen else { return }
         if (type == PKT_MOUSE_MOVE || type == PKT_FRAME_ACK), let tail = sendTail, tail.type == type {
-            tail.packet = packet
+            tail.payload = payload
             return
         }
         if type == PKT_MOUSE_MOVE && pendingSendCount >= 8 { return }
         guard pendingSendCount < 128 else { return }
-        let next = Outgoing(type, packet)
+        let next = Outgoing(type, payload)
         sendTail = next
         pendingSendCount += 1
         sendQueue.async { [weak self] in
             guard let self = self else { return }
             self.sendLock.lock()
             if self.sendTail === next { self.sendTail = nil }
-            let current = self.alive && self.sockFd == fd && self.sessionGen == gen
-            let bytes = next.packet
+            let current = self.alive && self.channel === link && self.sessionGen == gen
+            let bytes = next.payload
             self.sendLock.unlock()
-            let ok = !current || sendAll(fd, bytes)
+            let ok = !current || link.send(type, bytes)
             self.sendLock.lock()
-            let same = self.sockFd == fd && self.sessionGen == gen
-            if same { self.pendingSendCount = max(0, self.pendingSendCount - 1) }
+            if self.channel === link && self.sessionGen == gen { self.pendingSendCount = max(0, self.pendingSendCount - 1) }
             self.sendLock.unlock()
-            if !ok && same { self.stop() }
+            if !ok { Darwin.shutdown(link.fd, SHUT_RDWR) } // The reader decides what happens next.
+        }
+    }
+    // Files limit themselves. They must not be left out, nor count against the mouse.
+    private func sendUncounted(_ type: UInt8, _ payload: Data, over link: PacketChannel) {
+        sendLock.lock()
+        defer { sendLock.unlock() }
+        guard channel === link, alive else { return }
+        sendQueue.async { [weak self] in
+            guard let self = self else { return }
+            self.sendLock.lock(); let current = self.channel === link; self.sendLock.unlock()
+            if current && !link.send(type, payload) { Darwin.shutdown(link.fd, SHUT_RDWR) }
         }
     }
     // Hosts before 4.8 would answer an unknown level with the thumbnail.
@@ -2136,7 +2462,7 @@ final class RemoteTileSession {
     }
     func sendMouseBtn(_ btn: UInt8, down: Bool, nx: UInt16, ny: UInt16) {
         guard connected && isZoomed else { return }
-        if down { sentClicks &+= 1 }
+        if down { sentClicks &+= 1; forgetPaste() }
         lastBtnNx = nx; lastBtnNy = ny
         if btn == 0 { leftBtnDown = down } else if btn == 1 { rightBtnDown = down } else { midBtnDown = down }
         sendPacket(PKT_MOUSE_BTN, Data([btn, down ? 1 : 0, UInt8(nx >> 8), UInt8(nx & 0xFF), UInt8(ny >> 8), UInt8(ny & 0xFF)]))
@@ -2158,98 +2484,227 @@ final class RemoteTileSession {
         if midBtnDown { midBtnDown = false; sendPacket(PKT_MOUSE_BTN, Data([2, 0, UInt8(lastBtnNx >> 8), UInt8(lastBtnNx & 0xFF), UInt8(lastBtnNy >> 8), UInt8(lastBtnNy & 0xFF)])) }
     }
 
+    // One connection after another, until it ends for good.
     private func sessionLoop(gen: UInt64) {
-        // Single-shot manual connection: ZERO automatic reconnect storm!
-        var fd: Int32 = -1
-        var endStatus = "已断开（双击输入密码重连）"
-        defer {
+        var policy = ReconnectPolicy()
+        let viewer = Data((0..<8).map { _ in UInt8.random(in: 0...255) })
+        var attempt: UInt32 = 0
+        while true {
+            attempt += 1
+            let mark = viewer + withUnsafeBytes(of: attempt.bigEndian) { Data($0) }
+            let (end, status) = runConnection(gen: gen, mark: mark) { if $0 { policy.connected(at: steadyTime()) } }
+            let delay = isActiveGeneration(gen) ? policy.wait(after: end, at: steadyTime(), heard: heard) : nil
             sendLock.lock()
-            let isCurrent = (self.sessionGen == gen)
-            if sockFd == fd { sockFd = -1; pendingSendCount = 0 }
+            let mine = sessionGen == gen, wanted = mine && alive
+            if mine {
+                let again = wanted && delay != nil
+                connecting = again; reconnecting = again
+                connected = false
+                if !again { alive = false }
+            }
             sendLock.unlock()
-            if fd >= 0 {
-                Darwin.shutdown(fd, SHUT_RDWR)
-                sendQueue.sync {}
-                Darwin.close(fd)
-            }
-            if isCurrent {
-                let wasAlive = alive
-                alive = false; connecting = false; connected = false; lastFps = 0
-                controller?.setOutboundActive(key: key, active: false)
-                if wasAlive { statusText = endStatus }
+            guard mine else { return }
+            lastFps = 0
+            controller?.setOutboundActive(key: key, active: false)
+            guard wanted, let delay else {
+                if wanted { statusText = status; ended = true }
                 notifyUI()
+                return
             }
+            statusText = end == .restarting ? "对方正在重新启动，稍后自动连接..." : (refusal.map { $0 + "，稍后自动重试..." } ?? "连接中断，正在自动重连...")
+            notifyUI()
+            let resume = ProcessInfo.processInfo.systemUptime + delay
+            while ProcessInfo.processInfo.systemUptime < resume, isActiveGeneration(gen) { usleep(50_000) }
+            guard isActiveGeneration(gen) else { return } // stop() has tidied up already.
+            controller?.setOutboundActive(key: key, active: true)
         }
+    }
 
-        statusText = "正在验证密码并连接..."; notifyUI()
-        var cable: DirectPath?
+    private func openSocket() -> (fd: Int32, cable: WiredInterface?) {
         if !useSocks5 && !wanMode {
             // The same Mac may also be at the other end of a cable.
-            cable = findDirectPath(to: host, port: DISCOVERY_PORT)
-            if let path = cable {
-                fd = path.connect(port: port)
-                if fd < 0 { cable = nil }
+            if let path = findDirectPath(to: host, port: DISCOVERY_PORT) {
+                let fd = path.connect(port: port)
+                if fd >= 0 { return (fd, path.interface) }
             }
-            let label = cable?.interface.label ?? "局域网"
-            DispatchQueue.main.async { [weak self] in self?.routeInfo = label }
         }
-        if fd < 0 {
-            fd = useSocks5 ? connectViaSocks5(proxyHost: "127.0.0.1", proxyPort: 10880, targetHost: host, targetPort: port) : connectTcp(host, port: port, timeoutSec: 5)
-        }
-        if fd < 0 { endStatus = useSocks5 ? "连接失败：通道未就绪（双击重试）" : "连接失败（双击重试）"; return }
+        return (useSocks5 ? connectViaSocks5(proxyHost: "127.0.0.1", proxyPort: 10880, targetHost: host, targetPort: port) : connectTcp(host, port: port, timeoutSec: 5), nil)
+    }
 
-        sendLock.lock()
-        guard sessionGen == gen, alive else { sendLock.unlock(); return }
-        sockFd = fd; pendingSendCount = 0; sendTail = nil
-        sendLock.unlock()
-        setSocketTimeouts(fd, readSec: 5, writeSec: 5)
+    // Returns how it ended and what to show if that was the last attempt. Calls back once
+    // the connection has proven useful, with whether the host can say goodbye.
+    private func runConnection(gen: UInt64, mark: Data, onConnected: (Bool) -> Void) -> (LinkEnd, String) {
+        refusal = nil
+        var fd: Int32 = -1
+        func release() {
+            sendLock.lock()
+            if sockFd == fd { sockFd = -1; channel = nil; pendingSendCount = 0; sendTail = nil }
+            sendLock.unlock()
+            guard fd >= 0 else { return }
+            Darwin.shutdown(fd, SHUT_RDWR)
+            sendQueue.sync {}
+            Darwin.close(fd)
+            fd = -1
+        }
+        defer { release() }
+        let noRoute = (LinkEnd.lost, useSocks5 ? "连接失败：通道未就绪（双击重试）" : "连接失败（双击重试）")
+        let noAnswer = (LinkEnd.lost, "连接失败：对方没有响应（双击重试）")
+        if !reconnecting { statusText = "正在验证密码并连接..."; notifyUI() }
+        var wire: WiredInterface?
+        func open() -> Bool {
+            release()
+            (fd, wire) = openSocket()
+            guard fd >= 0 else { return false }
+            setSocketTimeouts(fd, readSec: 5, writeSec: 5)
+            sendLock.lock()
+            defer { sendLock.unlock() }
+            guard sessionGen == gen, alive else { return false }
+            sockFd = fd; pendingSendCount = 0; sendTail = nil
+            return true
+        }
+        // Until the host has shown that it knows the PIN, its words could be anyone's.
+        // They then only select one of our own messages, and nothing is forgotten.
+        func refused(_ said: String, proven: Bool) -> (LinkEnd, String) {
+            if said.contains("互控") || said.contains("正在控制") {
+                if proven && said == hostTakenReason { return (.final, "\(hostTakenReason)（双击重新连接）") }
+                if proven && !reconnecting { onMain { $0.controller?.showMutualBlockedAlert(target: $0.name, reason: mutualBlockReason) } }
+                return (.final, "已拦截: \(mutualBlockReason)")
+            }
+            if said.contains("不正确") {
+                let wrong = pin
+                DispatchQueue.main.async { [weak self] in self?.refusedPins.insert(wrong) }
+                if usedSavedPin && !reconnecting {
+                    onMain { $0.controller?.showConnectPinAlert(for: $0, expiredSaved: true) }
+                    return (.final, "记住的密码不正确，请重新输入对方最新密码")
+                }
+                return (.final, "认证失败: 密码不正确（双击重输密码）")
+            }
+            let reason = said.contains("次数过多") ? "密码错误次数过多，请一分钟后再试" : (proven ? oneLine(said, 120) : "对方拒绝了连接")
+            refusal = reason
+            return (.lost, "连接失败: \(reason)（双击重试）")
+        }
+        // Alerts must not hold up the main queue. This Mac may be controlled meanwhile.
+        func onMain(_ work: @escaping (RemoteTileSession) -> Void) {
+            DispatchQueue.main.async { [weak self] in
+                RunLoop.main.perform(inModes: [.common]) {
+                    guard let self = self, self.sessionGen == gen, !self.connected else { return } // "connecting" may not be cleared yet.
+                    work(self)
+                }
+            }
+        }
+
+        // Agree on keys first. Older versions and Windows hang up on that.
+        let memory = LinkMemory()
+        let mustEncrypt = memory.mustEncrypt(key: key, name: name)
+        var link: PacketChannel, proofs: LinkProofs?
+        guard open() else { return noRoute }
+        var offer = offerEncryption(fd)
+        if case .unsupported = offer { // Or it was just restarting.
+            usleep(300_000)
+            guard isActiveGeneration(gen), open() else { return noRoute }
+            offer = offerEncryption(fd)
+        }
+        switch offer {
+        case .ready(let sealed, let keys):
+            link = sealed
+            proofs = keys.proofs(pin: pin)
+        case .refused(let reason): return refused(reason, proven: false)
+        case .failed: return noAnswer
+        case .unsupported:
+            if reconnecting { return noAnswer }
+            guard memory.mayUsePlain(key: key, name: name) else {
+                onMain { $0.controller?.askForPlain($0, usedEncryptionBefore: mustEncrypt) }
+                return (.final, "连接失败：对方不支持加密（双击重试）")
+            }
+            guard open() else { return noRoute }
+            link = PacketChannel(fd: fd)
+        }
+        let label = wire?.label ?? (useSocks5 || wanMode ? nil : "局域网")
+        if let label { DispatchQueue.main.async { [weak self] in self?.routeInfo = label } }
 
         let wantMain = isZoomed || startZoomed
         let reqW: UInt16 = wantMain ? 1920 : 480, reqH: UInt16 = wantMain ? 1080 : 320
         // The highest value tells the host to spend bandwidth on lower latency.
-        let reqBps: UInt16 = wanMode ? 2600 : (cable != nil ? 16000 : 9000)
-        let pinData = Data(pin.utf8).prefix(64)
-        var hello = Data([UInt8(pinData.count)])
-        hello.append(pinData)
+        let reqBps: UInt16 = wanMode ? 2600 : (wire != nil ? 16000 : 9000)
+        let secret = proofs?.own ?? Data(pin.utf8).prefix(64)
+        var hello = Data([UInt8(secret.count)])
+        hello.append(secret)
         hello.append(contentsOf: [UInt8(reqW >> 8), UInt8(reqW & 0xFF), UInt8(reqH >> 8), UInt8(reqH & 0xFF), 60, UInt8(reqBps >> 8), UInt8(reqBps & 0xFF)])
-        guard sendAll(fd, buildPacket(PKT_HELLO_REQ, hello)) else { endStatus = "发送认证请求失败（双击重试）"; return }
-
-        guard let (ht, hp) = readPacket(fd) else { endStatus = "连接超时，对方未响应（双击重试）"; return }
-        if ht == PKT_HELLO_ERR {
-            let reason = String(data: hp, encoding: .utf8) ?? "密码错误"
-            if reason.contains("互控") || reason.contains("正在控制") {
-                endStatus = "已拦截: \(reason)"
-                let targetName = self.name
-                DispatchQueue.main.async { [weak self] in self?.controller?.showMutualBlockedAlert(target: targetName, reason: reason) }
-            } else if self.usedSavedPin && reason.contains("密码") {
-                endStatus = "已记住的密码已失效，请重新输入对方最新密码"
-                DispatchQueue.main.async { [weak self] in
-                    guard let s = self else { return }
-                    s.controller?.clearTrustedPin(key: s.key, name: s.name)
-                    s.controller?.showConnectPinAlert(for: s, expiredSaved: true)
-                }
-            } else {
-                endStatus = "认证失败: \(reason)（双击重输密码）"
-            }
-            return
+        if proofs != nil { hello.append(reconnecting ? 1 : 0); hello.append(mark) } // whether the user asked for it, and which attempt this is
+        guard link.send(PKT_HELLO_REQ, hello), var answer = link.read() else { return noAnswer }
+        var proven = false
+        if let proofs, answer.0 != PKT_HELLO_ERR {
+            guard answer.0 == PKT_HOST_PROOF, proofs.accepts(answer.1) else { return (.final, "连接失败：对方无法证明身份，可能有人冒充") }
+            guard let next = link.read() else { return noAnswer }
+            answer = next
+            proven = true
         }
-        guard ht == PKT_HELLO_OK, hp.count >= 4 else { endStatus = "协议异常（双击重试）"; return }
+        let (ht, hp) = answer
+        // The user has agreed to rely on hosts that cannot prove anything.
+        if ht == PKT_HELLO_ERR { return refused(String(data: hp, encoding: .utf8) ?? "密码不正确", proven: proven || proofs == nil) }
+        guard ht == PKT_HELLO_OK, hp.count >= 4 else { return (.final, "连接失败：协议异常（双击重试）") }
+        if proofs != nil { memory.usedEncryption(key: key, name: name) }
 
-        setSocketTimeouts(fd, readSec: 15, writeSec: 5)
+        // The host answers a ping every second. Older ones are given more time.
+        setSocketTimeouts(fd, readSec: proofs == nil ? 15 : (wanMode ? 10 : 5), writeSec: 5)
         streamW = Int((UInt16(hp[0]) << 8) | UInt16(hp[1]))
         streamH = Int((UInt16(hp[2]) << 8) | UInt16(hp[3]))
         if hp.count > 8, let rn = String(data: hp.subdata(in: 8..<hp.count), encoding: .utf8) {
-            if rn.hasPrefix("WIN|") { isWindowsHost = true; let c = String(rn.dropFirst(4)); if !c.isEmpty { name = c } }
-            else if rn.hasPrefix("MAC|") { isWindowsHost = false; let c = String(rn.dropFirst(4)); if !c.isEmpty { name = c } }
-            else if !rn.isEmpty && name.isEmpty { name = rn }
+            if rn.hasPrefix("WIN|") { isWindowsHost = true; let c = oneLine(String(rn.dropFirst(4))); if !c.isEmpty { name = c } }
+            else if rn.hasPrefix("MAC|") { isWindowsHost = false; let c = oneLine(String(rn.dropFirst(4))); if !c.isEmpty { name = c } }
+            else if !rn.isEmpty && name.isEmpty { name = oneLine(rn) }
         }
 
-        guard isActiveGeneration(gen) else { return }
+        // The name it just told us.
+        if proofs != nil { memory.usedEncryption(key: "", name: name) } else { memory.allowPlain(key: key, name: name) }
+        guard isActiveGeneration(gen) else { return noAnswer }
         renderer.resetFormat()
         _ = renderer.takePerformance()
         statLock.lock(); frameCounter = 0; statLock.unlock()
         var decodedSeq: UInt32 = 0
-        connecting = false; connected = true; statusText = "在线"; notifyUI()
+        let cables = WiredInterface.active()
+        let lanes = link.isEncrypted ? makeExchanges(gen: gen, over: link) : nil
+        sendLock.lock()
+        let current = alive && sessionGen == gen // The user may have cancelled meanwhile.
+        if current {
+            channel = link
+            cable = wire; knownCables = cables; rerouting = false
+            isEncrypted = link.isEncrypted
+        }
+        sendLock.unlock()
+        guard current else { return noAnswer }
+        heard = steadyTime()
+        defer {
+            let lost = lanes?.copies.isDelivering == true, last = heard
+            lanes?.copies.close(); lanes?.drops.close()
+            DispatchQueue.main.async { [weak self] in
+                // Something that was copied just before the end may not have arrived.
+                if let self = self, lost || self.clipTime > last - 1 { self.clipLost = true }
+                guard let self = self, self.copies === lanes?.copies else { return }
+                self.copies = nil; self.drops = nil
+            }
+        }
+        DispatchQueue.main.async { [weak self] in
+            guard let self = self, self.isActiveGeneration(gen) else { return }
+            // What the other side knew about this connection is gone.
+            self.hostControl = nil; self.latestMetrics = nil
+            self.audioMode = 0; self.secondsConnected = 0
+            self.copies = lanes?.copies; self.drops = lanes?.drops
+            if self.clipLost { self.clipLost = false; self.clipCount = -1; self.clipText = "" }
+            self.leftBtnDown = false; self.rightBtnDown = false; self.midBtnDown = false
+            self.containerView?.videoView.forgetModifiers()
+            if let p = self.pinToRemember, p == self.pin { self.controller?.saveTrustedPin(key: self.key, name: self.knownName, pin: p) }
+            self.pinToRemember = nil; self.refusedPins = []
+            if self.controller?.focusedPopoutTile === self { self.controller?.syncLocalClipboardTo(self) }
+        }
+        sendLock.lock()
+        let still = alive && sessionGen == gen
+        if still { connecting = false; reconnecting = false; connected = true; statusText = "在线" }
+        sendLock.unlock()
+        guard still else { return noAnswer }
+        notifyUI()
+        let since = heard
+        var useful = false
         if !isWindowsHost { sendSetConfig(0x09, 1) }
 
         if isWindowsHost && preferredQuality > 4 { preferredQuality = 1 }
@@ -2275,8 +2730,22 @@ final class RemoteTileSession {
         }
 
         while alive && connected {
-            guard let (pktType, payload) = readPacket(fd), isActiveGeneration(gen) else { break }
-            if pktType == PKT_H264_AU {
+            guard let (pktType, payload) = link.read(), isActiveGeneration(gen) else { break }
+            heard = steadyTime()
+            // A host that cannot show its screen must not look like one that has recovered.
+            if !useful, pktType == PKT_H264_AU || heard - since > 10 { useful = true; onConnected(link.isEncrypted) }
+            if pktType == PKT_FILE { if lanes?.copies.handle(payload) == false { break } }
+            else if pktType == PKT_DROP { if lanes?.drops.handle(payload) == false { break } }
+            else if pktType == PKT_AUDIO {
+                sendLock.lock(); let sound = player; sendLock.unlock()
+                sound?.play(payload)
+            } else if pktType == PKT_BYE {
+                switch payload.first {
+                case 2: return (.restarting, "对方已退出（双击重新连接）")
+                case 3: return (.final, "对方 Mac 停止了屏幕录制，或没有屏幕录制权限（双击重试）")
+                default: return (.final, "对方已断开连接（双击重新连接）")
+                }
+            } else if pktType == PKT_H264_AU {
                 if payload.count > 1 {
                     statLock.lock(); frameCounter += 1; statLock.unlock()
                     decodedSeq &+= 1
@@ -2316,8 +2785,12 @@ final class RemoteTileSession {
                     displayNames = parts.isEmpty ? ["屏幕 1"] : parts
                 }
                 notifyUI()
-            } else if pktType == PKT_CLIP_TEXT && isPoppedOut && (controller?.focusedPopoutTile === self || controller?.focusedPopoutTile == nil) {
-                if let txt = String(data: payload, encoding: .utf8) { controller?.applyRemoteClipboard(txt) }
+            } else if pktType == PKT_CLIP_TEXT {
+                guard let txt = String(data: payload, encoding: .utf8) else { continue }
+                DispatchQueue.main.async { [weak self] in
+                    guard let self = self, self.isActiveGeneration(gen), self.takesClipboard else { return }
+                    self.controller?.applyRemoteClipboard(txt, from: self)
+                }
             } else if pktType == PKT_PONG && payload.count >= 8 {
                 var sentNs: UInt64 = 0
                 for i in 0..<8 { sentNs = (sentNs << 8) | UInt64(payload[i]) }
@@ -2331,6 +2804,8 @@ final class RemoteTileSession {
                 }
             }
         }
+        sendLock.lock(); let moving = rerouting; sendLock.unlock()
+        return (moving ? .rerouting : .lost, "已断开（双击输入密码重连）")
     }
 
     private func notifyUI() { DispatchQueue.main.async { [weak self] in self?.controller?.onTileStateChanged() } }
@@ -2460,8 +2935,24 @@ final class TileVideoView: NSView {
         standbyCard.addSubview(actionPill)
 
         addSubview(standbyCard)
+        registerForDraggedTypes([.fileURL])
     }
     required init?(coder: NSCoder) { fatalError() }
+
+    // Files dropped on the big window go to Downloads on the remote Mac.
+    private func canDrop() -> Bool { session?.isPoppedOut == true && session?.connected == true && session?.drops != nil }
+    override func draggingEntered(_ sender: NSDraggingInfo) -> NSDragOperation {
+        guard canDrop() else { return [] }
+        session?.popoutController?.showDropHint(true)
+        return .copy
+    }
+    override func draggingExited(_ sender: NSDraggingInfo?) { session?.popoutController?.showDropHint(false) }
+    override func performDragOperation(_ sender: NSDraggingInfo) -> Bool {
+        session?.popoutController?.showDropHint(false)
+        guard canDrop(), let urls = sender.draggingPasteboard.readObjects(forClasses: [NSURL.self], options: [.urlReadingFileURLsOnly: true]) as? [URL], !urls.isEmpty else { return false }
+        session?.drops?.offer(urls, purpose: .drop)
+        return true
+    }
     override var acceptsFirstResponder: Bool { return true }
 
     override func layout() {
@@ -2523,14 +3014,13 @@ final class TileVideoView: NSView {
             iconLayer.strokeColor = (sel ? TechTheme.cyanGlow : TechTheme.textSecondary).cgColor
             nameLabel.stringValue = s.name
             subLabel.stringValue = s.routeInfo.isEmpty ? s.host : "\(s.host)  ·  \(s.routeInfo)"
-            let hasSaved = !(controller?.loadTrustedPin(key: s.key, name: s.name).isEmpty ?? true)
-            let isErr = s.statusText.contains("失败") || s.statusText.contains("拦截") || s.statusText.contains("失效")
+            let hasSaved = !(controller?.loadTrustedPin(key: s.key, name: s.knownName).isEmpty ?? true)
             if s.connecting {
-                actionPill.stringValue = s.relayOnly ? "◌ " + s.statusText : "◌ 正在建立加密视频通道..."
+                actionPill.stringValue = "◌ " + s.statusText
                 actionPill.textColor = TechTheme.pinText
                 actionPill.layer?.backgroundColor = TechTheme.pinFill.cgColor
                 actionPill.layer?.borderColor = TechTheme.cyanGlow.cgColor
-            } else if isErr {
+            } else if s.ended {
                 actionPill.stringValue = s.statusText
                 actionPill.textColor = TechTheme.crimsonText
                 actionPill.layer?.backgroundColor = TechTheme.crimsonFill.cgColor
@@ -2643,11 +3133,14 @@ final class TileVideoView: NSView {
 
     override func performKeyEquivalent(with event: NSEvent) -> Bool {
         guard let s = session, s.isPoppedOut, !isInjectedOrControlled(event) else { return false }
+        let paste = event.keyCode == 0x09 && event.modifierFlags.intersection([.command, .shift, .option, .control]) == .command
+        if !paste { s.forgetPaste() }
         if handleControllerHotkey(event) { return true }
         // Guarantee Tab / Shift+Tab reaches remote OS instead of macOS AppKit focus loop!
         if event.keyCode == 0x30 {
             s.sendKeyRaw(vk: 0x09, down: true); s.sendKeyRaw(vk: 0x09, down: false); return true
         }
+        if paste, s.pasteWhenDelivered() { return true }
         if event.modifierFlags.contains(.command), let vk = macKeyCodeToWinVK[event.keyCode] {
             s.sendKeyRaw(vk: vk, down: true); s.sendKeyRaw(vk: vk, down: false); return true
         }
@@ -2655,6 +3148,7 @@ final class TileVideoView: NSView {
     }
     override func keyDown(with event: NSEvent) {
         guard let s = session, !isInjectedOrControlled(event) else { return }
+        s.forgetPaste()
         if handleControllerHotkey(event) { return }
         // The Mission Control key (F3). It has no Windows key code.
         if event.keyCode == 0xA0 {
@@ -2872,6 +3366,10 @@ final class PopoutBigScreenController: NSObject, NSWindowDelegate {
     var fullBtn: TechPillButton!
     var isFullscreen = false
     var closingProgrammatically = false
+    private var transferBtn: TechPillButton!
+    private var transfer: (lane: UInt8, state: FileExchange.Status)?
+    private var transferBegan: [UInt8: Date] = [:]
+    private var transferTimer: Timer?
 
     init(session: RemoteTileSession, controller: UnifiedAppController, cascadeIdx: Int) {
         self.session = session
@@ -2986,8 +3484,68 @@ final class PopoutBigScreenController: NSObject, NSWindowDelegate {
         }
         rootView.addSubview(fsPill)
 
+        transferBtn = TechPillButton(title: "", target: self, action: #selector(actionTransfer))
+        transferBtn.isHidden = true
+        rootView.addSubview(transferBtn)
+
         layoutContent()
         updateTelemetry()
+    }
+
+    // Copying something small is over in a moment and needs no message.
+    func showTransfer(_ state: FileExchange.Status, lane: UInt8) {
+        func size(_ bytes: Int64) -> String { ByteCountFormatter.string(fromByteCount: bytes, countStyle: .file) }
+        let visible = !transferBtn.isHidden && transfer?.lane == lane
+        func progress(_ text: String, _ part: Double) {
+            let began = transferBegan[lane] ?? Date()
+            transferBegan[lane] = began
+            guard visible || lane == PKT_DROP || Date().timeIntervalSince(began) > 0.4 else { return }
+            present("\(text) \(Int(part * 100))% · 点击取消", state, lane)
+        }
+        switch state {
+        case .sending(let title, let part): progress("正在传送\(title)", part); return
+        case .receiving(let title, let part): progress("正在接收\(title)", part); return
+        case .idle: if visible { hideTransfer() }
+        case .ready(let title, let bytes): present("已复制\(title)（\(size(bytes))），在远端按 ⌘V 时开始传送", state, lane, seconds: 5)
+        case .waiting(let title, let bytes): present("⬇ 对方复制了\(title)（\(size(bytes))），点击传到本机", state, lane, seconds: 30)
+        case .finished(let text): if visible || lane == PKT_DROP { present("✓ " + text, state, lane, seconds: 3) }
+        case .failed(let text): present("没有传送成功：" + text, state, lane, seconds: 8, error: true)
+        }
+        transferBegan[lane] = nil
+    }
+    func showDropHint(_ on: Bool) {
+        if on { present("松开后存到「\(session?.name ?? "")」的「下载」", .idle, 0) } else if transfer?.lane == 0 { hideTransfer() }
+    }
+    private func present(_ text: String, _ state: FileExchange.Status, _ lane: UInt8, seconds: TimeInterval? = nil, error: Bool = false) {
+        transferTimer?.invalidate(); transferTimer = nil
+        transfer = (lane, state)
+        if error { transferBtn.applyStyle(fill: TechTheme.crimsonFill, hover: TechTheme.crimsonFill, border: TechTheme.crimsonBorder, text: TechTheme.crimsonText) }
+        else { transferBtn.applyStyle(fill: TechTheme.pinFill, hover: TechTheme.pillHover, border: TechTheme.cyanGlow, text: TechTheme.textPrimary) }
+        transferBtn.title = text
+        transferBtn.toolTip = text
+        transferBtn.isHidden = false
+        layoutTransfer()
+        if let seconds { transferTimer = Timer.scheduledTimer(withTimeInterval: seconds, repeats: false) { [weak self] _ in self?.hideTransfer() } }
+    }
+    private func hideTransfer() {
+        transferTimer?.invalidate(); transferTimer = nil
+        transferBtn.isHidden = true
+        transfer = nil
+    }
+    private func layoutTransfer() {
+        let width = min(rootView.bounds.width - 24, ceil(transferBtn.attributedTitle.size().width) + 36)
+        transferBtn.frame = NSRect(x: (rootView.bounds.width - width) / 2, y: 18, width: width, height: 28)
+    }
+    @objc private func actionTransfer() {
+        guard let (lane, state) = transfer else { return }
+        let exchange = lane == PKT_DROP ? session?.drops : session?.copies
+        switch state {
+        case .waiting: exchange?.fetch()
+        case .sending, .receiving: exchange?.cancel()
+        default: break
+        }
+        hideTransfer()
+        window.makeFirstResponder(session?.containerView.videoView)
     }
 
     func attachVideoView(_ vv: TileVideoView) {
@@ -3029,6 +3587,7 @@ final class PopoutBigScreenController: NSObject, NSWindowDelegate {
         if let vv = session?.containerView.videoView, vv.superview === videoHost {
             vv.frame = videoHost.bounds
         }
+        layoutTransfer()
         fsPill.isHidden = !isFullscreen
         if isFullscreen {
             if fsExpanded {
@@ -3063,6 +3622,7 @@ final class PopoutBigScreenController: NSObject, NSWindowDelegate {
     func invalidateTimers() {
         fsCollapseTimer?.invalidate()
         fsCollapseTimer = nil
+        hideTransfer()
     }
 
     @objc func actionToggleFsPin() {
@@ -3096,21 +3656,23 @@ final class PopoutBigScreenController: NSObject, NSWindowDelegate {
                 ? "键鼠已授权 · 点击 \(s.sentClicks) 次，对端收到 \(state.clicks) 次"
                 : "仅可观看。请在被控 Mac 的「系统设置 → 隐私与安全性」中允许 LanMac Pro 控制电脑，退出并重新打开。macOS 27.3 起在「系统与 App 保护覆盖」，更早在「辅助功能」。"
         } else { inputText = "当前被控端未报告键鼠权限" }
-        telePill.toolTip = [screenName, inputText].joined(separator: "\n")
+        let safety = !s.connected ? s.statusText : s.isEncrypted ? "连接已加密" : "连接没有加密。对方是 Windows 或 5.0 之前的版本。"
+        telePill.toolTip = [screenName, safety, inputText].joined(separator: "\n")
         let viewOnly = s.hostControl?.inputAllowed == false
         if viewOnly { nameLabel.stringValue = "仅观看 · 对端需授权键鼠控制" }
         if viewOnly { fsNameLbl.stringValue = "仅观看 · 对端需授权键鼠控制" }
         nameLabel.toolTip = inputText
         nameLabel.textColor = viewOnly ? TechTheme.amberText : TechTheme.textPrimary
-        statusDot.backgroundColor = (viewOnly ? TechTheme.amberBorder : TechTheme.emeraldBorder).cgColor
+        statusDot.backgroundColor = (viewOnly || !s.connected ? TechTheme.amberBorder : TechTheme.emeraldBorder).cgColor
         let dispTag = screenName.hasPrefix("LanMac 虚拟屏") ? " · 虚拟屏" : s.displayCount > 1 ? " · 屏\(s.curDisplayIdx + 1)/\(s.displayCount)" : ""
         telePill.stringValue = "\(s.streamW)×\(s.streamH) · \(s.lastFps)fps · \(Int(round(s.lastRttMs)))ms\(dispTag)"
         if s.hostControl?.extended == true {
             telePill.stringValue = "\(s.lastFps)fps · 虚拟扩展屏 · 切屏可看主屏"
         }
+        telePill.stringValue = s.connected ? (s.isEncrypted ? "🔒 " : "未加密 · ") + telePill.stringValue : s.statusText
         qualPop.selectItem(withTag: Int(s.preferredQuality))
         let qTag = s.qualityMode == 0 ? "自动" : (s.qualityMode == 4 ? "缩略" : "手动")
-        window.title = "LanMac Pro - [\(osTag)] \(s.name)\(dispTag) (\(s.streamW)×\(s.streamH) | \(qTag) | \(s.lastFps)fps | \(String(format: "%.1f", s.lastRttMs))ms | \(s.routeInfo) | 点×缩回宫格)"
+        window.title = "LanMac Pro - [\(osTag)] \(s.name)\(dispTag) (\(s.streamW)×\(s.streamH) | \(qTag) | \(s.lastFps)fps | \(String(format: "%.1f", s.lastRttMs))ms | \(s.routeInfo) | \(s.isEncrypted ? "已加密" : "未加密") | 点×缩回宫格)"
     }
 
     @objc func actionDock() { if let s = session { controller?.dockTileBackToWall(s) } }
@@ -3323,7 +3885,7 @@ final class WallContentView: NSView {
 }
 
 // MARK: - Unified App Controller (Auto-Role Switching Host + Controller!)
-final class UnifiedAppController: NSObject, NSApplicationDelegate, NSWindowDelegate {
+final class UnifiedAppController: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMenuItemValidation {
     let hostServer = MacHostServer()
     var window: NSWindow!
     var contentView: WallContentView!
@@ -3342,6 +3904,11 @@ final class UnifiedAppController: NSObject, NSApplicationDelegate, NSWindowDeleg
     var dispBtn: TechPillButton!
     var actBtn: TechPillButton!
     var permWarnBtn: TechPillButton!
+    var updateBtn: TechPillButton!
+    private let updater = AppUpdater()
+    private var newRelease: AppRelease?
+    private var updateBusy = false, relaunching = false
+    private var updateTimer: Timer?, cleanTimer: Timer?
     var statusSummary: NSTextField!
 
     var wanHubMode = false
@@ -3350,6 +3917,9 @@ final class UnifiedAppController: NSObject, NSApplicationDelegate, NSWindowDeleg
     var cmdAsCtrlForWin = true
     private let systemShortcuts = SystemShortcuts()
     private var forwardShortcuts = UserDefaults.standard.object(forKey: "forwardSystemShortcuts") as? Bool ?? true
+    private var playSound = UserDefaults.standard.object(forKey: "playRemoteSound") as? Bool ?? true
+    private var muteRemote = UserDefaults.standard.object(forKey: "muteRemoteSpeaker") as? Bool ?? true
+    var soundMode: UInt8 { playSound ? (muteRemote ? 1 : 2) : 0 } // as sent to the host
     var gridLayoutMode = 0
     var hostAllowed = true
     var isMinimized = false
@@ -3371,10 +3941,10 @@ final class UnifiedAppController: NSObject, NSApplicationDelegate, NSWindowDeleg
     private var relayRouteActive = false // last requested route, main thread
     private var etMeshSecret = ""
 
+    private var wanTicks = 0
     private var statsTimer: Timer?, wanTimer: Timer?, clipTimer: Timer?
     private var performance: VideoPerformancePanel?
     private var lastClipCount = NSPasteboard.general.changeCount
-    private var lastRemoteClip = ""
     private var wanScanBusy = false, forceExit = false
     private var lanDialogIps: [String] = []
     private var lanDialogRoute = ConnectionRoute.lan
@@ -3426,10 +3996,18 @@ final class UnifiedAppController: NSObject, NSApplicationDelegate, NSWindowDeleg
     }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
+        let atLogin = LoginItem.didLaunchApp
+        HostSpeaker.shared.restoreAll() // in case the last run ended while this Mac was silenced
+        DispatchQueue.global(qos: .utility).async { FileExchange.removeOldFiles() }
         NSApp.setActivationPolicy(.regular)
         buildMainMenu()
         buildMainWindow()
-        NSApp.activate(ignoringOtherApps: true)
+        // Nobody asked for the window after a restart. Stay out of the way.
+        if atLogin { window.miniaturize(nil) } else { NSApp.activate(ignoringOtherApps: true) }
+        if AppInstaller.isInstalled(Bundle.main.bundleURL), let wanted = UserDefaults.standard.object(forKey: LoginItem.requestKey) as? Bool {
+            UserDefaults.standard.removeObject(forKey: LoginItem.requestKey)
+            if wanted { try? LoginItem.set(true) }
+        }
 
         // Automatically start embedded Mac Host (0% GPU while idle; wakes on incoming connection!)
         hostServer.onStateChanged = { [weak self] active in
@@ -3448,7 +4026,7 @@ final class UnifiedAppController: NSObject, NSApplicationDelegate, NSWindowDeleg
         hostServer.checkCanAcceptInbound = { [weak self] in
             guard let self = self else { return nil }
             if self.hasActiveOutbound() {
-                return "对方当前正在控制其他电脑，为防双向互控死机已自动拦截（请先在对方断开控制连接后再试）"
+                return mutualBlockReason
             }
             return nil
         }
@@ -3464,8 +4042,10 @@ final class UnifiedAppController: NSObject, NSApplicationDelegate, NSWindowDeleg
         if wanHubMode {
             startManagedEasyTierAsync()
             wanTimer = Timer.scheduledTimer(withTimeInterval: 3.0, repeats: true) { [weak self] _ in
-                guard let self = self, !self.isMinimized else { return }
-                self.refreshWanPeers()
+                guard let self = self else { return }
+                // A Mac that nobody sits at must stay reachable, so only look less often.
+                self.wanTicks += 1
+                if !self.isMinimized || self.wanTicks % 5 == 0 { self.refreshWanPeers() }
             }
         } else if let ip = directIp, !ip.isEmpty {
             let wan = isMeshAddress(ip) || ip == "127.0.0.1"
@@ -3484,6 +4064,170 @@ final class UnifiedAppController: NSObject, NSApplicationDelegate, NSWindowDeleg
         }
         if let timer = statsTimer { RunLoop.main.add(timer, forMode: .common) }
         clipTimer = Timer.scheduledTimer(withTimeInterval: 0.5, repeats: true) { [weak self] _ in self?.checkLocalClipboard() }
+
+        checkForUpdate(manual: false)
+        updateTimer = Timer.scheduledTimer(withTimeInterval: 6 * 3600, repeats: true) { [weak self] _ in self?.checkForUpdate(manual: false) }
+        cleanTimer = Timer.scheduledTimer(withTimeInterval: 3600, repeats: true) { _ in DispatchQueue.global(qos: .utility).async { FileExchange.removeOldFiles() } }
+        if !AppInstaller.isInstalled(Bundle.main.bundleURL) && !UserDefaults.standard.bool(forKey: "skipInstallPrompt") {
+            onRunLoop { [weak self] in self?.offerInstall(canSkip: true) }
+        }
+    }
+
+    // MARK: - Installing and updating
+
+    // An alert opened from the main queue would hold back everything else sent there,
+    // such as a viewer connecting to this Mac. From the run loop it does not.
+    private func onRunLoop(_ work: @escaping () -> Void) {
+        RunLoop.main.perform(inModes: [.common], block: work)
+    }
+
+    private func showMessage(_ title: String, _ text: String, linkToPage: Bool = false) {
+        onRunLoop {
+            let alert = NSAlert()
+            alert.messageText = title
+            alert.informativeText = text
+            alert.addButton(withTitle: "好")
+            if linkToPage { alert.addButton(withTitle: "打开下载页") }
+            if alert.runModal() == .alertSecondButtonReturn { NSWorkspace.shared.open(AppUpdater.page) }
+        }
+    }
+
+    // The new copy takes over with the same options once this one has quit.
+    private func restart(from app: URL, previous: URL? = nil) {
+        do {
+            try AppInstaller.relaunch(app, arguments: rawArgs, previous: previous)
+            relaunching = true
+            menuForceQuit()
+            exit(0) // Older systems refuse to quit while an alert is open.
+        } catch { showMessage("已经装好，但没能自动重新打开", "请退出 LanMac Pro，再从「\(app.deletingLastPathComponent().path)」打开。") }
+    }
+
+    @objc func menuInstallApp() { offerInstall(canSkip: false) }
+    private func offerInstall(canSkip: Bool) {
+        guard !updateBusy else { return }
+        let app = Bundle.main.bundleURL, target = AppInstaller.destination
+        let alert = NSAlert()
+        if let there = AppInstaller.shortVersion(of: target).flatMap({ AppVersion($0) }), let mine = updater.current, there > mine {
+            alert.messageText = "「应用程序」里已有更新的 \(there) 版"
+            alert.informativeText = "现在打开的是旧的 \(mine) 版，可以删掉它。"
+            alert.addButton(withTitle: "打开 \(there) 版")
+            alert.addButton(withTitle: "继续用旧版")
+            if alert.runModal() == .alertFirstButtonReturn { restart(from: target) }
+            return
+        }
+        alert.messageText = "把 LanMac Pro 安装到「应用程序」？"
+        var text = "安装后可以从启动台或「应用程序」文件夹打开，并在 App 内直接更新。设置、密码和组网配置会保留，现在这份会移到废纸篓。"
+        if FileManager.default.fileExists(atPath: target.path), let old = AppInstaller.shortVersion(of: target) {
+            text += "\n\n「应用程序」里已有 \(old) 版，会被替换成这份 \(updater.current?.description ?? "") 版。"
+        }
+        alert.informativeText = text
+        alert.addButton(withTitle: "安装并重新打开")
+        alert.addButton(withTitle: "以后再说")
+        // Only the installed copy can register itself, so it does that when it starts.
+        let login = NSButton(checkboxWithTitle: "登录这台 Mac 时自动打开，重启后仍能远程连接", target: nil, action: nil)
+        login.state = .on
+        login.sizeToFit()
+        if #available(macOS 13.0, *) { alert.accessoryView = login }
+        alert.showsSuppressionButton = canSkip
+        alert.suppressionButton?.title = "不再提醒"
+        guard alert.runModal() == .alertFirstButtonReturn else {
+            if alert.suppressionButton?.state == .on { UserDefaults.standard.set(true, forKey: "skipInstallPrompt") }
+            return
+        }
+        let others = NSRunningApplication.runningApplications(withBundleIdentifier: Bundle.main.bundleIdentifier ?? "").filter { $0.processIdentifier != getpid() }
+        guard others.isEmpty else { showMessage("请先退出另一份 LanMac Pro", "它还在运行。退出后再安装一次。"); return }
+        do {
+            if try !AppInstaller.install(app) {
+                let note = NSAlert()
+                note.messageText = "已安装到「应用程序」"
+                note.informativeText = "原来那份没能移到废纸篓，请稍后手动删除，以免打开旧的一份。"
+                note.runModal()
+            }
+            UserDefaults.standard.set(login.state == .on, forKey: LoginItem.requestKey)
+            restart(from: target)
+        } catch { showMessage("没有安装成功", error.localizedDescription) }
+    }
+
+    func validateMenuItem(_ item: NSMenuItem) -> Bool {
+        guard item.action == #selector(menuToggleLogin) else { return true }
+        item.state = LoginItem.isOn ? .on : .off
+        return AppInstaller.isInstalled(Bundle.main.bundleURL)
+    }
+    @objc func menuToggleLogin() {
+        do { try LoginItem.set(!LoginItem.isOn) }
+        catch { showMessage("没能更改登录时自动打开", error.localizedDescription) }
+    }
+
+    // Windows, and versions before 5.0.
+    func askForPlain(_ tile: RemoteTileSession, usedEncryptionBefore: Bool) {
+        onRunLoop { [weak self, weak tile] in
+            guard let self = self, let tile = tile, !tile.connected else { return }
+            let alert = NSAlert()
+            alert.alertStyle = .warning
+            if usedEncryptionBefore {
+                alert.messageText = "「\(tile.name)」这次没有使用加密"
+                alert.informativeText = "以前连接它时是加密的。可能有人在冒充它，也可能是这个地址现在属于另一台电脑。不确定的话请取消，到那台电脑前看一下。"
+            } else {
+                alert.messageText = "「\(tile.name)」不支持加密连接"
+                alert.informativeText = "它可能是 Windows 电脑，或者装的是 5.0 之前的版本。继续的话，密码、画面和键盘输入都不加密，同一网络里的人有可能看到。\n\n如果它是 Mac，建议先更新它。选择继续后，连接这台设备不再询问。"
+            }
+            alert.addButton(withTitle: "取消")
+            alert.addButton(withTitle: "继续，不加密")
+            guard alert.runModal() == .alertSecondButtonReturn, !tile.connected, !tile.connecting else { return }
+            let memory = LinkMemory()
+            if usedEncryptionBefore { memory.forget(key: tile.key, name: tile.name) }
+            memory.allowPlain(key: tile.key, name: tile.name)
+            self.startConnection(tile, pin: tile.pin, usedSavedPin: tile.usedSavedPin)
+        }
+    }
+
+    @objc func menuCheckUpdate() { checkForUpdate(manual: true) }
+    private func checkForUpdate(manual: Bool) {
+        guard !updateBusy else { return }
+        Task { @MainActor [weak self] in
+            guard let self = self else { return }
+            do {
+                let found = try await self.updater.newRelease()
+                guard !self.updateBusy else { return }
+                self.newRelease = found
+                self.updateBtn.title = "更新到 \(found?.version.description ?? "")"
+                self.layoutWall()
+                guard manual else { return }
+                if found == nil { self.showMessage("已经是最新版本", "当前版本是 \(self.updater.current?.description ?? "未知")。") }
+                else { self.onRunLoop { self.actionUpdate() } }
+            } catch {
+                if manual { self.showMessage("没能检查更新", error.localizedDescription, linkToPage: true) }
+            }
+        }
+    }
+
+    @objc func actionUpdate() {
+        guard let release = newRelease, !updateBusy else { return }
+        let alert = NSAlert()
+        alert.messageText = "更新到 LanMac Pro \(release.version)？"
+        var text = "当前版本是 \(updater.current?.description ?? "未知")。需要下载约 \(max(1, release.size / 1_000_000)) MB，装好后会自动重新打开。"
+        if hostServer.isBeingControlled || hasActiveOutbound() { text += "\n\n正在进行的远程连接会断开，重新打开后可以再次连接。" }
+        let notes = release.notes.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !notes.isEmpty { text += "\n\n更新内容：\n" + notes.prefix(600) }
+        alert.informativeText = text
+        alert.addButton(withTitle: "下载并安装")
+        alert.addButton(withTitle: "以后再说")
+        guard alert.runModal() == .alertFirstButtonReturn, !updateBusy else { return }
+        updateBusy = true
+        updateBtn.title = "下载 0%"
+        Task { @MainActor [weak self] in
+            guard let self = self else { return }
+            do {
+                try await self.updater.install(release) { part in
+                    DispatchQueue.main.async { if self.updateBusy { self.updateBtn.title = part < 1 ? "下载 \(Int(part * 100))%" : "正在安装" } }
+                }
+                self.restart(from: Bundle.main.bundleURL, previous: AppInstaller.previous)
+            } catch {
+                self.updateBusy = false
+                self.updateBtn.title = "更新到 \(release.version)"
+                self.showMessage("没有更新成功", error.localizedDescription + "\n\n现在的版本不受影响，可以继续使用。", linkToPage: true)
+            }
+        }
     }
 
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { return true }
@@ -3497,9 +4241,14 @@ final class UnifiedAppController: NSObject, NSApplicationDelegate, NSWindowDeleg
             && tile?.connected == true && tile?.hostControl?.inputAllowed != false
             && tile?.popoutController?.window.isKeyWindow == true && tile?.popoutController?.window.isOnActiveSpace == true)
     }
+    // After an update or when the Mac restarts, viewers wait for this app to come back.
+    // Quitting it by hand is final.
+    private var comesBack: Bool {
+        relaunching || NSAppleEventManager.shared().currentAppleEvent?.attributeDescriptor(forKeyword: AEKeyword(kAEQuitReason)) != nil
+    }
     func applicationWillTerminate(_ notification: Notification) {
         systemShortcuts.forward(false)
-        hostServer.stop()
+        hostServer.stop(restarting: comesBack)
         closeAllTiles()
         stopManagedEasyTier()
     }
@@ -3556,6 +4305,14 @@ final class UnifiedAppController: NSObject, NSApplicationDelegate, NSWindowDeleg
     private func buildMainMenu() {
         let mainMenu = NSMenu()
         let appItem = NSMenuItem(); let appMenu = NSMenu()
+        let version = appMenu.addItem(withTitle: "LanMac Pro \(updater.current?.description ?? "")", action: nil, keyEquivalent: "")
+        version.isEnabled = false
+        appMenu.addItem(withTitle: "检查更新…", action: #selector(menuCheckUpdate), keyEquivalent: "")
+        if !AppInstaller.isInstalled(Bundle.main.bundleURL) {
+            appMenu.addItem(withTitle: "安装到「应用程序」…", action: #selector(menuInstallApp), keyEquivalent: "")
+        }
+        if #available(macOS 13.0, *) { appMenu.addItem(withTitle: "登录时自动打开", action: #selector(menuToggleLogin), keyEquivalent: "") }
+        appMenu.addItem(.separator())
         appMenu.addItem(withTitle: "退出 LanMac 全平台互控", action: #selector(menuForceQuit), keyEquivalent: "")
         appItem.submenu = appMenu; mainMenu.addItem(appItem)
 
@@ -3667,6 +4424,10 @@ final class UnifiedAppController: NSObject, NSApplicationDelegate, NSWindowDeleg
         permWarnBtn.applyStyle(fill: TechTheme.amberFill, hover: TechTheme.amberFill, border: TechTheme.amberBorder, text: TechTheme.amberText)
         permWarnBtn.isHidden = true; topBar.addSubview(permWarnBtn)
 
+        updateBtn = TechPillButton(title: "更新", target: self, action: #selector(actionUpdate))
+        updateBtn.applyStyle(fill: TechTheme.cyanFill, hover: TechTheme.cyanHover, border: TechTheme.cyanGlow, text: .white)
+        updateBtn.isHidden = true; topBar.addSubview(updateBtn)
+
         statusSummary = NSTextField(labelWithString: "全平台加密网就绪")
         statusSummary.textColor = TechTheme.pinText; statusSummary.font = NSFont.monospacedSystemFont(ofSize: 11.5, weight: .semibold); statusSummary.alignment = .right
         topBar.addSubview(statusSummary)
@@ -3678,7 +4439,7 @@ final class UnifiedAppController: NSObject, NSApplicationDelegate, NSWindowDeleg
     @discardableResult
     func addOrGetTile(ip: String, name: String, pin: String, wanMode: Bool, routeInfo: String, startZoomed: Bool, autoConnect: Bool, relayOnly: Bool = false) -> RemoteTileSession? {
         if let existing = tiles.first(where: { $0.key == ip }) {
-            if !name.isEmpty && existing.name == existing.host { existing.name = name }
+            if !name.isEmpty && existing.name == existing.host { existing.name = oneLine(name); existing.knownName = existing.name }
             if !routeInfo.isEmpty { existing.routeInfo = routeInfo }
             if autoConnect && !existing.connected && !existing.connecting && ensureOutboundAllowed(targetName: existing.name) {
                 setRelay(relayOnly, for: existing)
@@ -3706,12 +4467,13 @@ final class UnifiedAppController: NSObject, NSApplicationDelegate, NSWindowDeleg
     // Trusted per-device saved PIN storage (keyed by hostname AND IP so EasyTier DHCP IP changes never lose passwords!)
     private let savedPinsKey = "LanMacSavedDevicePins"
 
-    func loadTrustedPin(key: String, name: String) -> String {
+    // The address comes first. Any computer can give itself the name of another one.
+    func loadTrustedPin(key: String, name: String, except refused: Set<String> = []) -> String {
         guard let dict = UserDefaults.standard.dictionary(forKey: savedPinsKey) as? [String: String] else { return "" }
-        let nKey = "name:" + name.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        if !name.isEmpty, let p = dict[nKey], !p.isEmpty { return p }
         let iKey = "ip:" + key.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        if !key.isEmpty, let p = dict[iKey], !p.isEmpty { return p }
+        if !key.isEmpty, let p = dict[iKey], !p.isEmpty, !refused.contains(p) { return p }
+        let nKey = "name:" + name.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if !name.isEmpty, let p = dict[nKey], !p.isEmpty, !refused.contains(p) { return p }
         return ""
     }
 
@@ -3735,7 +4497,7 @@ final class UnifiedAppController: NSObject, NSApplicationDelegate, NSWindowDeleg
         guard ensureOutboundAllowed(targetName: tile.name) else { return }
         if tile.connected { popOutTile(tile) }
         else if !tile.connecting {
-            let saved = loadTrustedPin(key: tile.key, name: tile.name)
+            let saved = loadTrustedPin(key: tile.key, name: tile.knownName, except: tile.refusedPins)
             if !saved.isEmpty { startConnection(tile, pin: saved, usedSavedPin: true) }
             else { showConnectPinAlert(for: tile) }
         }
@@ -3806,7 +4568,7 @@ final class UnifiedAppController: NSObject, NSApplicationDelegate, NSWindowDeleg
         if alert.runModal() == .alertFirstButtonReturn {
             let p = pinField.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
             if !p.isEmpty && ensureOutboundAllowed(targetName: tile.name) {
-                if saveChk.state == .on { saveTrustedPin(key: tile.key, name: tile.name, pin: p) }
+                tile.pinToRemember = saveChk.state == .on ? p : nil
                 startConnection(tile, pin: p)
             }
         }
@@ -3828,7 +4590,10 @@ final class UnifiedAppController: NSObject, NSApplicationDelegate, NSWindowDeleg
         let resp = alert.runModal()
         if resp == .alertFirstButtonReturn {
             let p = pinField.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
-            if !p.isEmpty {
+            // Whoever pretends to be this Mac can try PINs at home. Short ones do not last.
+            if p.count < 8 && p != hostServer.currentPin {
+                showMessage("密码至少需要 8 位", "短密码容易被猜出来。可以点「随机换新密码」自动生成一个。")
+            } else if !p.isEmpty {
                 hostServer.updatePin(p)
                 UserDefaults.standard.set(p, forKey: "LanMacHostPin")
                 refreshTileUI()
@@ -3865,7 +4630,7 @@ final class UnifiedAppController: NSObject, NSApplicationDelegate, NSWindowDeleg
 
     func removeTile(_ tile: RemoteTileSession) {
         if tile.isPoppedOut { dockTileBackToWall(tile) }
-        tile.stop(); tile.containerView.removeFromSuperview()
+        tile.stop(); tile.updateAudio(); tile.containerView.removeFromSuperview()
         tiles.removeAll(where: { $0 === tile })
         if selectedTile === tile { selectedTile = tiles.first }
         layoutWall(); refreshTileUI()
@@ -3991,7 +4756,9 @@ final class UnifiedAppController: NSObject, NSApplicationDelegate, NSWindowDeleg
         hostToggleBtn.frame = NSRect(x: zoomToggleBtn.frame.maxX + 6, y: 9, width: hostServer.isBeingControlled ? 128 : 98, height: 28)
         hostPinBtn.frame = NSRect(x: hostToggleBtn.frame.maxX + 6, y: 9, width: 116, height: 28)
         layoutSeg.frame = NSRect(x: hostPinBtn.frame.maxX + 6, y: 11, width: 108, height: 24)
-        var curX = layoutSeg.frame.maxX
+        updateBtn.isHidden = newRelease == nil
+        layoutSeg.isHidden = compact && newRelease != nil // Make room for the update button.
+        var curX = layoutSeg.isHidden ? hostPinBtn.frame.maxX : layoutSeg.frame.maxX
         qualPop.isHidden = compact
         dispBtn.isHidden = compact
         if !compact {
@@ -4007,6 +4774,10 @@ final class UnifiedAppController: NSObject, NSApplicationDelegate, NSWindowDeleg
         if needPerm {
             permWarnBtn.frame = NSRect(x: addBtn.frame.maxX + 6, y: 9, width: 104, height: 28)
             sx = permWarnBtn.frame.maxX + 8
+        }
+        if !updateBtn.isHidden {
+            updateBtn.frame = NSRect(x: sx - 2, y: 9, width: 98, height: 28)
+            sx = updateBtn.frame.maxX + 8
         }
         let sumW = cw - sx - 12
         statusSummary.isHidden = sumW < 80
@@ -4045,6 +4816,7 @@ final class UnifiedAppController: NSObject, NSApplicationDelegate, NSWindowDeleg
 
     func refreshTileUI() {
         for t in tiles {
+            t.updateAudio()
             let isSel = (t === selectedTile)
             let hdr = t.containerView.headerView
             hdr.layer?.backgroundColor = (isSel ? TechTheme.hdrSelected : TechTheme.hdrNormal).cgColor
@@ -4068,7 +4840,8 @@ final class UnifiedAppController: NSObject, NSApplicationDelegate, NSWindowDeleg
             }
 
             let title = (t.name.caseInsensitiveCompare(t.host) == .orderedSame) ? t.name : "\(t.name)  (\(t.host))"
-            hdr.label.stringValue = t.connected && !t.routeInfo.isEmpty ? "\(title)  ·  \(t.routeInfo)" : title
+            let route = (t.routeInfo.isEmpty ? "" : "  ·  \(t.routeInfo)") + (t.isEncrypted ? "" : "  ·  未加密")
+            hdr.label.stringValue = t.connected ? title + route : title
             hdr.label.textColor = isSel ? .white : TechTheme.textPrimary
 
             if t.connected && t.isPoppedOut {
@@ -4087,12 +4860,12 @@ final class UnifiedAppController: NSObject, NSApplicationDelegate, NSWindowDeleg
                 hdr.metricPill.layer?.backgroundColor = TechTheme.emeraldFill.cgColor
                 hdr.metricPill.layer?.borderColor = TechTheme.emeraldBorder.cgColor
             } else if t.connecting {
-                hdr.metricPill.stringValue = "连接中..."
+                hdr.metricPill.stringValue = t.reconnecting ? "重连中..." : "连接中..."
                 hdr.metricPill.textColor = TechTheme.pinText
                 hdr.metricPill.layer?.backgroundColor = TechTheme.pinFill.cgColor
                 hdr.metricPill.layer?.borderColor = TechTheme.cyanGlow.cgColor
             } else {
-                let hasSaved = !loadTrustedPin(key: t.key, name: t.name).isEmpty
+                let hasSaved = !loadTrustedPin(key: t.key, name: t.knownName).isEmpty
                 hdr.metricPill.stringValue = !t.routeInfo.isEmpty ? "\(t.routeInfo)\(hasSaved ? " · ⚡" : "")" : (hasSaved ? "⚡ 已记密码" : "待连接")
                 hdr.metricPill.textColor = hasSaved ? TechTheme.pinText : TechTheme.textSecondary
                 hdr.metricPill.layer?.backgroundColor = (hasSaved ? TechTheme.pinFill : TechTheme.pillBg).cgColor
@@ -4133,7 +4906,7 @@ final class UnifiedAppController: NSObject, NSApplicationDelegate, NSWindowDeleg
         if let sel = selectedTile { qualPop.selectItem(withTag: Int(sel.preferredQuality)) }
         let popTag = pops > 0 ? " · \(pops)个大屏" : ""
         let wanTag = wanHubMode ? (wanGatewayOnline ? " · 🌐\(myWanIp.isEmpty ? "公网在线" : myWanIp)" : " · ⚠️重连中") : " · LAN \(myLocalIp)"
-        let roleDesc = hostServer.isBeingControlled ? "🔴 正在被远程控制" : ((hostAllowed && hostServer.isEnabled) ? "🟢 可被控(PIN:\(hostServer.currentPin))" : "⚪ 仅主控")
+        let roleDesc = hostServer.isBeingControlled ? "🔴 正在被远程控制\(hostServer.isEncrypted ? "" : "，未加密")" : ((hostAllowed && hostServer.isEnabled) ? "🟢 可被控(PIN:\(hostServer.currentPin))" : "⚪ 仅主控")
         window.title = "LanMac Pro 全平台监控控台（已连 \(conn)/在线 \(tiles.count)\(popTag)\(wanTag) | \(roleDesc)）"
         statusSummary.stringValue = "在线 \(tiles.count) 台\(popTag)\(wanTag)"
         layoutSeg.selectedSegment = gridLayoutMode
@@ -4152,8 +4925,11 @@ final class UnifiedAppController: NSObject, NSApplicationDelegate, NSWindowDeleg
             }
             let d = NSMenuItem(title: "⏏ 断开连接（回到在线待连）", action: #selector(ctxDisconnect), keyEquivalent: ""); d.target = self
             menu.addItem(d)
+        } else if tile.connecting {
+            let d = NSMenuItem(title: tile.reconnecting ? "⏏ 停止自动重连" : "⏏ 停止连接", action: #selector(ctxDisconnect), keyEquivalent: ""); d.target = self
+            menu.addItem(d)
         } else {
-            let hasSaved = !loadTrustedPin(key: tile.key, name: tile.name).isEmpty
+            let hasSaved = !loadTrustedPin(key: tile.key, name: tile.knownName).isEmpty
             let c = NSMenuItem(title: hasSaved ? "⚡ 使用已记住密码连接 \(tile.name)" : "🔑 输入密码连接 \(tile.name)", action: #selector(ctxZoom), keyEquivalent: ""); c.target = self
             let fp = NSMenuItem(title: hasSaved ? "🔑 重新输入 / 清除已存密码..." : "🔑 手动输入连接密码...", action: #selector(ctxForgetPin), keyEquivalent: ""); fp.target = self
             menu.addItem(c); menu.addItem(fp)
@@ -4332,6 +5108,7 @@ final class UnifiedAppController: NSObject, NSApplicationDelegate, NSWindowDeleg
                 guard let self = self else { return }
                 self.wanGatewayOnline = true
                 if !localWanIp.isEmpty { self.myWanIp = localWanIp }
+                if self.isMinimized { return }
                 for peer in peers {
                     // STANDBY ONLY (autoConnect: false): zero auto-connect, zero multi-machine storm!
                     self.addOrGetTile(ip: peer.ip, name: peer.name, pin: "", wanMode: true, routeInfo: peer.routeText, startZoomed: false, autoConnect: false)
@@ -4488,17 +5265,35 @@ final class UnifiedAppController: NSObject, NSApplicationDelegate, NSWindowDeleg
     }
 
     func syncLocalClipboardTo(_ tile: RemoteTileSession) {
-        guard tile.connected, let txt = NSPasteboard.general.string(forType: .string), !txt.isEmpty, txt != lastRemoteClip, txt.utf8.count <= 131072 else { return }
-        lastRemoteClip = txt; tile.sendPacket(PKT_CLIP_TEXT, Data(txt.utf8))
+        guard tile.connected else { return }
+        let count = NSPasteboard.general.changeCount
+        guard tile.clipCount != count else { return }
+        tile.clipCount = count; tile.clipTime = steadyTime(); tile.clipFromRemote = false
+        if let copies = tile.copies {
+            // Finder also puts the names of copied files there as text.
+            if let found = ClipboardFiles.read() {
+                tile.clipText = "" // The same text may be copied again afterwards.
+                copies.offer(found.purpose, found.files)
+                return
+            }
+            if ClipboardFiles.hasTextOnly() { copies.withdraw() }
+        }
+        guard ClipboardFiles.hasTextOnly(), let txt = NSPasteboard.general.string(forType: .string), !txt.isEmpty, txt != tile.clipText, txt.utf8.count <= 131072 else { return }
+        tile.clipText = txt; tile.sendPacket(PKT_CLIP_TEXT, Data(txt.utf8))
     }
 
-    func applyRemoteClipboard(_ txt: String) {
-        guard txt != lastRemoteClip else { return }
-        lastRemoteClip = txt
-        DispatchQueue.main.async { [weak self] in
-            NSPasteboard.general.clearContents(); NSPasteboard.general.setString(txt, forType: .string)
-            self?.lastClipCount = NSPasteboard.general.changeCount
-        }
+    func applyRemoteFiles(_ purpose: FileOffer.Purpose, _ urls: [URL], from tile: RemoteTileSession) throws {
+        noteRemoteCopy(try ClipboardFiles.write(purpose, urls), "", from: tile)
+    }
+
+    func applyRemoteClipboard(_ txt: String, from tile: RemoteTileSession) {
+        guard txt != tile.clipText else { return }
+        noteRemoteCopy(ClipboardFiles.writeText(txt), txt, from: tile)
+    }
+    private func noteRemoteCopy(_ count: Int, _ text: String, from tile: RemoteTileSession) {
+        tile.clipCount = count; tile.clipText = text; tile.clipFromRemote = true
+        // If the user has moved on to another remote screen, that one should get it as well.
+        if focusedPopoutTile == nil || focusedPopoutTile === tile { lastClipCount = count }
     }
 
     private func targetTileForActions(_ sender: Any? = nil) -> RemoteTileSession? {
@@ -4540,6 +5335,16 @@ final class UnifiedAppController: NSObject, NSApplicationDelegate, NSWindowDeleg
         UserDefaults.standard.set(forwardShortcuts, forKey: "forwardSystemShortcuts")
         updateSystemShortcuts()
     }
+    @objc func menuToggleSound(_ sender: NSMenuItem) {
+        playSound.toggle()
+        UserDefaults.standard.set(playSound, forKey: "playRemoteSound")
+        refreshTileUI()
+    }
+    @objc func menuToggleMuteRemote(_ sender: NSMenuItem) {
+        muteRemote.toggle()
+        UserDefaults.standard.set(muteRemote, forKey: "muteRemoteSpeaker")
+        refreshTileUI()
+    }
     @objc func menuToggleCmdMap(_ sender: NSMenuItem) { cmdAsCtrlForWin.toggle(); sender.state = cmdAsCtrlForWin ? .on : .off }
     @objc func menuHostDisplay(_ item: NSMenuItem) {
         guard let mode = DisplayMode(rawValue: item.tag) else { return }
@@ -4558,8 +5363,9 @@ final class UnifiedAppController: NSObject, NSApplicationDelegate, NSWindowDeleg
     @objc func menuTaskView(_ sender: Any?) { targetTileForActions(sender)?.sendSetConfig(0x04, 2) }
     @objc func menuRemoteIME(_ sender: Any?) { targetTileForActions(sender)?.sendSetConfig(0x07, 2) }
     @objc func menuForceSyncClip(_ sender: Any?) {
-        guard let t = targetTileForActions(sender), t.connected, let txt = NSPasteboard.general.string(forType: .string), !txt.isEmpty, txt.utf8.count <= 131072 else { return }
-        lastRemoteClip = txt; t.sendPacket(PKT_CLIP_TEXT, Data(txt.utf8))
+        guard let t = targetTileForActions(sender) else { return }
+        t.clipCount = -1; t.clipText = ""
+        syncLocalClipboardTo(t)
     }
     @objc func menuRemoteTaskMgr(_ sender: Any?) { targetTileForActions(sender)?.sendSetConfig(0x07, 1) }
     @objc func menuRemoteLock(_ sender: Any?) {
@@ -4635,6 +5441,14 @@ final class UnifiedAppController: NSObject, NSApplicationDelegate, NSWindowDeleg
         overview.target = self; overview.representedObject = tile
         let keys = menu.addItem(withTitle: "操作远端时，系统快捷键发给远端", action: #selector(menuToggleShortcuts(_:)), keyEquivalent: "")
         keys.target = self; keys.state = forwardShortcuts ? .on : .off
+        if let t = tile, t.connected, t.isEncrypted {
+            let sound = menu.addItem(withTitle: "播放远端声音", action: #selector(menuToggleSound(_:)), keyEquivalent: "")
+            sound.target = self; sound.state = playSound ? .on : .off
+            if playSound {
+                let mute = menu.addItem(withTitle: "播放时让远端的喇叭静音", action: #selector(menuToggleMuteRemote(_:)), keyEquivalent: "")
+                mute.target = self; mute.state = muteRemote ? .on : .off
+            }
+        }
         menu.addItem(.separator()); menu.addItem(i7); menu.addItem(i8)
         menu.popUp(positioning: nil, at: NSPoint(x: 0, y: -4), in: sender)
     }
@@ -4649,6 +5463,7 @@ final class UnifiedAppController: NSObject, NSApplicationDelegate, NSWindowDeleg
     @objc func ctxForgetPin() {
         guard let sel = selectedTile else { return }
         clearTrustedPin(key: sel.key, name: sel.name)
+        clearTrustedPin(key: sel.key, name: sel.knownName)
         if !sel.connected && !sel.connecting { showConnectPinAlert(for: sel) }
     }
     @objc func ctxDisconnect() {
@@ -4658,7 +5473,7 @@ final class UnifiedAppController: NSObject, NSApplicationDelegate, NSWindowDeleg
         }
     }
     @objc func ctxRemove() { if let sel = selectedTile { removeTile(sel) } }
-    @objc func menuForceQuit() { forceExit = true; hostServer.stop(); closeAllTiles(); stopManagedEasyTier(); NSApp.terminate(nil) }
+    @objc func menuForceQuit() { forceExit = true; hostServer.stop(restarting: comesBack); closeAllTiles(); stopManagedEasyTier(); NSApp.terminate(nil) }
 }
 
 // MARK: - Entry Point

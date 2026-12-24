@@ -121,7 +121,8 @@ $cscArgs += @(
     "$root\src\windows\WinHostEngine.cs",
     "$root\src\windows\SecureLink.cs",
     "$root\src\windows\FileExchange.cs",
-    "$root\src\windows\RemoteAudio.cs"
+    "$root\src\windows\RemoteAudio.cs",
+    "$root\src\windows\PrivacyShield.cs"
 )
 
 Write-Host "Compiling LanMacPro.exe (v5.0.2)..."

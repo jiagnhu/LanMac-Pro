@@ -25,6 +25,7 @@ internal static class WinHostEngine
     private const byte PKT_STREAM_INFO    = LanProto.PKT_STREAM_INFO;
     private const byte PKT_CONTROL_STATUS = LanProto.PKT_CONTROL_STATUS;
     private const byte PKT_VIDEO_METRICS  = LanProto.PKT_VIDEO_METRICS;
+    private const byte PKT_PRIVACY_STATE  = LanProto.PKT_PRIVACY_STATE;
     private const byte PKT_MOUSE_MOVE     = LanProto.PKT_MOUSE_MOVE;
     private const byte PKT_MOUSE_BTN      = LanProto.PKT_MOUSE_BTN;
     private const byte PKT_MOUSE_WHEEL    = LanProto.PKT_MOUSE_WHEEL;
@@ -1204,6 +1205,7 @@ internal static class WinHostEngine
         private H264Encoder _encoder;
         private FileExchange _copies, _drops;
         private WinHostAudioCapture _audioCapture;
+        private readonly WinPrivacyShield _privacyShield = new WinPrivacyShield(INJECTED_EXTRA_INFO);
         private Action _onDone;
         private readonly ManualResetEvent _capDone = new ManualResetEvent(false);
         private Thread _capThread;
@@ -1232,6 +1234,26 @@ internal static class WinHostEngine
             new Thread(ClipboardAndAutoLoop) { IsBackground = true, Name = "WinHostAux" }.Start();
             new Thread(ReceiveLoop) { IsBackground = true, Name = "WinHostRecv" }.Start();
             ReportControlStatus();
+            SendPrivacyState();
+        }
+
+        private void SendPrivacyState()
+        {
+            var st = new HostPrivacyState { Supported = _privacyShield.IsSupported, Active = _privacyShield.IsActive };
+            EnqueuePacket(PKT_PRIVACY_STATE, st.ToPayload(), 0);
+        }
+
+        private void SetPrivacyShield(bool enable)
+        {
+            if (enable)
+            {
+                _privacyShield.Enable(() => { if (_alive) SendPrivacyState(); });
+            }
+            else
+            {
+                _privacyShield.Disable();
+            }
+            SendPrivacyState();
         }
 
         private FileExchange CreateExchange(byte pktType)
@@ -1348,6 +1370,7 @@ internal static class WinHostEngine
             }
             if (audio != null) audio.Stop();
             WinHostSpeaker.RestoreFor(this);
+            try { _privacyShield.Disable(); } catch { }
             if (cpy != null) cpy.Close();
             if (drp != null) drp.Close();
 
@@ -1881,6 +1904,7 @@ internal static class WinHostEngine
                                 else if (action == 0x08 && val == 1) ReportControlStatus();
                                 else if (action == 0x09 && val == 1) { _reportMetrics = true; lock (_qLock) { _clientSupportsAck = true; } }
                                 else if (action == 0x0A) SetAudio(val);
+                                else if (action == 0x0B) SetPrivacyShield(val != 0);
                             }
                             break;
                         case PKT_CLIP_TEXT:

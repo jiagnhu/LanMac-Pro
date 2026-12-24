@@ -29,6 +29,7 @@ internal static class LanProto
     public const byte PKT_STREAM_INFO    = 0x12;
     public const byte PKT_CONTROL_STATUS = 0x13;
     public const byte PKT_VIDEO_METRICS  = 0x14;
+    public const byte PKT_PRIVACY_STATE  = 0x15;
     public const byte PKT_MOUSE_MOVE     = 0x20;
     public const byte PKT_MOUSE_BTN      = 0x21;
     public const byte PKT_MOUSE_WHEEL    = 0x22;
@@ -949,6 +950,30 @@ internal struct HostControlStatus
         status.Main = (f & 8) != 0;
         status.Sharp = (f & 16) != 0;
         status.Clicks = (ushort)((payload[2] << 8) | payload[3]);
+        return true;
+    }
+}
+
+// Host privacy curtain status packet (PKT_PRIVACY_STATE = 0x15, non-conflicting v5.0.2 extension)
+internal struct HostPrivacyState
+{
+    public bool Supported;
+    public bool Active;
+
+    public byte[] ToPayload()
+    {
+        byte flags = 0;
+        if (Supported) flags |= 1;
+        if (Active) flags |= 2;
+        return new byte[] { 1, flags };
+    }
+
+    public static bool TryParse(byte[] payload, out HostPrivacyState state)
+    {
+        state = new HostPrivacyState();
+        if (payload == null || payload.Length < 2 || payload[0] != 1) return false;
+        state.Supported = (payload[1] & 1) != 0;
+        state.Active = (payload[1] & 2) != 0;
         return true;
     }
 }

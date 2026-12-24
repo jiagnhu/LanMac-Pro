@@ -38,6 +38,7 @@ internal static class Program
     private const byte PKT_STREAM_INFO    = LanProto.PKT_STREAM_INFO;
     private const byte PKT_CONTROL_STATUS = LanProto.PKT_CONTROL_STATUS;
     private const byte PKT_VIDEO_METRICS  = LanProto.PKT_VIDEO_METRICS;
+    private const byte PKT_PRIVACY_STATE  = LanProto.PKT_PRIVACY_STATE;
     private const byte PKT_MOUSE_MOVE     = LanProto.PKT_MOUSE_MOVE;
     private const byte PKT_MOUSE_BTN      = LanProto.PKT_MOUSE_BTN;
     private const byte PKT_MOUSE_WHEEL    = LanProto.PKT_MOUSE_WHEEL;
@@ -178,6 +179,7 @@ internal static class Program
     private const int IDM_CHECK_UPDATE  = 260;
     private const int IDM_XFER_FETCH    = 261;
     private const int IDM_XFER_CANCEL   = 262;
+    private const int IDM_PRIVACY_TOGGLE = 263;
 
     private const int IDC_HEADER_BASE   = 400; // 400..408
     private const int IDC_EMPTY_BASE    = 420; // 420..428
@@ -698,6 +700,8 @@ internal static class Program
         public volatile bool UsedSavedPin = false;
         public volatile bool HostSharp = false;
         public volatile bool HostInputBlocked = false;
+        public volatile bool RemotePrivacySupported = false;
+        public volatile bool RemotePrivacyActive = false;
         public volatile int LatestTargetKbps = 0;
         private volatile bool _leftBtnDown = false, _rightBtnDown = false, _midBtnDown = false;
         private ushort _lastBtnNx = 0, _lastBtnNy = 0;
@@ -766,6 +770,8 @@ internal static class Program
             IsEncrypted = false;
             HostSharp = false;
             HostInputBlocked = false;
+            RemotePrivacySupported = false;
+            RemotePrivacyActive = false;
             NeedGpuReset = false;
             lock (_sendQLock) { _sendQ.Clear(); _sendTail = null; _countedPending = 0; }
             StatusText = usedSavedPin ? "正在使用记住的密码连接..." : "正在验证密码并连接...";
@@ -784,6 +790,8 @@ internal static class Program
             Reconnecting = false;
             Connected = false;
             IsEncrypted = false;
+            RemotePrivacySupported = false;
+            RemotePrivacyActive = false;
             StopAudioPlayer();
             lock (_sendQLock) { _sendQ.Clear(); _sendTail = null; _countedPending = 0; Monitor.PulseAll(_sendQLock); }
             try { if (_tcp != null) { try { _tcp.Client.Shutdown(SocketShutdown.Both); } catch { } _tcp.Close(); } } catch { }
@@ -847,6 +855,12 @@ internal static class Program
                 byte tier = (byte)((PreferredQuality > 4 && !HostSharp) ? 1 : PreferredQuality);
                 SendSetConfig(0x01, tier);
             }
+        }
+
+        public void TogglePrivacyShield()
+        {
+            if (!Connected) return;
+            SendSetConfig(0x0B, (byte)(RemotePrivacyActive ? 0 : 1));
         }
 
         public bool PasteWhenDelivered()
@@ -1394,6 +1408,8 @@ internal static class Program
                     IsEncrypted = link.IsEncrypted;
                     HostSharp = false;
                     HostInputBlocked = false;
+                    RemotePrivacySupported = false;
+                    RemotePrivacyActive = false;
                     _audioMode = 0;
                     _decodedSeq = 0;
                     Connecting = false;
@@ -1515,6 +1531,16 @@ internal static class Program
                         Match m = Regex.Match(mj, "\"targetKbps\"\\s*:\\s*(\\d+)");
                         int kb;
                         if (m.Success && int.TryParse(m.Groups[1].Value, out kb)) LatestTargetKbps = kb;
+                    }
+                    else if (pktType == PKT_PRIVACY_STATE)
+                    {
+                        HostPrivacyState ps;
+                        if (HostPrivacyState.TryParse(payload, out ps))
+                        {
+                            RemotePrivacySupported = ps.Supported;
+                            RemotePrivacyActive = ps.Active;
+                            NotifyWallChanged();
+                        }
                     }
                     else if (pktType == PKT_STREAM_INFO && payload.Length >= 8)
                     {
@@ -2176,6 +2202,8 @@ internal static class Program
         AppendMenu(_hDisplayMenu, 0x0000, new IntPtr(IDM_SPACE_NEXT), "→ 下一个虚拟桌面\tCtrl+Alt+]");
         AppendMenu(_hDisplayMenu, 0x0000, new IntPtr(IDM_SPACE_MC), "↑ 调度中心 / 任务视图");
         AppendMenu(_hDisplayMenu, 0x0800, IntPtr.Zero, null);
+        bool privOn = (t != null && t.RemotePrivacyActive);
+        AppendMenu(_hDisplayMenu, (uint)(privOn ? 0x0008 : 0x0000), new IntPtr(IDM_PRIVACY_TOGGLE), "🛡 开启/关闭远端隐私保护屏保\tCtrl+Alt+P");
         AppendMenu(_hDisplayMenu, 0x0000, new IntPtr(IDM_ACT_IME), "🌐 切换远端输入法\tCtrl+Alt+Space");
         AppendMenu(_hDisplayMenu, 0x0000, new IntPtr(IDM_ACT_CLIP), "📋 立即同步本机剪贴板到远端");
         AppendMenu(_hDisplayMenu, 0x0000, new IntPtr(IDM_ACT_TASKMGR), "⚡ 打开远端任务管理器 / 强制退出");
@@ -2588,13 +2616,13 @@ internal static class Program
                         uint mFill, mTxt, mBorder;
                         if (tile.Connected && tile.IsPoppedOut)
                         {
-                            string sec = tile.IsEncrypted ? "🔒 " : "⚠ ";
+                            string sec = (tile.IsEncrypted ? "🔒" : "⚠") + (tile.RemotePrivacyActive ? "🛡 " : " ");
                             metricTxt = string.Format("{0}大屏 · {1} FPS", sec, tile.LastFps);
                             mFill = Rgb(12, 42, 62); mBorder = Rgb(0, 210, 255); mTxt = Rgb(125, 224, 255);
                         }
                         else if (tile.Connected)
                         {
-                            string sec = tile.IsEncrypted ? "🔒 " : "⚠ ";
+                            string sec = (tile.IsEncrypted ? "🔒" : "⚠") + (tile.RemotePrivacyActive ? "🛡 " : " ");
                             metricTxt = string.Format("{0}{1} FPS · {2:F0} ms", sec, tile.LastFps, tile.LastRttMs);
                             mFill = Rgb(12, 40, 34); mBorder = Rgb(16, 185, 129); mTxt = Rgb(110, 231, 183);
                         }
@@ -3114,7 +3142,7 @@ internal static class Program
     {
         if (tile == null || !tile.IsPoppedOut || tile.PopoutHwnd == IntPtr.Zero) return;
         string osTag = tile.IsWindowsHost ? "[WIN] " : "[MAC] ";
-        string secTag = tile.IsEncrypted ? "🔒 " : "⚠明文 ";
+        string secTag = (tile.IsEncrypted ? "🔒" : "⚠明文") + (tile.RemotePrivacyActive ? " 🛡隐私屏 " : " ");
         string dispTag = tile.DisplayCount > 1 ? string.Format(" [屏{0}/{1}]", tile.CurDisplayIdx + 1, tile.DisplayCount) : "";
         string qTag = tile.QualityMode == 0 ? "自动" : (tile.QualityMode == 4 ? "缩略" : "手动");
         string mode = (tile.DxvaActive ? "DXVA硬解" : "软解") + (tile.WanMode ? "|公网" : "");
@@ -3143,7 +3171,7 @@ internal static class Program
     {
         FsFloatingBar bar = new FsFloatingBar { OwnerHwnd = ownerHwnd, Tile = tile, MonRect = monRect, Expanded = true, Pinned = false };
         int monW = Math.Max(400, monRect.Right - monRect.Left);
-        int bw = Math.Min(monW - 20, tile != null ? 580 : 390);
+        int bw = Math.Min(monW - 20, tile != null ? 620 : 390);
         int bh = 38;
         int bx = monRect.Left + (monW - bw) / 2;
         int by = monRect.Top;
@@ -3181,7 +3209,7 @@ internal static class Program
         if (bar == null || bar.Hwnd == IntPtr.Zero || !IsWindow(bar.Hwnd)) return;
         bar.Expanded = expand;
         int monW = Math.Max(400, bar.MonRect.Right - bar.MonRect.Left);
-        int bw = expand ? Math.Min(monW - 20, bar.Tile != null ? 580 : 390) : 164;
+        int bw = expand ? Math.Min(monW - 20, bar.Tile != null ? 620 : 390) : 164;
         int bh = expand ? 38 : 7;
         int bx = bar.MonRect.Left + (monW - bw) / 2;
         int by = bar.MonRect.Top;
@@ -3247,6 +3275,17 @@ internal static class Program
                     DotCol = 0, MonoFont = false
                 });
             }
+            bool fsPriv = bar.Tile.RemotePrivacyActive;
+            list.Add(new TopBarButton
+            {
+                Id = IDM_PRIVACY_TOGGLE,
+                Label = "🛡",
+                FillCol = fsPriv ? Rgb(44, 22, 68) : Rgb(20, 28, 42),
+                HoverFillCol = fsPriv ? Rgb(62, 30, 96) : Rgb(30, 42, 62),
+                BorderCol = fsPriv ? Rgb(168, 85, 247) : Rgb(44, 62, 88),
+                TextCol = fsPriv ? Rgb(216, 180, 254) : Rgb(180, 198, 220),
+                DotCol = 0, MonoFont = false
+            });
         }
         int rightX = barW - 10;
         int btnH = 26;
@@ -3343,6 +3382,11 @@ internal static class Program
                         else if (id == IDM_AUDIO_PLAY && bar.Tile != null)
                         {
                             TogglePlayRemoteSound();
+                            InvalidateRect(hWnd, IntPtr.Zero, false);
+                        }
+                        else if (id == IDM_PRIVACY_TOGGLE && bar.Tile != null)
+                        {
+                            bar.Tile.TogglePrivacyShield();
                             InvalidateRect(hWnd, IntPtr.Zero, false);
                         }
                         return IntPtr.Zero;
@@ -3458,7 +3502,7 @@ internal static class Program
                 if (!tile.PopoutFullscreen && lParam != IntPtr.Zero)
                 {
                     MINMAXINFO mmi = (MINMAXINFO)Marshal.PtrToStructure(lParam, typeof(MINMAXINFO));
-                    mmi.ptMinTrackSize.X = 620;
+                    mmi.ptMinTrackSize.X = 680;
                     mmi.ptMinTrackSize.Y = 360;
                     Marshal.StructureToPtr(mmi, lParam, false);
                     return IntPtr.Zero;
@@ -3605,6 +3649,17 @@ internal static class Program
             TextCol = audioOn ? Rgb(110, 231, 183) : Rgb(203, 213, 225),
             DotCol = 0, MonoFont = false
         });
+        bool privOn = tile.RemotePrivacyActive;
+        list.Add(new TopBarButton
+        {
+            Id = IDM_PRIVACY_TOGGLE,
+            Label = privOn ? "🛡 隐私中" : "🛡 隐私屏",
+            FillCol = privOn ? Rgb(44, 22, 68) : Rgb(20, 28, 42),
+            HoverFillCol = privOn ? Rgb(62, 30, 96) : Rgb(30, 42, 62),
+            BorderCol = privOn ? Rgb(168, 85, 247) : Rgb(38, 53, 77),
+            TextCol = privOn ? Rgb(216, 180, 254) : Rgb(203, 213, 225),
+            DotCol = 0, MonoFont = false
+        });
         list.Add(new TopBarButton
         {
             Id = IDM_POP_DOCK,
@@ -3675,6 +3730,7 @@ internal static class Program
                         int id = tile.PopoutBtns[i].Id;
                         if (id == IDM_POP_DOCK) DockTileBackToWall(tile);
                         else if (id == IDM_POP_FULL) TogglePopoutFullscreen(tile);
+                        else if (id == IDM_PRIVACY_TOGGLE) tile.TogglePrivacyShield();
                         else if (id == IDM_TB_QUAL_MENU || id == IDM_TB_DISP_MENU || id == IDM_TB_AUDIO_MENU)
                         {
                             POINT pt = new POINT { X = r.Left, Y = r.Bottom + 4 };
@@ -4657,6 +4713,7 @@ internal static class Program
         if (id == IDM_POP_FULL) { TogglePopoutFullscreen(t); return; }
         if (id == IDM_AUDIO_PLAY) { TogglePlayRemoteSound(); return; }
         if (id == IDM_AUDIO_MUTE) { ToggleMuteRemoteSpeaker(); return; }
+        if (id == IDM_PRIVACY_TOGGLE) { t.TogglePrivacyShield(); return; }
         if (id == IDM_REFRESH_FRAME) { t.SendPacket(PKT_REQ_KEYFRAME, null); return; }
         if (!t.Connected) return;
 
@@ -4795,6 +4852,7 @@ internal static class Program
                         if (vk == 0x36 && tile.HostSharp) { tile.ReleaseModifiers(); tile.PreferredQuality = 6; tile.SendQuality(); RefreshWallMenu(); return IntPtr.Zero; }
                         if (vk == 0x53 && tile.IsEncrypted) { tile.ReleaseModifiers(); TogglePlayRemoteSound(); return IntPtr.Zero; }
                         if (vk == 0x55 && tile.IsEncrypted) { tile.ReleaseModifiers(); ToggleMuteRemoteSpeaker(); return IntPtr.Zero; }
+                        if (vk == 0x50) { tile.ReleaseModifiers(); tile.TogglePrivacyShield(); return IntPtr.Zero; } // Ctrl+Alt+P -> Toggle Remote Privacy Shield!
                         if (vk == 0x4D) { tile.ReleaseModifiers(); tile.SendSetConfig(0x03, 0); return IntPtr.Zero; }
                         if (vk == 0xDB) { tile.ReleaseModifiers(); tile.SendSetConfig(0x04, 0); return IntPtr.Zero; }
                         if (vk == 0xDD) { tile.ReleaseModifiers(); tile.SendSetConfig(0x04, 1); return IntPtr.Zero; }

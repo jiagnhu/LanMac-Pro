@@ -32,6 +32,7 @@ let PKT_FRAME_ACK: UInt8    = 0x11
 let PKT_STREAM_INFO: UInt8  = 0x12
 let PKT_CONTROL_STATUS: UInt8 = 0x13
 let PKT_VIDEO_METRICS: UInt8 = 0x14
+let PKT_PRIVACY_STATE: UInt8 = 0x15
 let PKT_MOUSE_MOVE: UInt8   = 0x20
 let PKT_MOUSE_BTN: UInt8    = 0x21
 let PKT_MOUSE_WHEEL: UInt8  = 0x22
@@ -711,6 +712,187 @@ private final class HostVideoProbe {
     }
 }
 
+// MARK: - macOS Privacy Shield (ScreenCaptureKit-Excluded Curtain + Physical Input Guard)
+private final class PrivacyShieldWindow: NSWindow {
+    override var canBecomeKey: Bool { false }
+    override var canBecomeMain: Bool { false }
+}
+
+private final class PrivacyShieldView: NSView {
+    override func draw(_ dirtyRect: NSRect) {
+        NSColor(srgbRed: 0.027, green: 0.043, blue: 0.071, alpha: 1.0).setFill()
+        dirtyRect.fill()
+
+        let cardW: CGFloat = 540, cardH: CGFloat = 220
+        let cardR = NSRect(x: (bounds.width - cardW) / 2, y: (bounds.height - cardH) / 2, width: cardW, height: cardH)
+        let path = NSBezierPath(roundedRect: cardR, xRadius: 18, yRadius: 18)
+        NSColor(srgbRed: 0.055, green: 0.078, blue: 0.118, alpha: 1.0).setFill()
+        path.fill()
+        NSColor(srgbRed: 0.659, green: 0.333, blue: 0.969, alpha: 1.0).setStroke()
+        path.lineWidth = 2.0
+        path.stroke()
+
+        let para = NSMutableParagraphStyle(); para.alignment = .center
+        let titleAttrs: [NSAttributedString.Key: Any] = [
+            .font: NSFont.systemFont(ofSize: 26, weight: .bold),
+            .foregroundColor: NSColor(srgbRed: 0.941, green: 0.965, blue: 1.0, alpha: 1.0),
+            .paragraphStyle: para
+        ]
+        let subAttrs: [NSAttributedString.Key: Any] = [
+            .font: NSFont.systemFont(ofSize: 15, weight: .medium),
+            .foregroundColor: NSColor(srgbRed: 0.722, green: 0.831, blue: 0.988, alpha: 1.0),
+            .paragraphStyle: para
+        ]
+        let hintAttrs: [NSAttributedString.Key: Any] = [
+            .font: NSFont.monospacedSystemFont(ofSize: 13, weight: .regular),
+            .foregroundColor: NSColor(srgbRed: 0.52, green: 0.60, blue: 0.72, alpha: 1.0),
+            .paragraphStyle: para
+        ]
+        NSString(string: "🛡 隐私保护模式已开启").draw(in: NSRect(x: cardR.minX + 20, y: cardR.maxY - 82, width: cardW - 40, height: 36), withAttributes: titleAttrs)
+        NSString(string: "当前设备正在进行远程安全操作 · 屏幕内容已隐藏").draw(in: NSRect(x: cardR.minX + 20, y: cardR.midY - 12, width: cardW - 40, height: 26), withAttributes: subAttrs)
+        NSString(string: "本机紧急解除隐私屏快捷键：⌃ Control + ⌥ Option + Esc").draw(in: NSRect(x: cardR.minX + 20, y: cardR.minY + 34, width: cardW - 40, height: 24), withAttributes: hintAttrs)
+    }
+}
+
+private final class MacPrivacyShield {
+    private var windows: [PrivacyShieldWindow] = []
+    private(set) var windowIDs: Set<CGWindowID> = []
+    private let stateLock = NSLock()
+    private var activeFlag = false
+    var isActive: Bool { stateLock.lock(); defer { stateLock.unlock() }; return activeFlag }
+    fileprivate var eventTap: CFMachPort? = nil
+    private var tapRunLoopSrc: CFRunLoopSource? = nil
+    private var fallbackMonitor: Any? = nil
+    private var onLocalDismissed: (() -> Void)? = nil
+
+    func prepareHiddenWindows(onLocalDismissed: @escaping () -> Void) -> Set<CGWindowID> {
+        let work: () -> Set<CGWindowID> = {
+            self.teardownOnMain(notifyDismiss: false)
+            self.onLocalDismissed = onLocalDismissed
+            var ids = Set<CGWindowID>()
+            for scr in NSScreen.screens {
+                let win = PrivacyShieldWindow(contentRect: scr.frame, styleMask: [.borderless], backing: .buffered, defer: false)
+                win.setFrame(scr.frame, display: false)
+                win.level = .screenSaver
+                win.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .stationary, .ignoresCycle]
+                win.ignoresMouseEvents = true
+                win.isOpaque = true
+                win.hasShadow = false
+                win.sharingType = .readOnly // Required so SCShareableContent lists this windowID for exact exclusion
+                win.backgroundColor = NSColor(srgbRed: 0.027, green: 0.043, blue: 0.071, alpha: 1.0)
+                win.contentView = PrivacyShieldView(frame: NSRect(origin: .zero, size: scr.frame.size))
+                win.alphaValue = 0.01 // Zero-flash: stay virtually invisible yet registered until SCContentFilter excludes it
+                win.orderFrontRegardless()
+                self.windows.append(win)
+                ids.insert(CGWindowID(win.windowNumber))
+            }
+            self.windowIDs = ids
+            return ids
+        }
+        return Thread.isMainThread ? work() : DispatchQueue.main.sync(execute: work)
+    }
+
+    func revealAndGuard() {
+        let work = {
+            guard !self.windows.isEmpty else { return }
+            self.stateLock.lock(); self.activeFlag = true; self.stateLock.unlock()
+            for w in self.windows { w.alphaValue = 1.0; w.orderFrontRegardless() }
+            self.installInputGuardOnMain()
+        }
+        if Thread.isMainThread { work() } else { DispatchQueue.main.sync(execute: work) }
+    }
+
+    func disable() {
+        if Thread.isMainThread { teardownOnMain(notifyDismiss: false) }
+        else { DispatchQueue.main.async { self.teardownOnMain(notifyDismiss: false) } }
+    }
+
+    fileprivate func triggerLocalDismiss() {
+        teardownOnMain(notifyDismiss: true)
+    }
+
+    private func installInputGuardOnMain() {
+        removeInputGuardOnMain()
+        let mask: CGEventMask =
+            (1 << CGEventType.keyDown.rawValue) |
+            (1 << CGEventType.keyUp.rawValue) |
+            (1 << CGEventType.flagsChanged.rawValue) |
+            (1 << CGEventType.mouseMoved.rawValue) |
+            (1 << CGEventType.leftMouseDown.rawValue) |
+            (1 << CGEventType.leftMouseUp.rawValue) |
+            (1 << CGEventType.leftMouseDragged.rawValue) |
+            (1 << CGEventType.rightMouseDown.rawValue) |
+            (1 << CGEventType.rightMouseUp.rawValue) |
+            (1 << CGEventType.rightMouseDragged.rawValue) |
+            (1 << CGEventType.otherMouseDown.rawValue) |
+            (1 << CGEventType.otherMouseUp.rawValue) |
+            (1 << CGEventType.scrollWheel.rawValue)
+        let cb: CGEventTapCallBack = { _, type, event, refcon in
+            guard let refcon = refcon else { return Unmanaged.passUnretained(event) }
+            let shield = Unmanaged<MacPrivacyShield>.fromOpaque(refcon).takeUnretainedValue()
+            if type == .tapDisabledByTimeout || type == .tapDisabledByUserInput {
+                if let tap = shield.eventTap { CGEvent.tapEnable(tap: tap, enable: true) }
+                return Unmanaged.passUnretained(event)
+            }
+            if event.getIntegerValueField(.eventSourceUserData) == LANMAC_INJECTED_TAG {
+                return Unmanaged.passUnretained(event)
+            }
+            if type == .keyDown {
+                let kc = event.getIntegerValueField(.keyboardEventKeycode)
+                let fl = event.flags
+                if kc == 0x35 && fl.contains(.maskControl) && fl.contains(.maskAlternate) {
+                    DispatchQueue.main.async { shield.triggerLocalDismiss() }
+                    return nil
+                }
+            }
+            if type == .keyUp || type == .flagsChanged { return Unmanaged.passUnretained(event) }
+            return nil
+        }
+        if let tap = CGEvent.tapCreate(tap: .cghidEventTap, place: .headInsertEventTap, options: .defaultTap, eventsOfInterest: mask, callback: cb, userInfo: Unmanaged.passUnretained(self).toOpaque()) {
+            let src = CFMachPortCreateRunLoopSource(kCFAllocatorDefault, tap, 0)
+            CFRunLoopAddSource(CFRunLoopGetMain(), src, .commonModes)
+            CGEvent.tapEnable(tap: tap, enable: true)
+            self.eventTap = tap
+            self.tapRunLoopSrc = src
+        } else {
+            self.fallbackMonitor = NSEvent.addGlobalMonitorForEvents(matching: .keyDown) { [weak self] ev in
+                let m = ev.modifierFlags.intersection([.control, .option])
+                if ev.keyCode == 0x35 && m.contains(.control) && m.contains(.option) {
+                    self?.triggerLocalDismiss()
+                }
+            }
+        }
+    }
+
+    private func removeInputGuardOnMain() {
+        if let tap = eventTap {
+            CGEvent.tapEnable(tap: tap, enable: false)
+            if let src = tapRunLoopSrc { CFRunLoopRemoveSource(CFRunLoopGetMain(), src, .commonModes) }
+            CFMachPortInvalidate(tap)
+            eventTap = nil
+            tapRunLoopSrc = nil
+        }
+        if let mon = fallbackMonitor {
+            NSEvent.removeMonitor(mon)
+            fallbackMonitor = nil
+        }
+    }
+
+    private func teardownOnMain(notifyDismiss: Bool) {
+        removeInputGuardOnMain()
+        for w in windows { w.orderOut(nil); w.close() }
+        windows.removeAll()
+        windowIDs.removeAll()
+        stateLock.lock()
+        let wasActive = activeFlag
+        activeFlag = false
+        stateLock.unlock()
+        let cb = notifyDismiss ? onLocalDismissed : nil
+        onLocalDismissed = nil
+        if wasActive, let cb = cb { DispatchQueue.global(qos: .userInitiated).async { cb() } }
+    }
+}
+
 private final class MacHostSession: NSObject, SCStreamOutput, SCStreamDelegate {
     private let fd: Int32
     private var streamW: Int, streamH: Int
@@ -776,6 +958,8 @@ private final class MacHostSession: NSObject, SCStreamOutput, SCStreamDelegate {
     private var stopAudio: (() -> Void)?
     private var pendingAudio = 0
     private var ending = false
+    private let privacyShield = MacPrivacyShield()
+    private var excludedShieldWindows: [SCWindow] = []
 
     private func locked<T>(_ body: () throws -> T) rethrows -> T {
         frameLock.lock()
@@ -807,6 +991,74 @@ private final class MacHostSession: NSObject, SCStreamOutput, SCStreamDelegate {
         guard alive else { return }
         injector.wakeDisplayNudge()
         reconfigureStream(SwitchRequest())
+        sendPrivacyState()
+    }
+
+    private func sendPrivacyState() {
+        let flags: UInt8 = 1 | (privacyShield.isActive ? 2 : 0)
+        sendPacketAsync(PKT_PRIVACY_STATE, Data([1, flags]))
+    }
+
+    private func setPrivacyShield(_ enable: Bool) {
+        Task { [weak self] in
+            guard let self = self, self.alive else { return }
+            let stream = self.locked { self.scStream }
+            guard let stream = stream else { self.sendPrivacyState(); return }
+            if enable {
+                let ids = self.privacyShield.prepareHiddenWindows { [weak self] in
+                    guard let self = self else { return }
+                    Task { [weak self] in
+                        guard let self = self, self.alive else { return }
+                        let (st, disp) = self.locked { () -> (SCStream?, SCDisplay?) in
+                            self.excludedShieldWindows = []
+                            let d = self.screens.list.indices.contains(self.curDisplayIdx) ? self.screens.list[self.curDisplayIdx] : self.screens.list.first
+                            return (self.scStream, d)
+                        }
+                        if let st = st, let d = disp {
+                            try? await st.updateContentFilter(SCContentFilter(display: d, excludingWindows: []))
+                        }
+                        self.sendPrivacyState()
+                    }
+                }
+                guard !ids.isEmpty else { self.sendPrivacyState(); return }
+                var matched: [SCWindow] = []
+                for attempt in 0..<3 {
+                    try? await Task.sleep(nanoseconds: attempt == 0 ? 50_000_000 : 80_000_000)
+                    guard self.alive else { self.privacyShield.disable(); return }
+                    if let c = try? await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: false) {
+                        matched = c.windows.filter { ids.contains($0.windowID) }
+                        if matched.count >= ids.count { break }
+                    }
+                }
+                let disp = self.locked { self.screens.list.indices.contains(self.curDisplayIdx) ? self.screens.list[self.curDisplayIdx] : self.screens.list.first }
+                guard matched.count >= ids.count, let disp = disp else {
+                    self.privacyShield.disable()
+                    self.locked { self.excludedShieldWindows = [] }
+                    self.sendPrivacyState()
+                    return
+                }
+                self.locked { self.excludedShieldWindows = matched }
+                do {
+                    try await stream.updateContentFilter(SCContentFilter(display: disp, excludingWindows: matched))
+                    guard self.alive else { self.privacyShield.disable(); self.locked { self.excludedShieldWindows = [] }; return }
+                    self.privacyShield.revealAndGuard()
+                } catch {
+                    self.privacyShield.disable()
+                    self.locked { self.excludedShieldWindows = [] }
+                }
+                self.sendPrivacyState()
+            } else {
+                self.privacyShield.disable()
+                let disp = self.locked { () -> SCDisplay? in
+                    self.excludedShieldWindows = []
+                    return self.screens.list.indices.contains(self.curDisplayIdx) ? self.screens.list[self.curDisplayIdx] : self.screens.list.first
+                }
+                if let disp = disp {
+                    try? await stream.updateContentFilter(SCContentFilter(display: disp, excludingWindows: []))
+                }
+                self.sendPrivacyState()
+            }
+        }
     }
 
     private func exchange(_ type: UInt8) -> FileExchange {
@@ -954,7 +1206,8 @@ private final class MacHostSession: NSObject, SCStreamOutput, SCStreamDelegate {
             NSLog("LanMac: resized stream to %dx%d at up to %d fps", w, h, rate)
             return
         }
-        let filter = SCContentFilter(display: display, excludingWindows: [])
+        let excluded = locked { excludedShieldWindows }
+        let filter = SCContentFilter(display: display, excludingWindows: excluded)
         let stream = SCStream(filter: filter, configuration: cfg, delegate: self)
         try stream.addStreamOutput(self, type: .screen, sampleHandlerQueue: captureQueue)
 
@@ -1421,6 +1674,7 @@ private final class MacHostSession: NSObject, SCStreamOutput, SCStreamDelegate {
                     case 0x05: reconfigureStream(SwitchRequest(refresh: true))
                     case 0x07: injector.triggerRemoteSystemAction(val)
                     case 0x0A: setAudio(val)
+                    case 0x0B: setPrivacyShield(val != 0)
                     case 0x09 where val == 1:
                         // Opt in to timing data and ACK gating before the first video burst.
                         locked { reportMetrics = true; flow.enableFeedback() }
@@ -1473,9 +1727,11 @@ private final class MacHostSession: NSObject, SCStreamOutput, SCStreamDelegate {
         let activity = sleepActivity; sleepActivity = nil
         let owner = screens.owner
         screens = HostDisplays(mode: screens.mode, list: screens.list, owner: nil)
+        excludedShieldWindows = []
         Darwin.shutdown(fd, SHUT_RDWR)
         frameLock.unlock()
         quiet?()
+        privacyShield.disable()
         HostSpeaker.shared.restore(for: self)
         copies?.close(); drops?.close()
         DispatchQueue.main.async { [videoProbe] in videoProbe.close() }
@@ -2193,6 +2449,8 @@ final class RemoteTileSession {
     // Set while a lost connection is being restored. "connecting" stays true as well.
     private(set) var reconnecting = false
     private(set) var isEncrypted = false
+    var remotePrivacySupported = false
+    var remotePrivacyActive = false
     private(set) var copies: FileExchange?, drops: FileExchange? // main thread
     // The last change of this Mac's clipboard that both sides have, and the last text.
     var clipCount = -1, clipText = "", clipTime: TimeInterval = 0, clipFromRemote = false
@@ -2230,6 +2488,8 @@ final class RemoteTileSession {
         self.clipLost = !clipFromRemote // It may have copied something newer meanwhile.
         self.hostControl = nil
         self.latestMetrics = nil
+        self.remotePrivacySupported = false
+        self.remotePrivacyActive = false
         self.lastRttMs = 0
         self.lastFps = 0; self.incomingFps = 0; self.skipped = 0
         self.decodeMs = nil; self.displayMs = nil
@@ -2269,6 +2529,7 @@ final class RemoteTileSession {
 
     func disconnectToStandby() {
         stop()
+        remotePrivacySupported = false; remotePrivacyActive = false
         lastFps = 0; lastRttMs = 0
         statusText = "在线待连（双击输入密码连接）"; ended = false
         notifyUI()
@@ -2448,6 +2709,7 @@ final class RemoteTileSession {
         } else { sendSetConfig(0x01, preferredQuality > 4 && !sharp ? 1 : preferredQuality) }
     }
     func sendSetConfig(_ action: UInt8, _ val: UInt8) { guard connected else { return }; sendPacket(PKT_SET_CONFIG, Data([action, val, 0, 0])) }
+    func togglePrivacyShield() { guard connected else { return }; sendSetConfig(0x0B, remotePrivacyActive ? 0 : 1) }
     func sendPing() {
         guard connected else { return }
         var ts = UInt64(DispatchTime.now().uptimeNanoseconds).bigEndian
@@ -2688,6 +2950,7 @@ final class RemoteTileSession {
             guard let self = self, self.isActiveGeneration(gen) else { return }
             // What the other side knew about this connection is gone.
             self.hostControl = nil; self.latestMetrics = nil
+            self.remotePrivacySupported = false; self.remotePrivacyActive = false
             self.audioMode = 0; self.secondsConnected = 0
             self.copies = lanes?.copies; self.drops = lanes?.drops
             if self.clipLost { self.clipLost = false; self.clipCount = -1; self.clipText = "" }
@@ -2763,6 +3026,16 @@ final class RemoteTileSession {
                     guard let self = self, self.connected, self.isActiveGeneration(gen) else { return }
                     self.metricsTime = ProcessInfo.processInfo.systemUptime
                     self.latestMetrics = stats
+                }
+            } else if pktType == PKT_PRIVACY_STATE, payload.count >= 2, payload[0] == 1 {
+                let sup = (payload[1] & 1) != 0
+                let act = (payload[1] & 2) != 0
+                DispatchQueue.main.async { [weak self] in
+                    guard let self = self, self.connected, self.sessionGen == gen else { return }
+                    self.remotePrivacySupported = sup
+                    self.remotePrivacyActive = act
+                    self.popoutController?.updateTelemetry()
+                    self.controller?.refreshTileUI()
                 }
             } else if pktType == PKT_CONTROL_STATUS, let status = HostControlStatus(payload: payload) {
                 DispatchQueue.main.async { [weak self] in
@@ -3124,6 +3397,7 @@ final class TileVideoView: NSView {
                 if !event.isARepeat { s.releaseModifiers(); s.sendSetConfig(0x04, 2) }
                 return true
             case 0x0F: s.releaseModifiers(); s.sendPacket(PKT_REQ_KEYFRAME); return true
+            case 0x23: s.releaseModifiers(); s.togglePrivacyShield(); return true // Ctrl+Option+P -> Toggle Remote Privacy Shield
             case 0x31 where mods.contains(.control): s.releaseModifiers(); s.sendSetConfig(0x07, 2); return true // Ctrl+Option+Space -> Switch Remote IME!
             default: break
             }
@@ -3352,6 +3626,7 @@ final class PopoutBigScreenController: NSObject, NSWindowDelegate {
     let fsHandleLine = CALayer()
     let fsNameLbl = NSTextField(labelWithString: "")
     var fsDockBtn: TechPillButton!
+    var fsPrivacyBtn: TechPillButton!
     var fsExitBtn: TechPillButton!
     var fsPinBtn: TechPillButton!
     private var fsExpanded = true
@@ -3360,6 +3635,7 @@ final class PopoutBigScreenController: NSObject, NSWindowDelegate {
     private var fsCollapseTimer: Timer? = nil
 
     var dockBtn: TechPillButton!
+    var privacyBtn: TechPillButton!
     var qualPop: NSPopUpButton!
     var dispBtn: TechPillButton!
     var actBtn: TechPillButton!
@@ -3384,7 +3660,7 @@ final class PopoutBigScreenController: NSObject, NSWindowDelegate {
         window = NSWindow(contentRect: NSRect(x: x, y: y, width: w, height: h),
                           styleMask: [.titled, .closable, .miniaturizable, .resizable],
                           backing: .buffered, defer: false)
-        window.minSize = NSSize(width: 520, height: 340)
+        window.minSize = NSSize(width: 620, height: 340)
         window.isReleasedWhenClosed = false
         window.acceptsMouseMovedEvents = true
         window.appearance = NSAppearance(named: .darkAqua)
@@ -3429,6 +3705,9 @@ final class PopoutBigScreenController: NSObject, NSWindowDelegate {
         dockBtn.applyStyle(fill: TechTheme.cyanFill, hover: TechTheme.cyanHover, border: TechTheme.cyanGlow, text: .white)
         topBar.addSubview(dockBtn)
 
+        privacyBtn = TechPillButton(title: "🛡 隐私屏", target: self, action: #selector(actionPrivacy))
+        topBar.addSubview(privacyBtn)
+
         qualPop = NSPopUpButton(frame: .zero, pullsDown: false)
         fillQualityMenu(qualPop)
         qualPop.target = self; qualPop.action = #selector(actionQual(_:))
@@ -3464,6 +3743,9 @@ final class PopoutBigScreenController: NSObject, NSWindowDelegate {
 
         fsDockBtn = TechPillButton(title: "⊞ 缩回宫格", target: self, action: #selector(actionDock))
         fsPill.addSubview(fsDockBtn)
+
+        fsPrivacyBtn = TechPillButton(title: "🛡", target: self, action: #selector(actionPrivacy))
+        fsPill.addSubview(fsPrivacyBtn)
 
         fsExitBtn = TechPillButton(title: "⤢ 退出全屏 (⌃⌥F)", target: self, action: #selector(actionFullscreen))
         fsExitBtn.applyStyle(fill: TechTheme.cyanFill, hover: TechTheme.cyanHover, border: TechTheme.cyanGlow, text: .white)
@@ -3571,7 +3853,8 @@ final class PopoutBigScreenController: NSObject, NSWindowDelegate {
             actBtn.frame = NSRect(x: fullBtn.frame.minX - 66 - 6, y: 7, width: 66, height: 26)
             dispBtn.frame = NSRect(x: actBtn.frame.minX - 52 - 6, y: 7, width: 52, height: 26)
             qualPop.frame = NSRect(x: dispBtn.frame.minX - 96 - 6, y: 7, width: 96, height: 26)
-            dockBtn.frame = NSRect(x: qualPop.frame.minX - 102 - 6, y: 7, width: 102, height: 26)
+            privacyBtn.frame = NSRect(x: qualPop.frame.minX - 78 - 6, y: 7, width: 78, height: 26)
+            dockBtn.frame = NSRect(x: privacyBtn.frame.minX - 102 - 6, y: 7, width: 102, height: 26)
 
             let maxLeft = dockBtn.frame.minX - 10
             let nameW = min(max(60, maxLeft - 72), 190)
@@ -3591,21 +3874,22 @@ final class PopoutBigScreenController: NSObject, NSWindowDelegate {
         fsPill.isHidden = !isFullscreen
         if isFullscreen {
             if fsExpanded {
-                let pw: CGFloat = min(cw - 24, 510), ph: CGFloat = 38
+                let pw: CGFloat = min(cw - 24, 560), ph: CGFloat = 38
                 fsPill.frame = NSRect(x: (cw - pw) / 2, y: ch - ph - 4, width: pw, height: ph)
                 fsHandleLine.isHidden = true
-                fsNameLbl.isHidden = false; fsDockBtn.isHidden = false; fsExitBtn.isHidden = false; fsPinBtn.isHidden = false
+                fsNameLbl.isHidden = false; fsDockBtn.isHidden = false; fsPrivacyBtn.isHidden = false; fsExitBtn.isHidden = false; fsPinBtn.isHidden = false
                 let pinW: CGFloat = fsPinned ? 74 : 34
                 fsPinBtn.frame = NSRect(x: pw - pinW - 8, y: 6, width: pinW, height: 26)
                 fsExitBtn.frame = NSRect(x: fsPinBtn.frame.minX - 156 - 6, y: 6, width: 156, height: 26)
-                fsDockBtn.frame = NSRect(x: fsExitBtn.frame.minX - 98 - 6, y: 6, width: 98, height: 26)
+                fsPrivacyBtn.frame = NSRect(x: fsExitBtn.frame.minX - 36 - 6, y: 6, width: 36, height: 26)
+                fsDockBtn.frame = NSRect(x: fsPrivacyBtn.frame.minX - 98 - 6, y: 6, width: 98, height: 26)
                 fsNameLbl.frame = NSRect(x: 12, y: 10, width: max(30, fsDockBtn.frame.minX - 18), height: 18)
             } else {
                 let pw: CGFloat = 160, ph: CGFloat = 8
                 fsPill.frame = NSRect(x: (cw - pw) / 2, y: ch - ph, width: pw, height: ph)
                 fsHandleLine.isHidden = false
                 fsHandleLine.frame = CGRect(x: pw * 0.25, y: 2, width: pw * 0.5, height: 3)
-                fsNameLbl.isHidden = true; fsDockBtn.isHidden = true; fsExitBtn.isHidden = true; fsPinBtn.isHidden = true
+                fsNameLbl.isHidden = true; fsDockBtn.isHidden = true; fsPrivacyBtn.isHidden = true; fsExitBtn.isHidden = true; fsPinBtn.isHidden = true
             }
         }
     }
@@ -3656,8 +3940,21 @@ final class PopoutBigScreenController: NSObject, NSWindowDelegate {
                 ? "键鼠已授权 · 点击 \(s.sentClicks) 次，对端收到 \(state.clicks) 次"
                 : "仅可观看。请在被控 Mac 的「系统设置 → 隐私与安全性」中允许 LanMac Pro 控制电脑，退出并重新打开。macOS 27.3 起在「系统与 App 保护覆盖」，更早在「辅助功能」。"
         } else { inputText = "当前被控端未报告键鼠权限" }
-        let safety = !s.connected ? s.statusText : s.isEncrypted ? "连接已加密" : "连接没有加密。对方是 Windows 或 5.0 之前的版本。"
+        let safety = !s.connected ? s.statusText : s.isEncrypted ? "连接已加密" : "连接没有加密。对方是 5.0 之前的旧版本。"
         telePill.toolTip = [screenName, safety, inputText].joined(separator: "\n")
+        if s.remotePrivacyActive {
+            let vFill = NSColor(srgbRed: 0.173, green: 0.086, blue: 0.267, alpha: 1.0)
+            let vHov  = NSColor(srgbRed: 0.243, green: 0.118, blue: 0.376, alpha: 1.0)
+            let vBdr  = NSColor(srgbRed: 0.659, green: 0.333, blue: 0.969, alpha: 1.0)
+            let vTxt  = NSColor(srgbRed: 0.847, green: 0.706, blue: 0.996, alpha: 1.0)
+            privacyBtn.title = "🛡 隐私中"
+            privacyBtn.applyStyle(fill: vFill, hover: vHov, border: vBdr, text: vTxt)
+            fsPrivacyBtn.applyStyle(fill: vFill, hover: vHov, border: vBdr, text: vTxt)
+        } else {
+            privacyBtn.title = "🛡 隐私屏"
+            privacyBtn.applyStyle(fill: TechTheme.pillBg, hover: TechTheme.pillHover, border: TechTheme.pillBorder, text: TechTheme.textPrimary)
+            fsPrivacyBtn.applyStyle(fill: TechTheme.pillBg, hover: TechTheme.pillHover, border: TechTheme.pillBorder, text: TechTheme.textPrimary)
+        }
         let viewOnly = s.hostControl?.inputAllowed == false
         if viewOnly { nameLabel.stringValue = "仅观看 · 对端需授权键鼠控制" }
         if viewOnly { fsNameLbl.stringValue = "仅观看 · 对端需授权键鼠控制" }
@@ -3672,10 +3969,12 @@ final class PopoutBigScreenController: NSObject, NSWindowDelegate {
         telePill.stringValue = s.connected ? (s.isEncrypted ? "🔒 " : "未加密 · ") + telePill.stringValue : s.statusText
         qualPop.selectItem(withTag: Int(s.preferredQuality))
         let qTag = s.qualityMode == 0 ? "自动" : (s.qualityMode == 4 ? "缩略" : "手动")
-        window.title = "LanMac Pro - [\(osTag)] \(s.name)\(dispTag) (\(s.streamW)×\(s.streamH) | \(qTag) | \(s.lastFps)fps | \(String(format: "%.1f", s.lastRttMs))ms | \(s.routeInfo) | \(s.isEncrypted ? "已加密" : "未加密") | 点×缩回宫格)"
+        let privTag = s.remotePrivacyActive ? " | 🛡隐私屏" : ""
+        window.title = "LanMac Pro - [\(osTag)] \(s.name)\(dispTag) (\(s.streamW)×\(s.streamH) | \(qTag) | \(s.lastFps)fps | \(String(format: "%.1f", s.lastRttMs))ms | \(s.routeInfo) | \(s.isEncrypted ? "已加密" : "未加密")\(privTag) | 点×缩回宫格)"
     }
 
     @objc func actionDock() { if let s = session { controller?.dockTileBackToWall(s) } }
+    @objc func actionPrivacy() { session?.togglePrivacyShield() }
     @objc func actionQual(_ sender: NSPopUpButton) { if let s = session { controller?.setQuality(UInt8(sender.selectedTag()), for: s) } }
     @objc func actionNextDisp() { session?.sendSetConfig(0x03, 0) }
     @objc func actionFullscreen() { window.toggleFullScreen(nil) }
@@ -4874,8 +5173,9 @@ final class UnifiedAppController: NSObject, NSApplicationDelegate, NSWindowDeleg
             hdr.label.stringValue = t.connected ? title + route : title
             hdr.label.textColor = isSel ? .white : TechTheme.textPrimary
 
+            let privMark = t.remotePrivacyActive ? "🛡 " : ""
             if t.connected && t.isPoppedOut {
-                hdr.metricPill.stringValue = "📺 独立大屏 · \(t.lastFps) FPS"
+                hdr.metricPill.stringValue = "\(privMark)📺 独立大屏 · \(t.lastFps) FPS"
                 hdr.metricPill.textColor = TechTheme.pinText
                 hdr.metricPill.layer?.backgroundColor = TechTheme.pinFill.cgColor
                 hdr.metricPill.layer?.borderColor = TechTheme.cyanGlow.cgColor
@@ -4885,7 +5185,7 @@ final class UnifiedAppController: NSObject, NSApplicationDelegate, NSWindowDeleg
                 hdr.metricPill.layer?.backgroundColor = TechTheme.amberFill.cgColor
                 hdr.metricPill.layer?.borderColor = TechTheme.amberBorder.cgColor
             } else if t.connected {
-                hdr.metricPill.stringValue = "\(t.lastFps) FPS · \(Int(round(t.lastRttMs))) ms"
+                hdr.metricPill.stringValue = "\(privMark)\(t.lastFps) FPS · \(Int(round(t.lastRttMs))) ms"
                 hdr.metricPill.textColor = TechTheme.emeraldText
                 hdr.metricPill.layer?.backgroundColor = TechTheme.emeraldFill.cgColor
                 hdr.metricPill.layer?.borderColor = TechTheme.emeraldBorder.cgColor
@@ -5430,8 +5730,16 @@ final class UnifiedAppController: NSObject, NSApplicationDelegate, NSWindowDeleg
         tile.sendSetConfig(0x08, 1)
     }
 
+    @objc func menuTogglePrivacy(_ sender: NSMenuItem) {
+        targetTileForActions(sender)?.togglePrivacyShield()
+    }
+
     func showRemoteOpsMenu(for tile: RemoteTileSession?, from sender: NSButton) {
         let menu = NSMenu()
+        if let t = tile, t.connected {
+            let priv = menu.addItem(withTitle: "🛡 开启/关闭远端隐私保护屏保 (⌃⌥P)", action: #selector(menuTogglePrivacy(_:)), keyEquivalent: "")
+            priv.target = self; priv.representedObject = t; priv.state = t.remotePrivacyActive ? .on : .off
+        }
         let i1 = NSMenuItem(title: "🌐 切换远端输入法 (Ctrl+Option+Space)", action: #selector(menuRemoteIME(_:)), keyEquivalent: ""); i1.target = self; i1.representedObject = tile
         let i2 = NSMenuItem(title: "📋 立即同步本机剪贴板到远端", action: #selector(menuForceSyncClip(_:)), keyEquivalent: ""); i2.target = self; i2.representedObject = tile
         let i3 = NSMenuItem(title: "⚡ 打开远端任务管理器 / 强制退出", action: #selector(menuRemoteTaskMgr(_:)), keyEquivalent: ""); i3.target = self; i3.representedObject = tile

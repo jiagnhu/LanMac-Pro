@@ -3895,6 +3895,7 @@ final class UnifiedAppController: NSObject, NSApplicationDelegate, NSWindowDeleg
     var brandDot: CALayer!
     var brandTitle: NSTextField!
     var brandProBadge: NSTextField!
+    var versionLabel: NSTextField!
     var zoomToggleBtn: TechPillButton!
     var hostToggleBtn: TechPillButton!
     var hostPinBtn: TechPillButton!
@@ -3907,7 +3908,7 @@ final class UnifiedAppController: NSObject, NSApplicationDelegate, NSWindowDeleg
     var updateBtn: TechPillButton!
     private let updater = AppUpdater()
     private var newRelease: AppRelease?
-    private var updateBusy = false, relaunching = false
+    private var updateBusy = false, checking = false, relaunching = false
     private var updateTimer: Timer?, cleanTimer: Timer?
     var statusSummary: NSTextField!
 
@@ -4183,22 +4184,42 @@ final class UnifiedAppController: NSObject, NSApplicationDelegate, NSWindowDeleg
 
     @objc func menuCheckUpdate() { checkForUpdate(manual: true) }
     private func checkForUpdate(manual: Bool) {
-        guard !updateBusy else { return }
+        guard !updateBusy, !(manual && checking) else { return }
+        if manual { checking = true; refreshUpdateButton() }
         Task { @MainActor [weak self] in
             guard let self = self else { return }
             do {
                 let found = try await self.updater.newRelease()
+                if manual { self.checking = false }
                 guard !self.updateBusy else { return }
                 self.newRelease = found
-                self.updateBtn.title = "更新到 \(found?.version.description ?? "")"
-                self.layoutWall()
+                self.refreshUpdateButton()
                 guard manual else { return }
                 if found == nil { self.showMessage("已经是最新版本", "当前版本是 \(self.updater.current?.description ?? "未知")。") }
                 else { self.onRunLoop { self.actionUpdate() } }
             } catch {
-                if manual { self.showMessage("没能检查更新", error.localizedDescription, linkToPage: true) }
+                guard manual else { return }
+                self.checking = false
+                if !self.updateBusy { self.refreshUpdateButton() }
+                self.showMessage("没能检查更新", error.localizedDescription, linkToPage: true)
             }
         }
+    }
+
+    // Always there: looks for an update, or offers the one that was found.
+    @objc func actionUpdateButton() { if newRelease == nil { menuCheckUpdate() } else { actionUpdate() } }
+    private func refreshUpdateButton() {
+        let current = "当前版本是 \(updater.current?.description ?? "未知")"
+        if let release = newRelease {
+            updateBtn.applyStyle(fill: TechTheme.cyanFill, hover: TechTheme.cyanHover, border: TechTheme.cyanGlow, text: .white)
+            updateBtn.title = "更新到 \(release.version)"
+            updateBtn.toolTip = current + "，点击可下载并安装新版本"
+        } else {
+            updateBtn.applyStyle(fill: TechTheme.pillBg, hover: TechTheme.pillHover, border: TechTheme.pillBorder, text: TechTheme.textPrimary)
+            updateBtn.title = checking ? "正在检查…" : "检查更新"
+            updateBtn.toolTip = current + "，点击可检查有没有新版本"
+        }
+        layoutWall()
     }
 
     @objc func actionUpdate() {
@@ -4224,7 +4245,7 @@ final class UnifiedAppController: NSObject, NSApplicationDelegate, NSWindowDeleg
                 self.restart(from: Bundle.main.bundleURL, previous: AppInstaller.previous)
             } catch {
                 self.updateBusy = false
-                self.updateBtn.title = "更新到 \(release.version)"
+                self.refreshUpdateButton()
                 self.showMessage("没有更新成功", error.localizedDescription + "\n\n现在的版本不受影响，可以继续使用。", linkToPage: true)
             }
         }
@@ -4372,7 +4393,7 @@ final class UnifiedAppController: NSObject, NSApplicationDelegate, NSWindowDeleg
         let scr = NSScreen.main?.visibleFrame ?? NSRect(x: 100, y: 100, width: 1280, height: 800)
         let w = min(1380, scr.width - 40), h = min(840, scr.height - 40)
         window = NSWindow(contentRect: NSRect(x: scr.midX - w / 2, y: scr.midY - h / 2, width: w, height: h), styleMask: [.titled, .closable, .miniaturizable, .resizable], backing: .buffered, defer: false)
-        window.minSize = NSSize(width: 780, height: 460)
+        window.minSize = NSSize(width: 860, height: 460)
         window.appearance = NSAppearance(named: .darkAqua)
         window.titlebarAppearsTransparent = true
         window.title = "LanMac Pro 全平台监控控台"
@@ -4402,6 +4423,10 @@ final class UnifiedAppController: NSObject, NSApplicationDelegate, NSWindowDeleg
         brandProBadge.layer?.backgroundColor = TechTheme.pinFill.cgColor; brandProBadge.layer?.cornerRadius = 5
         brandProBadge.layer?.borderWidth = 1.0; brandProBadge.layer?.borderColor = TechTheme.cyanFill.cgColor; topBar.addSubview(brandProBadge)
 
+        versionLabel = NSTextField(labelWithString: updater.current.map { "版本 \($0)" } ?? "")
+        versionLabel.font = NSFont.monospacedDigitSystemFont(ofSize: 10.5, weight: .medium); versionLabel.textColor = TechTheme.textSecondary
+        topBar.addSubview(versionLabel)
+
         zoomToggleBtn = TechPillButton(title: "⚡ 连接设备", target: self, action: #selector(actionToggleZoom))
         zoomToggleBtn.applyStyle(fill: TechTheme.cyanFill, hover: TechTheme.cyanHover, border: TechTheme.cyanGlow, text: .white)
         topBar.addSubview(zoomToggleBtn)
@@ -4424,16 +4449,14 @@ final class UnifiedAppController: NSObject, NSApplicationDelegate, NSWindowDeleg
         permWarnBtn.applyStyle(fill: TechTheme.amberFill, hover: TechTheme.amberFill, border: TechTheme.amberBorder, text: TechTheme.amberText)
         permWarnBtn.isHidden = true; topBar.addSubview(permWarnBtn)
 
-        updateBtn = TechPillButton(title: "更新", target: self, action: #selector(actionUpdate))
-        updateBtn.applyStyle(fill: TechTheme.cyanFill, hover: TechTheme.cyanHover, border: TechTheme.cyanGlow, text: .white)
-        updateBtn.isHidden = true; topBar.addSubview(updateBtn)
+        updateBtn = TechPillButton(title: "检查更新", target: self, action: #selector(actionUpdateButton)); topBar.addSubview(updateBtn)
 
         statusSummary = NSTextField(labelWithString: "全平台加密网就绪")
         statusSummary.textColor = TechTheme.pinText; statusSummary.font = NSFont.monospacedSystemFont(ofSize: 11.5, weight: .semibold); statusSummary.alignment = .right
         topBar.addSubview(statusSummary)
 
         for i in 0..<MAX_TILES { let slot = EmptySlotView(index: i, controller: self); emptySlots.append(slot); contentView.addSubview(slot) }
-        layoutWall(); window.makeKeyAndOrderFront(nil)
+        refreshUpdateButton(); window.makeKeyAndOrderFront(nil)
     }
 
     @discardableResult
@@ -4747,17 +4770,22 @@ final class UnifiedAppController: NSObject, NSApplicationDelegate, NSWindowDeleg
         topBar.frame = NSRect(x: 0, y: ch - barH, width: cw, height: barH)
         topBarLine.frame = CGRect(x: 0, y: 0, width: cw, height: 1)
         brandGlow.frame = CGRect(x: 0, y: barH - 2, width: 132, height: 2)
-        brandDot.frame = CGRect(x: 12, y: (barH - 9) / 2, width: 9, height: 9)
-        brandTitle.frame = NSRect(x: 26, y: (barH - 18) / 2, width: 66, height: 18)
-        brandProBadge.frame = NSRect(x: 92, y: (barH - 17) / 2, width: 32, height: 17)
+        let brandY: CGFloat = versionLabel.stringValue.isEmpty ? 14 : 21
+        brandDot.frame = CGRect(x: 12, y: brandY + 4.5, width: 9, height: 9)
+        brandTitle.frame = NSRect(x: 26, y: brandY, width: 66, height: 18)
+        brandProBadge.frame = NSRect(x: 92, y: brandY + 0.5, width: 32, height: 17)
+        versionLabel.frame = NSRect(x: 26, y: 6, width: 104, height: 14)
 
-        let compact = cw < 960
+        // What does not fit is left to the menus: first quality and display, then the layout.
+        let needPerm = hostAllowed && (!CGPreflightPostEventAccess() || !CGPreflightScreenCaptureAccess())
+        let updateW: CGFloat = newRelease == nil ? 80 : 98
+        let needed = 136 + 106 + (hostServer.isBeingControlled ? 128 : 98) + 122 + 69 + 67 + (needPerm ? 110 : 0) + 6 + updateW + 8
+        let compact = cw < needed + 114 + 155
         zoomToggleBtn.frame = NSRect(x: 136, y: 9, width: 100, height: 28)
         hostToggleBtn.frame = NSRect(x: zoomToggleBtn.frame.maxX + 6, y: 9, width: hostServer.isBeingControlled ? 128 : 98, height: 28)
         hostPinBtn.frame = NSRect(x: hostToggleBtn.frame.maxX + 6, y: 9, width: 116, height: 28)
         layoutSeg.frame = NSRect(x: hostPinBtn.frame.maxX + 6, y: 11, width: 108, height: 24)
-        updateBtn.isHidden = newRelease == nil
-        layoutSeg.isHidden = compact && newRelease != nil // Make room for the update button.
+        layoutSeg.isHidden = compact && cw < needed + 114
         var curX = layoutSeg.isHidden ? hostPinBtn.frame.maxX : layoutSeg.frame.maxX
         qualPop.isHidden = compact
         dispBtn.isHidden = compact
@@ -4768,17 +4796,14 @@ final class UnifiedAppController: NSObject, NSApplicationDelegate, NSWindowDeleg
         }
         actBtn.frame = NSRect(x: curX + 5, y: 9, width: 64, height: 28)
         addBtn.frame = NSRect(x: actBtn.frame.maxX + 5, y: 9, width: 62, height: 28)
-        let needPerm = hostAllowed && (!CGPreflightPostEventAccess() || !CGPreflightScreenCaptureAccess())
         permWarnBtn.isHidden = !needPerm
         var sx = addBtn.frame.maxX + 8
         if needPerm {
             permWarnBtn.frame = NSRect(x: addBtn.frame.maxX + 6, y: 9, width: 104, height: 28)
             sx = permWarnBtn.frame.maxX + 8
         }
-        if !updateBtn.isHidden {
-            updateBtn.frame = NSRect(x: sx - 2, y: 9, width: 98, height: 28)
-            sx = updateBtn.frame.maxX + 8
-        }
+        updateBtn.frame = NSRect(x: sx - 2, y: 9, width: updateW, height: 28)
+        sx = updateBtn.frame.maxX + 8
         let sumW = cw - sx - 12
         statusSummary.isHidden = sumW < 80
         if !statusSummary.isHidden {

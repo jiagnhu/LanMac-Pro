@@ -4182,6 +4182,10 @@ final class UnifiedAppController: NSObject, NSApplicationDelegate, NSWindowDeleg
         }
     }
 
+    @objc func menuLicenses() {
+        if let folder = Bundle.main.url(forResource: "Licenses", withExtension: nil) { NSWorkspace.shared.open(folder) }
+    }
+
     @objc func menuCheckUpdate() { checkForUpdate(manual: true) }
     private func checkForUpdate(manual: Bool) {
         guard !updateBusy, !(manual && checking) else { return }
@@ -4333,6 +4337,7 @@ final class UnifiedAppController: NSObject, NSApplicationDelegate, NSWindowDeleg
             appMenu.addItem(withTitle: "安装到「应用程序」…", action: #selector(menuInstallApp), keyEquivalent: "")
         }
         if #available(macOS 13.0, *) { appMenu.addItem(withTitle: "登录时自动打开", action: #selector(menuToggleLogin), keyEquivalent: "") }
+        appMenu.addItem(withTitle: "开源许可…", action: #selector(menuLicenses), keyEquivalent: "")
         appMenu.addItem(.separator())
         appMenu.addItem(withTitle: "退出 LanMac 全平台互控", action: #selector(menuForceQuit), keyEquivalent: "")
         appItem.submenu = appMenu; mainMenu.addItem(appItem)

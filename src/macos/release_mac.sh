@@ -22,6 +22,9 @@ easytier="${LANMAC_EASYTIER_DIR:-/Applications/LanMac Pro.app/Contents/MacOS}"
 LANMAC_BUILD_ONLY=1 LANMAC_APP_PATH="$app" LANMAC_EASYTIER_DIR="$easytier" /bin/bash "$src/build_mac_app.command"
 version="$(/usr/bin/plutil -extract CFBundleShortVersionString raw "$app/Contents/Info.plist")"
 /usr/bin/codesign -d -r- "$app" 2>/dev/null | grep -q 'certificate leaf' || fail "Sign with a certificate. Installed apps refuse anything else."
+bundled="$("$app/Contents/MacOS/easytier-core" --version | awk '{print $2}')" # such as 2.6.4-8428a89d
+grep -qF "v${bundled%%-*}" "$app/Contents/Resources/Licenses/EasyTier.txt" && grep -qF "commit ${bundled#*-}" "$app/Contents/Resources/Licenses/EasyTier.txt" ||
+    fail "licenses/EasyTier.txt is not about the EasyTier in the package, $bundled."
 [ -z "$(find "$app" -name 'mesh.conf' -o -name '*.toml')" ] || fail "The package contains private network settings."
 
 mkdir -p "$root/dist"

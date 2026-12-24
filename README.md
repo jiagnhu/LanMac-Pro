@@ -45,6 +45,7 @@ LanMac-Pro/
 ├── assets/
 │   ├── LanMac.ico                 # Windows 4 分辨率高分图标 (256/48/32/16)
 │   └── LanMac.png                 # macOS AppIcon 源文件 (512x512)
+├── licenses/                      # 随安装包附带的 EasyTier 许可说明（LGPL-3.0）
 ├── build_windows.ps1              # Windows 一键编译脚本（支持单文件封装 EasyTier 与私有 mesh.conf）
 ├── mesh.example.conf              # 公网加密组网配置模板（复制为 mesh.conf 使用，已被 .gitignore 忽略）
 └── LICENSE
@@ -105,4 +106,6 @@ chmod +x src/macos/build_mac_app.command src/macos/start_mac_lan.command
 
 ## License
 
-MIT License
+LanMac Pro 自己的代码使用 MIT License，见 [LICENSE](LICENSE)。
+
+安装包内置 [EasyTier](https://github.com/EasyTier/EasyTier) v2.6.4 的官方程序，未经修改，作为独立程序运行。它按 [LGPL-3.0](licenses/LGPL-3.0.txt) 发布，版权归其作者所有。许可说明和源代码地址见 [licenses/EasyTier.txt](licenses/EasyTier.txt)，在 macOS 的菜单「LanMac Pro → 开源许可…」里也能打开。

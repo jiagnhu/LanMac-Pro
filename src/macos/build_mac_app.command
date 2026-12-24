@@ -28,7 +28,7 @@ if [ "$build_only" = 1 ] && [ -d "$HOME/Desktop" ]; then
     case "$parent/" in "$desktop/"*) fail "Use a staging directory outside the Desktop." ;; esac
 fi
 identifier=com.lanmac.desk
-version=5.0.1
+version=5.0.2
 [ ! -L "$target" ] || fail "Refusing to replace a symlink."
 if [ -e "$target" ]; then
     [ -x "$target/Contents/MacOS/LanDeskMac" ] &&
@@ -46,6 +46,11 @@ sources=(LanDeskMac.swift AppInstall.swift CapturePolicy.swift DirectLink.swift 
          RemoteAudio.swift SecureLink.swift SystemShortcuts.swift VirtualDisplay.h VirtualDisplay.m)
 for file in "${sources[@]}"; do
     [ -r "$src/$file" ] || fail "Missing source: $file"
+done
+# EasyTier may only be passed on together with these.
+licenses="$src/../../licenses"
+for file in EasyTier.txt LGPL-3.0.txt GPL-3.0.txt; do
+    [ -s "$licenses/$file" ] || fail "Missing license: $file"
 done
 # Stop only a process whose executable is inside the app being updated.
 stop_installed_tool() {
@@ -173,6 +178,9 @@ else
     done
     iconutil -c icns "$iconset" -o "$resources/AppIcon.icns"
 fi
+# Read-only, because a change would break the signature.
+mkdir "$resources/Licenses"
+install -m 444 "$licenses"/{EasyTier,LGPL-3.0,GPL-3.0}.txt "$resources/Licenses/"
 cat > "$bundle/Contents/Info.plist" <<PLIST
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">

@@ -147,6 +147,8 @@
 - 新版本如果打不开或启动后马上退出，会自动换回旧版本并重新打开。旧版本保留在 `~/Library/Application Support/LanMac/Previous`，只留最近一份。
 - 需要能访问 GitHub。4.9.1 及更早版本没有此功能，要先手动安装一次 5.0。
 
+更换内置的 EasyTier 版本时，同时更新 `licenses/EasyTier.txt` 里的版本、提交和源代码地址，否则 `release_mac.sh` 会拒绝打包。
+
 发布新版本：修改 `build_mac_app.command` 里的 `version`，提交并推送到 `main`，再运行 `LANMAC_SIGN_IDENTITY="<证书名>" ./release_mac.sh <更新说明文件> --publish`。不加 `--publish` 时只在 `dist/` 生成安装包和 `latest-mac.json`。App 读取最新 Release 里的这个文件来判断有没有新版，所以每个 Release 都要包含它，只发布 Windows 版时也一样。每次都要使用同一个证书，否则已安装的 App 会拒绝更新。
 
 ## 更新后授权失效

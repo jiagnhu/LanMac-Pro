@@ -1,0 +1,25 @@
+EasyTier
+
+LanMac Pro 用 EasyTier 建立公网连接。安装包中的 easytier-core 和 easytier-cli 是
+EasyTier 官方发布的 v2.6.4 程序，内容未经修改，作为独立的程序运行。
+
+版权归 EasyTier 的作者所有。EasyTier 按 GNU 宽通用公共许可证第 3 版（LGPL-3.0）
+发布，不提供任何担保。许可证全文见同一文件夹中的 LGPL-3.0.txt，以及它所引用的
+GPL-3.0.txt。LanMac Pro 自己的代码使用 MIT 许可证。
+
+
+LanMac Pro uses EasyTier for connections over the internet. The easytier-core and
+easytier-cli programs in this package are the official v2.6.4 binaries. They have not
+been modified and run as separate programs.
+
+Copyright belongs to the authors of EasyTier. EasyTier is licensed under the GNU Lesser
+General Public License, version 3 (LGPL-3.0), and comes without any warranty. The full
+text is in LGPL-3.0.txt, and in GPL-3.0.txt to which it refers, in the same folder.
+LanMac Pro's own code is under the MIT License.
+
+
+项目主页 Project:      https://github.com/EasyTier/EasyTier
+对应源代码 Source:     https://github.com/EasyTier/EasyTier/tree/v2.6.4
+                       https://github.com/EasyTier/EasyTier/archive/refs/tags/v2.6.4.tar.gz
+                       commit 8428a89d2dabc94c97d370ec607c6ca142473626
+官方程序 Binaries:     https://github.com/EasyTier/EasyTier/releases/tag/v2.6.4

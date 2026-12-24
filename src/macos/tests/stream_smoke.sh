@@ -19,5 +19,5 @@ grep -q 'try await testFilter(display)' "$dir/main.swift"
 # The virtual display has 1920 pixels. Pretend to more to reach the larger levels.
 grep -A1 'func nativePixelWidth' "$dir/main.swift" | grep -q '^    3840$'
 clang -fobjc-arc -fmodules -fmodules-cache-path="$modules" -c VirtualDisplay.m -o "$dir/bridge.o"
-swiftc -module-cache-path "$modules" -import-objc-header VirtualDisplay.h "$dir/main.swift" CapturePolicy.swift FileExchange.swift RemoteAudio.swift SecureLink.swift "$dir/bridge.o" -framework AppKit -framework CoreGraphics -o "$dir/stream-probe"
+swiftc -module-cache-path "$modules" -import-objc-header VirtualDisplay.h "$dir/main.swift" CapturePolicy.swift FileExchange.swift RemoteAudio.swift SecureLink.swift TrackpadGestures.swift "$dir/bridge.o" -framework AppKit -framework CoreGraphics -o "$dir/stream-probe"
 "$dir/stream-probe"

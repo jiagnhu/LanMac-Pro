@@ -113,16 +113,18 @@ struct HostControlStatus: Equatable {
     let main: Bool
     let clicks: UInt16
     var sharp = false // offers the quality levels above 1920
+    var gestures = false // understands PKT_GESTURE and every DesktopAction
     var inputAllowed: Bool { canPost }
     var extended: Bool { virtual && !main }
 
-    init(canPost: Bool, accessibility: Bool, virtual: Bool, main: Bool, clicks: UInt16, sharp: Bool = false) {
+    init(canPost: Bool, accessibility: Bool, virtual: Bool, main: Bool, clicks: UInt16, sharp: Bool = false, gestures: Bool = false) {
         self.canPost = canPost
         self.accessibility = accessibility
         self.virtual = virtual
         self.main = main
         self.clicks = clicks
         self.sharp = sharp
+        self.gestures = gestures
     }
 
     var payload: Data {
@@ -132,6 +134,7 @@ struct HostControlStatus: Equatable {
         if virtual { flags |= 4 }
         if main { flags |= 8 }
         if sharp { flags |= 16 }
+        if gestures { flags |= 32 }
         return Data([1, flags, UInt8(clicks >> 8), UInt8(truncatingIfNeeded: clicks)])
     }
 
@@ -141,7 +144,7 @@ struct HostControlStatus: Equatable {
         let flags = bytes[1]
         self.init(canPost: flags & 1 != 0, accessibility: flags & 2 != 0,
                   virtual: flags & 4 != 0, main: flags & 8 != 0,
-                  clicks: UInt16(bytes[2]) << 8 | UInt16(bytes[3]), sharp: flags & 16 != 0)
+                  clicks: UInt16(bytes[2]) << 8 | UInt16(bytes[3]), sharp: flags & 16 != 0, gestures: flags & 32 != 0)
     }
 }
 

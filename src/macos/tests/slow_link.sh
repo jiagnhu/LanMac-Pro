@@ -43,6 +43,6 @@ clang -fobjc-arc -fmodules -fmodules-cache-path="$modules" -c VirtualDisplay.m -
 flags=(-module-cache-path "$modules" -import-objc-header VirtualDisplay.h)
 if [[ $# == 1 ]] && ! grep -q '^struct HostVideoMetrics' CapturePolicy.swift; then flags+=(-D LEGACY_HOST); fi
 sources=(CapturePolicy.swift)
-for file in FileExchange.swift RemoteAudio.swift SecureLink.swift; do if [ -f "$file" ]; then sources+=("$file"); fi; done
+for file in FileExchange.swift RemoteAudio.swift SecureLink.swift TrackpadGestures.swift; do if [ -f "$file" ]; then sources+=("$file"); fi; done
 swiftc "${flags[@]}" "$dir/main.swift" "${sources[@]}" "$dir/bridge.o" -framework AppKit -framework CoreGraphics -o "$dir/slow-link"
 if [[ "${BUILD_ONLY:-0}" != 1 ]]; then "$dir/slow-link"; fi

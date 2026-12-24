@@ -16,7 +16,7 @@ Ultra-lightweight, native **Windows ↔ macOS** all-in-one multi-device surveill
   - **Windows**：支持编译为真正单文件独立 `LanMacPro.exe`（内置高分图标 + 内置 EasyTier 组件 + Win32 Job Object 自动清理子进程，无 `.cmd`、无 `.ico`、无残留）。
   - **macOS**：一键打包生成桌面原生 `LanMac Pro.app`（带 `AppIcon.icns` 与内置 EasyTier 生命周期管理）。
 - **局域网 + 公网穿透（兼容增强模式 VPN）**：局域网支持多网卡定向广播自动发现；可选配置私有 EasyTier 加密组网（AES-256-GCM + `no_tun` + `use_smoltcp` + 本地 SOCKS5 网关），在增强模式 VPN 环境下依然毫秒级直连。
-- **Mac 之间的完整连接（5.0 起）**：全程加密（X25519 + AES-256-GCM，密码不在网络上发送），断线自动重连，复制粘贴图片和文件，拖文件进大窗即可发送，远端声音同步播放。Windows 端暂不支持这些功能，连接时会提示未加密。
+- **安全完整的远程连接（Mac 5.0、Windows 5.0.3 起）**：全程加密（X25519 + AES-256-GCM，密码不在网络上发送），断线自动重连，复制粘贴图片和文件，拖文件进大窗即可发送，远端声音同步播放，画质最高到原生分辨率，应用内检查更新。连接旧版本时会提示未加密。
 - **防死机与安全机制**：
   - 每台设备首次运行自动生成独立 8 位安全密码（PIN），可记住对方密码（Windows 用 DPAPI 加密保存，macOS 存在当前账户的偏好设置里），修改密码立即踢掉旧会话。
   - 4 层防双向互控死机保护（互控拦截 + 非阻塞发送队列 + 合成输入回环熔断 + 断连自动释放修饰键/鼠标按键）。
@@ -31,13 +31,24 @@ LanMac-Pro/
 ├── src/
 │   ├── windows/
 │   │   ├── LanMacClient.cs        # Windows 原生 Win32/D3D11/DXVA 监控墙、多独立大屏与嵌入式 EasyTier 管理
-│   │   └── WinHostEngine.cs       # Windows 原生 DXGI 抓屏 + QuickSync/NVENC/AMF H.264 硬件编码被控引擎
+│   │   ├── WinHostEngine.cs       # Windows 原生 DXGI 抓屏 + QuickSync/NVENC/AMF H.264 硬件编码被控引擎
+│   │   ├── SecureLink.cs          # 加密握手与数据包保护（与 macOS 端互通）
+│   │   ├── Reconnect.cs           # 断线重连策略
+│   │   ├── FileExchange.cs        # 剪贴板图片、文件与拖放传送
+│   │   ├── WinClipboard.cs        # Windows 剪贴板与「下载」文件夹
+│   │   ├── Sharing.cs             # 控制端的剪贴板同步、拖放与传送进度
+│   │   ├── Sound.cs               # 远端声音采集与播放
+│   │   ├── VideoMetrics.cs        # 视频耗时统计
+│   │   ├── Features.cs            # 画质、实时性能、线路切换与更新界面
+│   │   ├── AppUpdate.cs           # 版本号、应用内更新、登录时自动打开
+│   │   └── tests/                 # 编译检查，以及与 macOS 代码的互通测试（需要 Docker）
 │   └── macos/
 │       ├── LanDeskMac.swift       # macOS 原生 AppKit/ScreenCaptureKit/VideoToolbox 二合一程序
 │       ├── SecureLink.swift       # 加密握手与数据包保护
 │       ├── FileExchange.swift     # 剪贴板图片、文件与拖放传送
 │       ├── RemoteAudio.swift      # 远端声音采集与播放
 │       ├── Reconnect.swift        # 断线重连策略
+│       ├── TrackpadGestures.swift # 触控板手势的转发与还原
 │       ├── AppInstall.swift       # 安装到「应用程序」、应用内更新、登录时自动打开
 │       ├── build_mac_app.command  # 一键编译并安装到 /Applications/LanMac Pro.app
 │       ├── release_mac.sh         # 签名打包并发布到 GitHub Releases（供 App 内更新）
@@ -73,6 +84,9 @@ cp mesh.example.conf mesh.conf
 
 # 完整单文件独立版（自动下载官方 EasyTier v2.6.4 并内嵌进单个 LanMacPro.exe，如本地存在 mesh.conf 也会一并封装）：
 .\build_windows.ps1 -BundleEasyTier
+
+# 生成发布到 GitHub Releases 的安装包和更新信息（不包含 mesh.conf）：
+.\build_windows.ps1 -Release notes.md
 ```
 生成的可执行文件位于 `dist\LanMacPro.exe`，直接复制到桌面双击即可运行。
 
@@ -98,6 +112,8 @@ chmod +x src/macos/build_mac_app.command src/macos/start_mac_lan.command
 | 切换画质（自动 / 1920 / 1600 / 1280） | `Ctrl+Alt+0` ~ `3` | `⌃⌥0` ~ `3` |
 | 切换远端下一块物理显示器 | `Ctrl+Alt+M` | `⌃⌥M` |
 | 切换远端虚拟桌面（上/下） | `Ctrl+Alt+[` / `Ctrl+Alt+]` | `⌃⌥[` / `⌃⌥]` |
+| 远端调度中心 / 任务视图 | `Ctrl+Alt+↑` | `⌃⌥↑` |
+| 远端 App Exposé（Windows 为显示桌面） | `Ctrl+Alt+↓` | 三指向下轻扫 |
 | 切换远端输入法 | `Ctrl+Alt+Space` | `⌃⌥Space` |
 | 强制刷新关键帧 | `Ctrl+Alt+R` | `⌃⌥R` |
 | 一键复制本机密码 (PIN) | 右键顶栏 `PIN` 胶囊 | 点击顶栏 `PIN` → 复制密码 |
@@ -108,4 +124,4 @@ chmod +x src/macos/build_mac_app.command src/macos/start_mac_lan.command
 
 LanMac Pro 自己的代码使用 MIT License，见 [LICENSE](LICENSE)。
 
-安装包内置 [EasyTier](https://github.com/EasyTier/EasyTier) v2.6.4 的官方程序，未经修改，作为独立程序运行。它按 [LGPL-3.0](licenses/LGPL-3.0.txt) 发布，版权归其作者所有。许可说明和源代码地址见 [licenses/EasyTier.txt](licenses/EasyTier.txt)，在 macOS 的菜单「LanMac Pro → 开源许可…」里也能打开。
+安装包内置 [EasyTier](https://github.com/EasyTier/EasyTier) v2.6.4 的官方程序，未经修改，作为独立程序运行。它按 [LGPL-3.0](licenses/LGPL-3.0.txt) 发布，版权归其作者所有。许可说明和源代码地址见 [licenses/EasyTier.txt](licenses/EasyTier.txt)，在 macOS 的菜单「LanMac Pro → 开源许可…」和 Windows 的「布局/设备 → 开源软件许可」里也能打开。

@@ -28,7 +28,7 @@ if [ "$build_only" = 1 ] && [ -d "$HOME/Desktop" ]; then
     case "$parent/" in "$desktop/"*) fail "Use a staging directory outside the Desktop." ;; esac
 fi
 identifier=com.lanmac.desk
-version=5.0.2
+version=5.0.3
 [ ! -L "$target" ] || fail "Refusing to replace a symlink."
 if [ -e "$target" ]; then
     [ -x "$target/Contents/MacOS/LanDeskMac" ] &&
@@ -43,7 +43,7 @@ if [ "$build_only" = 0 ]; then
     done
 fi
 sources=(LanDeskMac.swift AppInstall.swift CapturePolicy.swift DirectLink.swift FileExchange.swift MeshRoute.swift Reconnect.swift
-         RemoteAudio.swift SecureLink.swift SystemShortcuts.swift VirtualDisplay.h VirtualDisplay.m)
+         RemoteAudio.swift SecureLink.swift SystemShortcuts.swift TrackpadGestures.swift VirtualDisplay.h VirtualDisplay.m)
 for file in "${sources[@]}"; do
     [ -r "$src/$file" ] || fail "Missing source: $file"
 done
@@ -161,7 +161,7 @@ cp "$src/LanDeskMac.swift" "$stage/main.swift"
 clang -target "$triple" -isysroot "$sdk" -O2 -fobjc-arc -fmodules \
     -fmodules-cache-path="$stage/clang-modules" -c "$src/VirtualDisplay.m" -o "$stage/VirtualDisplay.o"
 swiftc -target "$triple" -sdk "$sdk" -O -module-cache-path "$stage/swift-modules" \
-    -import-objc-header "$src/VirtualDisplay.h" "$stage/main.swift" "$src/CapturePolicy.swift" "$src/MeshRoute.swift" "$src/DirectLink.swift" "$src/SystemShortcuts.swift" "$src/AppInstall.swift" \
+    -import-objc-header "$src/VirtualDisplay.h" "$stage/main.swift" "$src/CapturePolicy.swift" "$src/MeshRoute.swift" "$src/DirectLink.swift" "$src/SystemShortcuts.swift" "$src/TrackpadGestures.swift" "$src/AppInstall.swift" \
     "$src/SecureLink.swift" "$src/Reconnect.swift" "$src/FileExchange.swift" "$src/RemoteAudio.swift" \
     "$stage/VirtualDisplay.o" -framework AppKit -framework CoreGraphics -framework IOKit -o "$bin/LanDeskMac"
 

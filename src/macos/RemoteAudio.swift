@@ -18,13 +18,98 @@ enum AudioCode {
     static let maxPacket = 1500
 }
 
+// For Windows, which cannot encode Opus. 10 ms in stereo, and every packet stands by itself:
+//   1, then 480 frames of 16 bit little endian samples at 48 kHz, for local networks
+//   2, then 16 bit big endian start value and step index for left and right, then 240
+//      frames of IMA ADPCM at 24 kHz, one byte each, left in the lower half
+let PKT_PLAIN_AUDIO: UInt8 = 0x35
+enum PlainAudio {
+    static let wanted: UInt8 = 0x10 // Added to the sound mode by viewers that understand it.
+    private static let steps: [Int] = [
+        7, 8, 9, 10, 11, 12, 13, 14, 16, 17, 19, 21, 23, 25, 28, 31, 34, 37, 41, 45, 50, 55, 60, 66, 73, 80, 88, 97, 107, 118, 130, 143, 157, 173, 190, 209, 230, 253, 279, 307, 337, 371, 408, 449,
+        494, 544, 598, 658, 724, 796, 876, 963, 1060, 1166, 1282, 1411, 1552, 1707, 1878, 2066, 2272, 2499, 2749, 3024, 3327, 3660, 4026, 4428, 4871, 5358, 5894, 6484, 7132, 7845, 8630, 9493,
+        10442, 11487, 12635, 13899, 15289, 16818, 18500, 20350, 22385, 24623, 27086, 29794, 32767]
+    private static let moves = [-1, -1, -1, -1, 2, 4, 6, 8]
+
+    struct Voice {
+        var value = 0, index = 0
+        mutating func step(_ code: Int) {
+            let step = steps[index]
+            var change = step >> 3
+            if code & 4 != 0 { change += step }
+            if code & 2 != 0 { change += step >> 1 }
+            if code & 1 != 0 { change += step >> 2 }
+            value = max(-32768, min(32767, code & 8 != 0 ? value - change : value + change))
+            index = max(0, min(88, index + moves[code & 7]))
+        }
+        mutating func encode(_ sample: Int) -> Int {
+            let step = steps[index]
+            var off = sample - value, code = 0
+            if off < 0 { code = 8; off = -off }
+            if off >= step { code |= 4; off -= step }
+            if off >= step >> 1 { code |= 2; off -= step >> 1 }
+            if off >= step >> 2 { code |= 1 }
+            self.step(code)
+            return code
+        }
+        var start: Data { Data([UInt8(truncatingIfNeeded: value >> 8), UInt8(truncatingIfNeeded: value), UInt8(index)]) }
+    }
+
+    struct Packer {
+        let slow: Bool
+        var left = Voice(), right = Voice()
+        mutating func pack(_ input: AVAudioPCMBuffer) -> Data {
+            let from = input.floatChannelData!, frames = Int(AudioCode.frames)
+            func sample(_ c: Int, _ n: Int) -> Int { Int(max(-32768, min(32767, (from[c][n] * 32767).rounded()))) }
+            var out = Data(capacity: 1 + frames * 4)
+            guard slow else {
+                out.append(1)
+                for n in 0..<frames { for c in 0..<2 { let v = sample(c, n); out.append(UInt8(truncatingIfNeeded: v)); out.append(UInt8(truncatingIfNeeded: v >> 8)) } }
+                return out
+            }
+            out.append(2); out.append(left.start); out.append(right.start)
+            for n in stride(from: 0, to: frames, by: 2) {
+                let l = left.encode((sample(0, n) + sample(0, n + 1)) >> 1), r = right.encode((sample(1, n) + sample(1, n + 1)) >> 1)
+                out.append(UInt8(l | r << 4))
+            }
+            return out
+        }
+    }
+
+    struct Unpacker {
+        private var last = (0, 0) // the last frame, to draw a line from
+        mutating func unpack(_ packet: Data) -> AVAudioPCMBuffer? {
+            let p = [UInt8](packet), frames = Int(AudioCode.frames)
+            guard let out = AVAudioPCMBuffer(pcmFormat: AudioCode.pcm, frameCapacity: AudioCode.frames) else { return nil }
+            out.frameLength = AudioCode.frames
+            let to = out.floatChannelData!
+            if p.first == 1, p.count == 1 + frames * 4 {
+                for n in 0..<frames { for c in 0..<2 { let i = 1 + n * 4 + c * 2; to[c][n] = Float(Int16(bitPattern: UInt16(p[i]) | UInt16(p[i + 1]) << 8)) / 32768 } }
+                return out
+            }
+            guard p.first == 2, p.count == 7 + frames / 2, p[3] <= 88, p[6] <= 88 else { return nil }
+            func voice(_ i: Int) -> Voice { Voice(value: Int(Int16(bitPattern: UInt16(p[i]) << 8 | UInt16(p[i + 1]))), index: Int(p[i + 2])) }
+            var l = voice(1), r = voice(4)
+            for n in 0..<(frames / 2) {
+                l.step(Int(p[7 + n] & 15)); r.step(Int(p[7 + n] >> 4))
+                to[0][2 * n] = Float(last.0 + l.value) / 65536; to[1][2 * n] = Float(last.1 + r.value) / 65536
+                last = (l.value, r.value)
+                to[0][2 * n + 1] = Float(last.0) / 32768; to[1][2 * n + 1] = Float(last.1) / 32768
+            }
+            return out
+        }
+    }
+}
+
 // Not thread safe. Each side uses it from one queue.
 final class AudioPacker {
     private let converter: AVAudioConverter
     private var pending: AVAudioPCMBuffer
     private var quiet = 0
+    private var plain: PlainAudio.Packer?
 
-    init?(slow: Bool) {
+    init?(slow: Bool, plain: Bool = false) {
+        self.plain = plain ? .init(slow: slow) : nil
         guard let converter = AVAudioConverter(from: AudioCode.pcm, to: AudioCode.opus),
               let pending = AVAudioPCMBuffer(pcmFormat: AudioCode.pcm, frameCapacity: AudioCode.frames) else { return nil }
         converter.bitRate = slow ? 48_000 : 160_000
@@ -47,7 +132,7 @@ final class AudioPacker {
             if pending.frameLength == AudioCode.frames {
                 let silent = (0..<2).allSatisfy { c in (0..<Int(AudioCode.frames)).allSatisfy { abs(pending.floatChannelData![c][$0]) < 0.000_01 } }
                 quiet = silent ? quiet + 1 : 0
-                if quiet < 50, let packet = encode() { emit(packet) }
+                if quiet < 50, let packet = plain?.pack(pending) ?? encode() { emit(packet) }
                 pending.frameLength = 0
             }
         }
@@ -117,6 +202,7 @@ final class RemoteAudioPlayer {
     private let queue = DispatchQueue(label: "lanmac.audio.play", qos: .userInteractive)
     private let engine = AVAudioEngine(), node = AVAudioPlayerNode()
     private let unpacker = AudioUnpacker()
+    private var plain = PlainAudio.Unpacker()
     private var reserve: AudioReserve
     private var round = 0, closed = false
     private var observer: NSObjectProtocol?
@@ -133,9 +219,9 @@ final class RemoteAudioPlayer {
     }
     deinit { if let observer { NotificationCenter.default.removeObserver(observer) } }
 
-    func play(_ packet: Data) {
+    func play(_ packet: Data, plain isPlain: Bool = false) {
         queue.async { [self] in
-            guard !closed, let buffer = unpacker?.decode(packet) else { return }
+            guard !closed, let buffer = isPlain ? plain.unpack(packet) : unpacker?.decode(packet) else { return }
             if !engine.isRunning { restart(); guard engine.isRunning else { return } }
             let step = reserve.arrived()
             if step == .drop { return }
@@ -176,9 +262,9 @@ final class HostAudio: NSObject, SCStreamOutput, SCStreamDelegate {
     private var stream: SCStream?, ended: SCStream?
     private var stopped = false, opening = false
 
-    init(slow: Bool, send: @escaping (Data) -> Void) {
+    init(slow: Bool, plain: Bool = false, send: @escaping (Data) -> Void) {
         self.send = send
-        packer = AudioPacker(slow: slow)
+        packer = AudioPacker(slow: slow, plain: plain)
     }
 
     func start() { queue.async { self.open() } }

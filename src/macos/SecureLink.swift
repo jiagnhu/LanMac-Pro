@@ -2,14 +2,15 @@ import CommonCrypto
 import CryptoKit
 import Foundation
 
-// Encrypts everything between two Macs, on every route.
+// Encrypts everything between two computers, on every route. The Windows app does the
+// same in SecureLink.cs.
 //
 // Both sides first agree on fresh keys. Each then proves that it knows the PIN, with a
 // proof tied to those very keys. The PIN itself never travels. Someone in the middle
 // ends up with different keys on each side, so a relayed proof does not fit, and
 // guessing the PIN from a proof takes 600,000 hash rounds per try.
 //
-// Older versions and Windows cannot do this. They close the connection on the first
+// Older versions cannot do this. They close the connection on the first
 // packet, and the viewer then decides whether an unencrypted connection is acceptable.
 let PKT_KEY_REQ: UInt8 = 0x04
 let PKT_KEY_OK: UInt8 = 0x05

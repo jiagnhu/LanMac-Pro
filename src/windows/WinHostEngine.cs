@@ -14,6 +14,7 @@ internal static class WinHostEngine
 {
     private const int TcpPort = 38900;
     private const int UdpDiscoveryPort = 38901;
+    private const int MaxPacketBytes = 4 * 1024 * 1024;
 
     private const byte PKT_HELLO_REQ    = 0x01;
     private const byte PKT_HELLO_OK     = 0x02;
@@ -21,6 +22,8 @@ internal static class WinHostEngine
     private const byte PKT_H264_AU      = 0x10;
     private const byte PKT_FRAME_ACK    = 0x11;
     private const byte PKT_STREAM_INFO  = 0x12;
+    private const byte PKT_CONTROL_STATUS = 0x13;
+    private const byte PKT_VIDEO_METRICS = 0x14;
     private const byte PKT_MOUSE_MOVE   = 0x20;
     private const byte PKT_MOUSE_BTN    = 0x21;
     private const byte PKT_MOUSE_WHEEL  = 0x22;
@@ -30,6 +33,8 @@ internal static class WinHostEngine
     private const byte PKT_CLIP_TEXT    = 0x30;
     private const byte PKT_PING         = 0x40;
     private const byte PKT_PONG         = 0x41;
+    private const byte PKT_BYE          = 0x42; // 1 for good, 2 it will be back
+    private const string HostTakenReason = "另一台电脑正在控制它";
 
     private static readonly object _lock = new object();
     private static volatile bool _enabled = false;
@@ -41,6 +46,13 @@ internal static class WinHostEngine
     private static UdpClient _udp;
     private static WinClientSession _activeSession;
     private static WinClientSession _lastStoppingSession;
+    // Who controls this computer, and with which of its attempts.
+    private static string _activeViewer = "";
+    private static uint _activeAttempt = 0;
+    private static bool _encrypted = false;
+    private static int _greeting = 0, _failedAuth = 0;
+    private static long _lockoutUntilTick = 0;
+    private static readonly object _admission = new object();
 
     // Magic dwExtraInfo marker for all SendInput calls so our own Controller ignores synthetic echo!
     public static readonly IntPtr INJECTED_EXTRA_INFO = new IntPtr(0x4C414E4D);
@@ -51,6 +63,7 @@ internal static class WinHostEngine
     public static bool IsBeingControlled { get { return _beingControlled; } }
     public static string ControllerAddr { get { return _controllerAddr; } }
     public static string CurrentPin { get { return _pin; } }
+    public static bool IsEncrypted { get { return _encrypted; } }
 
     // Unambiguous lowercase + digits (no 0/o/1/l/i confusion, zero Shift/CapsLock mistakes!)
     public static string GenerateUniquePin()
@@ -101,12 +114,15 @@ internal static class WinHostEngine
             _pin = string.IsNullOrEmpty(pin) ? GenerateUniquePin() : pin;
             _hostName = Environment.MachineName;
             _enabled = true;
+            ThreadPool.QueueUserWorkItem(ignored => HostSound.Speakers.Restore()); // after a crash
             new Thread(AcceptLoop) { IsBackground = true, Name = "WinHostAccept" }.Start();
             new Thread(UdpDiscoveryLoop) { IsBackground = true, Name = "WinHostUdp" }.Start();
         }
     }
 
-    public static void Stop()
+    // restarting: the app or Windows is about to quit, and viewers should try again for a while.
+    public static void Stop() { Stop(false); }
+    public static void Stop(bool restarting)
     {
         WinClientSession sess;
         lock (_lock)
@@ -120,7 +136,7 @@ internal static class WinHostEngine
             try { if (_udp != null) _udp.Close(); } catch { }
             _udp = null;
         }
-        if (sess != null) sess.Stop();
+        if (sess != null) sess.End(restarting ? (byte)2 : (byte)1);
         SetControlledState(false, "");
     }
 
@@ -134,7 +150,7 @@ internal static class WinHostEngine
             _activeSession = null;
             if (sess != null) _lastStoppingSession = sess;
         }
-        if (sess != null) sess.Stop();
+        if (sess != null) sess.End(1);
         SetControlledState(false, "");
     }
 
@@ -155,6 +171,7 @@ internal static class WinHostEngine
         try
         {
             UdpClient udp = new UdpClient();
+            KeepToItself(udp.Client);
             udp.Client.SetSocketOption(SocketOptionLevel.Socket, SocketOptionName.ReuseAddress, true);
             udp.Client.Bind(new IPEndPoint(IPAddress.Any, UdpDiscoveryPort));
             lock (_lock) { _udp = udp; }
@@ -170,6 +187,11 @@ internal static class WinHostEngine
         catch { }
     }
 
+    // Programs that this one starts would otherwise hold on to its sockets after it has
+    // closed them, and take connections that nobody answers.
+    internal static void KeepToItself(Socket socket) { try { SetHandleInformation(socket.Handle, 1, 0); } catch (Exception) { } }
+    [DllImport("kernel32.dll")] private static extern bool SetHandleInformation(IntPtr handle, uint mask, uint flags);
+
     private static void AcceptLoop()
     {
         TcpListener listener = null;
@@ -179,6 +201,7 @@ internal static class WinHostEngine
             try
             {
                 listener = new TcpListener(IPAddress.Any, TcpPort);
+                KeepToItself(listener.Server);
                 listener.Server.SetSocketOption(SocketOptionLevel.Socket, SocketOptionName.ReuseAddress, true);
                 listener.Start(4);
                 lock (_lock) { _listener = listener; }
@@ -200,8 +223,6 @@ internal static class WinHostEngine
             return;
         }
 
-        int failedAuth = 0;
-        long lockoutUntilTick = 0;
         // Standby Anti-Sleep (per-thread): allow screen to turn off for low power, keep system/network awake 24/7!
         try { SetThreadExecutionState(0x80000000u | 0x00000001u); } catch { }
 
@@ -214,6 +235,7 @@ internal static class WinHostEngine
             {
                 tcp = listener.AcceptTcpClient();
                 if (!_enabled) { tcp.Close(); break; }
+                KeepToItself(tcp.Client);
 
                 tcp.NoDelay = true;
                 tcp.SendBufferSize = 512 * 1024;
@@ -224,117 +246,10 @@ internal static class WinHostEngine
                 ns.ReadTimeout = 5000;
                 ns.WriteTimeout = 5000;
 
-                long nowTick = Stopwatch.GetTimestamp();
-                if (nowTick < lockoutUntilTick)
-                {
-                    int remain = (int)Math.Ceiling((lockoutUntilTick - nowTick) / (double)Stopwatch.Frequency);
-                    WritePacketSync(ns, PKT_HELLO_ERR, Encoding.UTF8.GetBytes("密码错误次数过多，请 " + remain + " 秒后再试"));
-                    tcp.Close();
-                    continue;
-                }
-
-                byte pktType;
-                byte[] payload;
-                if (!ReadPacketSync(ns, out pktType, out payload) || pktType != PKT_HELLO_REQ || payload.Length < 6)
-                {
-                    tcp.Close();
-                    continue;
-                }
-
-                int pinLen = payload[0];
-                if (payload.Length < 1 + pinLen + 5) { tcp.Close(); continue; }
-                string clientPin = Encoding.UTF8.GetString(payload, 1, pinLen);
-                if (clientPin != _pin)
-                {
-                    failedAuth++;
-                    Thread.Sleep(300);
-                    if (failedAuth >= 5)
-                    {
-                        lockoutUntilTick = Stopwatch.GetTimestamp() + Stopwatch.Frequency * 60;
-                        failedAuth = 0;
-                    }
-                    WritePacketSync(ns, PKT_HELLO_ERR, Encoding.UTF8.GetBytes("密码 (PIN) 不正确"));
-                    tcp.Close();
-                    continue;
-                }
-                failedAuth = 0;
-
-                // Layer 1 Anti-Deadlock Guard: reject reverse/mutual control while THIS machine is actively controlling others!
-                Func<string> checkCb = CheckCanAcceptInbound;
-                if (checkCb != null)
-                {
-                    string blockReason = checkCb();
-                    if (!string.IsNullOrEmpty(blockReason))
-                    {
-                        WritePacketSync(ns, PKT_HELLO_ERR, Encoding.UTF8.GetBytes(blockReason));
-                        tcp.Close();
-                        continue;
-                    }
-                }
-
-                WinClientSession prev, stopping;
-                lock (_lock)
-                {
-                    prev = _activeSession; _activeSession = null;
-                    stopping = _lastStoppingSession; _lastStoppingSession = null;
-                }
-                if (prev != null) { prev.Stop(); prev.WaitCaptureStopped(600); }
-                else if (stopping != null) { stopping.WaitCaptureStopped(600); }
-
-                ns.ReadTimeout = 12000;
-                int off = 1 + pinLen;
-                int reqW = (payload[off] << 8) | payload[off + 1];
-                int reqFps = Math.Max(5, Math.Min(60, (int)payload[off + 4]));
-                int reqBpsKbps = 8000;
-                if (payload.Length >= off + 7)
-                {
-                    int kb = (payload[off + 5] << 8) | payload[off + 6];
-                    if (kb >= 150 && kb <= 16000) reqBpsKbps = kb;
-                }
-                bool isWan = reqBpsKbps <= 4500;
-                if (isWan) { try { tcp.SendBufferSize = 64 * 1024; } catch { } }
-
-                byte initialTier = (reqW > 0 && reqW <= 640) ? (byte)4
-                    : ((reqW > 0 && reqW <= 1280) ? (byte)3
-                    : ((reqW > 0 && reqW <= 1600) ? (byte)2 : (byte)1));
-                int baseFps = (initialTier == 4) ? 60 : reqFps;
-
-                List<MonitorDesc> mons = EnumerateMonitors();
-                if (mons.Count == 0)
-                {
-                    WritePacketSync(ns, PKT_HELLO_ERR, Encoding.UTF8.GetBytes("未检测到可用显示器"));
-                    tcp.Close();
-                    continue;
-                }
-
-                MonitorDesc m0 = mons[0];
-                int outW, outH;
-                ComputeStreamSize(m0.Width, m0.Height, initialTier, out outW, out outH);
-
-                byte[] nameBytes = Encoding.UTF8.GetBytes("WIN|" + _hostName);
-                byte[] okP = new byte[8 + nameBytes.Length];
-                WriteUInt16BE(okP, 0, (ushort)outW);
-                WriteUInt16BE(okP, 2, (ushort)outH);
-                WriteUInt16BE(okP, 4, (ushort)m0.Width);
-                WriteUInt16BE(okP, 6, (ushort)m0.Height);
-                Buffer.BlockCopy(nameBytes, 0, okP, 8, nameBytes.Length);
-                if (!WritePacketSync(ns, PKT_HELLO_OK, okP)) { tcp.Close(); continue; }
-
-                string remoteIp = "";
-                try { remoteIp = ((IPEndPoint)tcp.Client.RemoteEndPoint).Address.ToString(); } catch { }
-
-                WinClientSession sess = new WinClientSession(tcp, ns, mons, outW, outH, baseFps, isWan, initialTier);
-                lock (_lock) { _activeSession = sess; }
-                SetControlledState(true, remoteIp);
-                sess.StartAsync(() =>
-                {
-                    bool cleared = false;
-                    lock (_lock)
-                    {
-                        if (_activeSession == sess) { _activeSession = null; cleared = true; }
-                    }
-                    if (cleared) SetControlledState(false, "");
-                });
+                // Someone who connects and says nothing must not keep the others waiting.
+                if (Interlocked.Increment(ref _greeting) > 16) { Interlocked.Decrement(ref _greeting); tcp.Close(); continue; }
+                TcpClient peer = tcp;
+                new Thread(() => Welcome(peer)) { IsBackground = true, Name = "WinHostGreet" }.Start();
             }
             catch
             {
@@ -347,6 +262,166 @@ internal static class WinHostEngine
         {
             try { SetThreadExecutionState(0x80000000u); } catch { }
         }
+    }
+
+    private sealed class Login
+    {
+        public PacketChannel Channel;
+        public string Pin;
+        public byte[] Request; // without the PIN or its proof
+    }
+
+    private static void Welcome(TcpClient tcp)
+    {
+        bool admitted = false;
+        try
+        {
+            Login login;
+            // Ten seconds in all, however slowly the bytes arrive.
+            using (new Timer(ignored => { try { tcp.Close(); } catch { } }, null, 10000, Timeout.Infinite)) login = Greet(tcp);
+            if (login != null) lock (_admission) admitted = Admit(tcp, login);
+        }
+        catch { }
+        finally
+        {
+            Interlocked.Decrement(ref _greeting);
+            if (!admitted) { try { tcp.Close(); } catch { } }
+        }
+    }
+
+    private static string TooManyAttempts()
+    {
+        long wait = Interlocked.Read(ref _lockoutUntilTick) - Stopwatch.GetTimestamp();
+        return wait <= 0 ? null : "密码错误次数过多，请 " + (int)Math.Ceiling(wait / (double)Stopwatch.Frequency) + " 秒后再试";
+    }
+    private static void Refuse(PacketChannel channel, string reason) { channel.Send(PKT_HELLO_ERR, Encoding.UTF8.GetBytes(reason)); }
+
+    // Lets in only who knows the PIN.
+    private static Login Greet(TcpClient tcp)
+    {
+        const int limit = 1024;
+        NetworkStream ns = tcp.GetStream();
+        PacketChannel channel = new PacketChannel(ns);
+        string pin = _pin, wait;
+        byte type; byte[] p;
+        if (!channel.Read(limit, out type, out p)) return null;
+        if ((wait = TooManyAttempts()) != null) { Refuse(channel, wait); return null; }
+        // Encrypted viewers prove that they know the PIN. Older versions send it.
+        LinkOffer link = null;
+        if (type == Packets.KeyReq)
+        {
+            link = LinkOffer.Accept(ns, p);
+            if (link == null) return null;
+            channel = link.Channel;
+            if (!channel.Read(limit, out type, out p)) return null;
+        }
+        if (type != PKT_HELLO_REQ || p.Length < 6) return null;
+        int size = p[0];
+        if (p.Length < 1 + size + 5) return null;
+        byte[] secret = Packets.Slice(p, 1, size);
+        LinkProofs proofs = link == null ? null : link.Keys.Proofs(pin);
+        bool right = proofs != null ? proofs.Accepts(secret) : Encoding.UTF8.GetString(secret) == pin;
+        // Several may be guessing at the same time.
+        if ((wait = TooManyAttempts()) != null) { Refuse(channel, wait); return null; }
+        lock (_lock)
+        {
+            _failedAuth = right ? 0 : _failedAuth + 1;
+            if (_failedAuth >= 5) { Interlocked.Exchange(ref _lockoutUntilTick, Stopwatch.GetTimestamp() + Stopwatch.Frequency * 60); _failedAuth = 0; }
+        }
+        if (!right)
+        {
+            Thread.Sleep(300);
+            Refuse(channel, "密码 (PIN) 不正确");
+            return null;
+        }
+        if (proofs != null) channel.Send(Packets.HostProof, proofs.Own);
+        return new Login { Channel = channel, Pin = pin, Request = Packets.Slice(p, 1 + size, p.Length - 1 - size) };
+    }
+
+    // Starts the session, in place of an earlier one. If not, the caller closes the connection.
+    private static bool Admit(TcpClient tcp, Login login)
+    {
+        PacketChannel channel = login.Channel;
+        byte[] p = login.Request;
+        // Layer 1 Anti-Deadlock Guard: reject reverse/mutual control while THIS machine is actively controlling others!
+        Func<string> checkCb = CheckCanAcceptInbound;
+        string blockReason = checkCb != null ? checkCb() : null;
+        if (!string.IsNullOrEmpty(blockReason)) { Refuse(channel, blockReason); return false; }
+
+        // On a bad network an attempt may arrive after the viewer has given up on it.
+        if (tcp.Client.Poll(0, SelectMode.SelectRead) && tcp.Client.Available == 0) return false;
+        string viewer = p.Length >= 20 ? Convert.ToBase64String(p, 8, 8) : "";
+        uint attempt = p.Length >= 20 ? ((uint)p[16] << 24) | ((uint)p[17] << 16) | ((uint)p[18] << 8) | p[19] : 0;
+        WinClientSession prev, stopping = null;
+        bool taken;
+        lock (_lock)
+        {
+            prev = _activeSession;
+            if (prev != null && viewer != "" && viewer == _activeViewer && attempt <= _activeAttempt) return false;
+            // An attempt nobody made by hand must not throw out someone else.
+            taken = prev != null && p.Length >= 20 && (p[7] & 1) == 1 && viewer != _activeViewer;
+            if (!taken) { _activeSession = null; stopping = _lastStoppingSession; _lastStoppingSession = null; }
+        }
+        if (taken) { Refuse(channel, HostTakenReason); return false; }
+        if (prev != null) { prev.End(1); prev.WaitCaptureStopped(600); }
+        else if (stopping != null) stopping.WaitCaptureStopped(600);
+
+        NetworkStream ns = tcp.GetStream();
+        ns.ReadTimeout = 12000;
+        int reqW = (p[0] << 8) | p[1];
+        int reqFps = Math.Max(5, Math.Min(60, (int)p[4]));
+        int reqBpsKbps = 8000;
+        if (p.Length >= 7)
+        {
+            int kb = (p[5] << 8) | p[6];
+            if (kb >= 150 && kb <= 16000) reqBpsKbps = kb;
+        }
+        bool isWan = reqBpsKbps <= 4500;
+        if (isWan) { try { tcp.SendBufferSize = 64 * 1024; } catch { } }
+
+        byte initialTier = (reqW > 0 && reqW <= 640) ? (byte)4
+            : ((reqW > 0 && reqW <= 1280) ? (byte)3
+            : ((reqW > 0 && reqW <= 1600) ? (byte)2 : (byte)1));
+        int baseFps = (initialTier == 4) ? 60 : reqFps;
+
+        List<MonitorDesc> mons = EnumerateMonitors();
+        if (mons.Count == 0) { Refuse(channel, "未检测到可用显示器"); return false; }
+        if (!_enabled || _pin != login.Pin) return false; // Changed meanwhile.
+
+        MonitorDesc m0 = mons[0];
+        int outW, outH;
+        ComputeStreamSize(m0.Width, m0.Height, initialTier, out outW, out outH);
+
+        byte[] nameBytes = Encoding.UTF8.GetBytes("WIN|" + _hostName);
+        byte[] okP = new byte[8 + nameBytes.Length];
+        WriteUInt16BE(okP, 0, (ushort)outW);
+        WriteUInt16BE(okP, 2, (ushort)outH);
+        WriteUInt16BE(okP, 4, (ushort)m0.Width);
+        WriteUInt16BE(okP, 6, (ushort)m0.Height);
+        Buffer.BlockCopy(nameBytes, 0, okP, 8, nameBytes.Length);
+        channel.Send(PKT_HELLO_OK, okP);
+
+        string remoteIp = "";
+        try { remoteIp = ((IPEndPoint)tcp.Client.RemoteEndPoint).Address.ToString(); } catch { }
+
+        WinClientSession sess = new WinClientSession(tcp, channel, mons, outW, outH, baseFps, isWan, initialTier);
+        lock (_lock)
+        {
+            if (!_enabled || _pin != login.Pin) return false;
+            _activeSession = sess;
+            _activeViewer = viewer; _activeAttempt = attempt; _encrypted = channel.IsEncrypted;
+        }
+        SetControlledState(true, remoteIp);
+        sess.StartAsync(() =>
+        {
+            bool cleared = false;
+            lock (_lock)
+            {
+                if (_activeSession == sess) { _activeSession = null; cleared = true; }
+            }
+            if (cleared) SetControlledState(false, "");
+        });
+        return true;
     }
 
     #region Display, Tiers & Input Injection
@@ -400,6 +475,8 @@ internal static class WinHostEngine
             case 2: targetW = 1600; maxH = 1200; minW = 640; minH = 480; break;
             case 3: targetW = 1280; maxH = 960;  minW = 640; minH = 480; break;
             case 4: targetW = 480;  maxH = 360;  minW = 320; minH = 200; break;
+            case 5: targetW = 2560; maxH = 1920; minW = 640; minH = 480; break;
+            case 6: targetW = 3840; maxH = 2304; minW = 640; minH = 480; break; // H.264 encoders stop there.
             default: targetW = 1920; maxH = 1440; minW = 640; minH = 480; break;
         }
         int capW = tier == 4 ? targetW : Math.Min(targetW, Math.Max(minW, srcW));
@@ -416,6 +493,8 @@ internal static class WinHostEngine
     private static int TierBitrate(byte tier, bool isWan)
     {
         if (tier == 4) return 220000;
+        if (tier == 6) return isWan ? 4400000 : 22000000;
+        if (tier == 5) return isWan ? 3600000 : 14000000;
         if (isWan) return tier == 2 ? 1800000 : (tier == 3 ? 1100000 : 2600000);
         return tier == 2 ? 6000000 : (tier == 3 ? 3500000 : 9000000);
     }
@@ -469,6 +548,7 @@ internal static class WinHostEngine
             InjectKey(0x09, 0, false, false); InjectKey(0x5B, 0, false, true);
             return;
         }
+        if (action > 2) return; // Not a desktop to the right.
         ushort arrow = (action == 0) ? (ushort)0x25 : (ushort)0x27;
         InjectKey(0x5B, 0, true, true); InjectKey(0x11, 0, true, false); InjectKey(arrow, 0, true, true);
         Thread.Sleep(25);
@@ -535,6 +615,8 @@ internal static class WinHostEngine
         private long _frameDur = 166667;
         private Thread _asyncEventThread;
         private Action<byte[], bool> _onAnnexB;
+        public VideoMean Times;
+        private readonly Dictionary<long, long> _began = new Dictionary<long, long>(); // by time stamp
 
         public bool Init(IntPtr pD3dDev, IntPtr pD3dCtx, IntPtr pDxgiMgr, int srcW, int srcH, int outW, int outH, int fps, int bitrate, Action<byte[], bool> onAnnexB)
         {
@@ -637,6 +719,13 @@ internal static class WinHostEngine
             }
         }
 
+        // sRGB in BT.709, as the Mac sends it. Encoders write this into the stream.
+        private static void DescribeColors(IMFMediaType type)
+        {
+            Guid primaries = MF_MT_VIDEO_PRIMARIES, transfer = MF_MT_TRANSFER_FUNCTION, matrix = MF_MT_YUV_MATRIX, range = MF_MT_VIDEO_NOMINAL_RANGE;
+            type.SetUINT32(ref primaries, 2); type.SetUINT32(ref transfer, 7); type.SetUINT32(ref matrix, 1); type.SetUINT32(ref range, 2);
+        }
+
         private bool ConfigureMft(bool hardware)
         {
             _isAsync = false; _useDxgiInput = false;
@@ -681,6 +770,7 @@ internal static class WinHostEngine
                 outType.SetUINT64(ref kSz, ((ulong)(uint)_outW << 32) | (uint)_outH);
                 outType.SetUINT64(ref kFr, ((ulong)(uint)_fps << 32) | 1u);
                 outType.SetUINT32(ref kBr, (uint)_bitrate); outType.SetUINT32(ref kInt, 2); outType.SetUINT32(ref kProf, 77);
+                DescribeColors(outType);
                 if (_encMft.SetOutputType(0, outType, 0) < 0)
                 {
                     outType.SetUINT32(ref kProf, 66);
@@ -699,6 +789,7 @@ internal static class WinHostEngine
                 inType.SetUINT64(ref kSz, ((ulong)(uint)_outW << 32) | (uint)_outH);
                 inType.SetUINT64(ref kFr, ((ulong)(uint)_fps << 32) | 1u);
                 inType.SetUINT32(ref kInt, 2);
+                DescribeColors(inType);
                 if (_encMft.SetInputType(0, inType, 0) < 0) return false;
             }
             finally { Marshal.ReleaseComObject(inType); }
@@ -739,6 +830,9 @@ internal static class WinHostEngine
                 _vidCtx.VideoProcessorSetStreamDestRect(_pVp, 0, true, ref dstR);
                 _vidCtx.VideoProcessorSetOutputTargetRect(_pVp, true, ref dstR);
                 _vidCtx.VideoProcessorSetStreamAutoProcessingMode(_pVp, 0, false);
+                uint screen = 32, stream = 20; // full range RGB, and BT.709 from 16 to 235
+                _vidCtx.VideoProcessorSetStreamColorSpace(_pVp, 0, ref screen);
+                _vidCtx.VideoProcessorSetOutputColorSpace(_pVp, ref stream);
                 var st = new D3D11_VIDEO_PROCESSOR_STREAM { Enable = 1, pInputSurface = pInView };
                 if (_vidCtx.VideoProcessorBlt(_pVp, _pNv12OutView, 0, 1, ref st) < 0) return;
             }
@@ -796,6 +890,7 @@ internal static class WinHostEngine
 
                 sample.AddBuffer(buf);
                 sample.SetSampleTime(_pts);
+                lock (_began) { if (_began.Count > 60) _began.Clear(); _began[_pts] = Stopwatch.GetTimestamp(); }
                 sample.SetSampleDuration(_frameDur);
                 _pts += _frameDur;
                 Marshal.ReleaseComObject(buf); buf = null;
@@ -960,6 +1055,8 @@ internal static class WinHostEngine
             {
                 samp = (IMFSample)Marshal.GetObjectForIUnknown(pSample);
                 uint isClean = 0; Guid kClean = MFSampleExtension_CleanPoint;
+                long stamp, began;
+                if (samp.GetSampleTime(out stamp) == 0) lock (_began) if (_began.TryGetValue(stamp, out began)) { _began.Remove(stamp); Times.Add(Stopwatch.GetTimestamp() - began); }
                 bool isKey = (samp.GetUINT32(ref kClean, out isClean) == 0 && isClean != 0);
                 if (samp.ConvertToContiguousBuffer(out buf) == 0 && buf != null)
                 {
@@ -1024,10 +1121,22 @@ internal static class WinHostEngine
     private sealed class WinClientSession
     {
         private readonly TcpClient _tcp;
-        private readonly NetworkStream _ns;
+        private readonly PacketChannel _channel;
+        private readonly FileExchange _copies, _drops;
+        private readonly object _clipLock = new object();
+        private HostSound _sound; // under _stateLock
+        private readonly VideoMean _captureTimes = new VideoMean(), _encodeTimes = new VideoMean(), _writeTimes = new VideoMean(), _ackTimes = new VideoMean();
+        private readonly Queue<long> _queuedAt = new Queue<long>();                                        // the pictures in _sendQ
+        private readonly Queue<KeyValuePair<uint, long>> _sentAt = new Queue<KeyValuePair<uint, long>>(); // not confirmed yet
+        private volatile bool _reportMetrics = false;
+        private int _clicks = 0;
+        private uint _reported = 0;
+        private int _pendingSound = 0;
         private readonly object _stateLock = new object();
         private readonly object _qLock = new object();
-        private readonly Queue<Tuple<byte[], bool>> _sendQ = new Queue<Tuple<byte[], bool>>();
+        private readonly Queue<KeyValuePair<byte, byte[]>> _sendQ = new Queue<KeyValuePair<byte, byte[]>>();
+        private volatile bool _ending = false;
+        private readonly ManualResetEvent _gone = new ManualResetEvent(false);
 
         private List<MonitorDesc> _monitors;
         private int _curMonIdx = 0, _streamW, _streamH, _maxBitrate, _curBitrate;
@@ -1049,13 +1158,38 @@ internal static class WinHostEngine
         private readonly ManualResetEvent _capDone = new ManualResetEvent(false);
         private Thread _capThread;
 
-        public WinClientSession(TcpClient tcp, NetworkStream ns, List<MonitorDesc> mons, int outW, int outH, int baseFps, bool isWan, byte initialTier)
+        public WinClientSession(TcpClient tcp, PacketChannel channel, List<MonitorDesc> mons, int outW, int outH, int baseFps, bool isWan, byte initialTier)
         {
-            _tcp = tcp; _ns = ns; _monitors = mons; _streamW = outW; _streamH = outH;
+            _tcp = tcp; _channel = channel; _monitors = mons; _streamW = outW; _streamH = outH;
             _baseFps = baseFps; _isWan = isWan; _activeTier = initialTier; _targetTier = initialTier;
             _qualityMode = (initialTier == 4) ? (byte)4 : (byte)0;
             _maxBitrate = TierBitrate(initialTier, isWan); _curBitrate = _maxBitrate;
             _lastClipSeq = GetClipboardSequenceNumber();
+            if (!channel.IsEncrypted) return;
+            _copies = MakeExchange(FileExchange.PktFile);
+            _drops = MakeExchange(FileExchange.PktDrop);
+        }
+
+        private FileExchange MakeExchange(byte type)
+        {
+            return new FileExchange(_isWan, FileExchange.Store, purpose => (purpose == FileOffer.Drop) == (type == FileExchange.PktDrop),
+                packet => EnqueuePacket(type, packet, false),
+                (purpose, files) =>
+                {
+                    if (!_alive) throw new TransferException("连接已断开。");
+                    if (purpose == FileOffer.Drop)
+                    {
+                        WinClipboard.MoveInto(WinClipboard.Downloads(), files);
+                        return "已存到对方的「下载」";
+                    }
+                    lock (_clipLock)
+                    {
+                        using (WinClipboard.Owner owner = new WinClipboard.Owner()) WinClipboard.Write(owner.Window, purpose, files);
+                        _lastClipSeq = GetClipboardSequenceNumber();
+                        _lastClipText = ""; // The same text may be copied again afterwards.
+                    }
+                    return "已放入对方的剪贴板";
+                }, status => { });
         }
 
         public void StartAsync(Action onDone)
@@ -1077,10 +1211,28 @@ internal static class WinHostEngine
             }
         }
 
+        // Tells the viewer why, so that it knows whether to come back. Takes 0.3 s at most.
+        public void End(byte reason)
+        {
+            lock (_qLock)
+            {
+                if (!_alive || _ending) return;
+                _ending = true;
+                _sendQ.Clear();
+                _sendQ.Enqueue(new KeyValuePair<byte, byte[]>(PKT_BYE, new byte[] { reason }));
+                Monitor.Pulse(_qLock);
+            }
+            // Closing with unread data around could discard the message on its way.
+            _gone.WaitOne(300);
+            Stop();
+        }
+
         public void Stop()
         {
-            if (!_alive) return;
-            _alive = false;
+            lock (_qLock) { if (!_alive) return; _alive = false; }
+            _gone.Set();
+            if (_copies != null) { _copies.Close(); _drops.Close(); }
+            SetSound(0);
             // Safety: release any modifiers/mouse buttons held if controller drops mid-drag or mid-shortcut!
             try
             {
@@ -1093,7 +1245,7 @@ internal static class WinHostEngine
             }
             catch { }
             lock (_qLock) { Monitor.PulseAll(_qLock); }
-            try { _ns.Close(); } catch { }
+            try { _tcp.GetStream().Close(); } catch { }
             try { _tcp.Close(); } catch { }
             Action cb = _onDone; if (cb != null) cb();
         }
@@ -1101,30 +1253,43 @@ internal static class WinHostEngine
         private void EnqueuePacket(byte type, byte[] payload, bool isVideo)
         {
             if (!_alive) return;
-            byte[] pkt = BuildPacket(type, payload);
             lock (_qLock)
             {
-                if (isVideo) { _pendingVideoFrames++; _sentFrames++; _sentInSec++; _lastFrameSentTick = Stopwatch.GetTimestamp(); }
-                _sendQ.Enqueue(Tuple.Create(pkt, isVideo));
+                if (_ending) return;
+                if (isVideo)
+                {
+                    _pendingVideoFrames++; _sentFrames++; _sentInSec++; _lastFrameSentTick = Stopwatch.GetTimestamp();
+                    _queuedAt.Enqueue(_lastFrameSentTick);
+                    if (_sentAt.Count < 240) _sentAt.Enqueue(new KeyValuePair<uint, long>(_sentFrames, _lastFrameSentTick));
+                }
+                _sendQ.Enqueue(new KeyValuePair<byte, byte[]>(type, payload));
                 Monitor.Pulse(_qLock);
             }
         }
 
+        // Packets are encrypted here, so that they are numbered in the order they leave.
         private void SendLoop()
         {
             while (_alive)
             {
-                Tuple<byte[], bool> item = null;
+                KeyValuePair<byte, byte[]> item;
                 lock (_qLock)
                 {
                     while (_alive && _sendQ.Count == 0) Monitor.Wait(_qLock, 100);
                     if (!_alive) break;
-                    if (_sendQ.Count > 0) item = _sendQ.Dequeue();
+                    item = _sendQ.Dequeue();
                 }
-                if (item == null) continue;
-                try { _ns.Write(item.Item1, 0, item.Item1.Length); }
+                try
+                {
+                    _channel.Send(item.Key, item.Value);
+                    if (item.Key == PKT_BYE) { _tcp.Client.Shutdown(SocketShutdown.Send); break; }
+                }
                 catch { Stop(); break; }
-                finally { if (item.Item2) lock (_qLock) { _pendingVideoFrames--; } }
+                finally
+                {
+                    if (item.Key == PKT_H264_AU) lock (_qLock) { _pendingVideoFrames--; _writeTimes.Add(Stopwatch.GetTimestamp() - _queuedAt.Dequeue()); }
+                    else if (item.Key == PlainAudio.Packet) lock (_qLock) { _pendingSound--; }
+                }
             }
         }
 
@@ -1181,7 +1346,7 @@ internal static class WinHostEngine
                         lock (_stateLock)
                         {
                             int mIdx = ((_targetMonIdx % _monitors.Count) + _monitors.Count) % _monitors.Count;
-                            byte tier = Math.Max((byte)1, Math.Min((byte)4, _targetTier));
+                            byte tier = Math.Max((byte)1, Math.Min((byte)6, _targetTier));
                             _curMonIdx = mIdx; _activeTier = tier; curMon = _monitors[mIdx];
                             ComputeStreamSize(curMon.Width, curMon.Height, tier, out _streamW, out _streamH);
                             activeFps = TierFps(tier, _baseFps);
@@ -1213,8 +1378,15 @@ internal static class WinHostEngine
                         if (haveInitial) d3dCtx.CopyResource(pCleanDesktop, pCursorDesktop);
                         duplFailCount = 0;
 
-                        _encoder = new H264Encoder();
-                        if (!_encoder.Init(pD3dDev, pD3dCtx, pDxgiMgr, activeMonW, activeMonH, _streamW, _streamH, activeFps, _curBitrate, OnEncodedAU)) { Stop(); break; }
+                        _encoder = new H264Encoder { Times = _encodeTimes };
+                        if (!_encoder.Init(pD3dDev, pD3dCtx, pDxgiMgr, activeMonW, activeMonH, _streamW, _streamH, activeFps, _curBitrate, OnEncodedAU))
+                        {
+                            if (_activeTier < 5) { Stop(); break; }
+                            // This encoder cannot do as much.
+                            lock (_stateLock) { if (_targetTier == _activeTier) { _targetTier = 1; _qualityMode = 1; } }
+                            needInit = true;
+                            continue;
+                        }
                         SendStreamInfo();
                         _encoder.RequestKeyframe();
                     }
@@ -1264,11 +1436,13 @@ internal static class WinHostEngine
 
                     lastCapTick = Stopwatch.GetTimestamp();
                     bool gotFrame = false;
+                    long captured = lastCapTick;
 
                     if (!useBitBlt && dupl != null)
                     {
                         DXGI_OUTDUPL_FRAME_INFO fi; IntPtr pRes = IntPtr.Zero;
                         int hr = dupl.AcquireNextFrame(16, out fi, out pRes);
+                        captured = Stopwatch.GetTimestamp();
                         if (hr == 0 && pRes != IntPtr.Zero)
                         {
                             IntPtr pTex = IntPtr.Zero;
@@ -1313,12 +1487,14 @@ internal static class WinHostEngine
 
                     if (gotFrame && _encoder != null)
                     {
+                        if (useBitBlt) captured = lastCapTick;
                         if (!useBitBlt)
                         {
                             // Always copy from spotless clean desktop BEFORE drawing cursor -> ZERO cursor ghosting/trails!
                             d3dCtx.CopyResource(pCursorDesktop, pCleanDesktop);
                             OverlayCursorOnTexture(pCursorDesktop, curMon);
                         }
+                        _captureTimes.Add(Stopwatch.GetTimestamp() - captured);
                         _encoder.EncodeBgraTexture(pCursorDesktop);
                     }
                 }
@@ -1462,20 +1638,15 @@ internal static class WinHostEngine
             int halfSec = 0;
             while (_alive)
             {
+                ReportStatus();
                 Thread.Sleep(500);
                 if (!_alive) break;
                 try
                 {
-                    uint seq = GetClipboardSequenceNumber();
-                    if (seq != _lastClipSeq)
+                    lock (_clipLock)
                     {
-                        _lastClipSeq = seq;
-                        string txt = GetWindowsClipboardText();
-                        if (!string.IsNullOrEmpty(txt) && txt != _lastClipText && txt.Length <= 131072)
-                        {
-                            _lastClipText = txt;
-                            EnqueuePacket(PKT_CLIP_TEXT, Encoding.UTF8.GetBytes(txt), false);
-                        }
+                        uint seq = GetClipboardSequenceNumber();
+                        if (seq != _lastClipSeq && WinClipboard.IsFree(IntPtr.Zero)) { _lastClipSeq = seq; SendClipboard(); }
                     }
                 }
                 catch { }
@@ -1483,11 +1654,65 @@ internal static class WinHostEngine
             }
         }
 
+        // 0 stops the sound. 1 plays it on the viewer only, 2 on both computers. Viewers that
+        // do not add PlainAudio.Wanted would not understand it.
+        private void SetSound(byte mode)
+        {
+            HostSound old = null;
+            lock (_stateLock)
+            {
+                bool on = _alive && _channel.IsEncrypted && (mode == (PlainAudio.Wanted | 1) || mode == (PlainAudio.Wanted | 2)), mute = (mode & 15) == 1;
+                if (!on) { old = _sound; _sound = null; }
+                else if (_sound == null) _sound = new HostSound(_isWan, mute, SendSound);
+                else _sound.Mute = mute;
+            }
+            if (old != null) old.Stop();
+        }
+        // Late sound is worthless. Leave some out while the connection is blocked.
+        private void SendSound(byte[] packet)
+        {
+            lock (_qLock) { if (_pendingSound >= 10) return; _pendingSound++; }
+            EnqueuePacket(PlainAudio.Packet, packet, false);
+        }
+
+        // Input is allowed, the main display or not, quality up to 6. Then the clicks so far.
+        // Gestures arrive as shortcuts.
+        private void ReportStatus()
+        {
+            bool main; lock (_stateLock) main = _curMonIdx < _monitors.Count && _monitors[_curMonIdx].IsPrimary;
+            uint status = 0x01000000u | (uint)(1 | 2 | (main ? 8 : 0) | 16) << 16 | (uint)(_clicks & 0xFFFF);
+            if (status == _reported) return;
+            _reported = status;
+            EnqueuePacket(PKT_CONTROL_STATUS, new byte[] { (byte)(status >> 24), (byte)(status >> 16), (byte)(status >> 8), (byte)status }, false);
+        }
+
+        private void SendClipboard()
+        {
+            if (_copies != null)
+            {
+                WinClipboard.Found found = WinClipboard.Read(IntPtr.Zero);
+                if (found != null)
+                {
+                    _lastClipText = ""; // The same text may be copied again afterwards.
+                    _copies.Offer(found.Purpose, found.Files);
+                    return;
+                }
+                _copies.Withdraw();
+            }
+            string txt = GetWindowsClipboardText();
+            if (string.IsNullOrEmpty(txt) || txt == _lastClipText || txt.Length > 131072) return;
+            _lastClipText = txt;
+            EnqueuePacket(PKT_CLIP_TEXT, Encoding.UTF8.GetBytes(txt), false);
+        }
+
         private void EvaluateAutoQuality()
         {
             long now = Stopwatch.GetTimestamp();
             int dropped, sent; uint peak;
-            lock (_qLock) { dropped = _droppedInSec; sent = _sentInSec; peak = _maxInFlightInSec; _droppedInSec = 0; _sentInSec = 0; _maxInFlightInSec = 0; }
+            HostMetrics stats = new HostMetrics { Capture = _captureTimes.Take(), Encode = _encodeTimes.Take(), Write = _writeTimes.Take(), Ack = _ackTimes.Take(), TargetKbps = _curBitrate / 1000 };
+            lock (_qLock) { stats.InFlight = _clientSupportsAck ? (int)(_sentFrames - _ackedFrames) : _pendingVideoFrames; dropped = _droppedInSec; sent = _sentInSec; peak = _maxInFlightInSec; _droppedInSec = 0; _sentInSec = 0; _maxInFlightInSec = 0; }
+            stats.Replaced = dropped;
+            if (_reportMetrics && !_videoPaused) EnqueuePacket(PKT_VIDEO_METRICS, stats.ToBytes(), false);
             lock (_stateLock)
             {
                 if (_qualityMode != 0 || _videoPaused) return;
@@ -1513,11 +1738,21 @@ internal static class WinHostEngine
                 while (_alive)
                 {
                     byte type; byte[] p;
-                    if (!ReadPacketSync(_ns, out type, out p)) break;
+                    if (!_channel.Read(MaxPacketBytes, out type, out p)) break;
+                    if (_ending) continue; // No more input, just wait for the viewer to hang up.
                     switch (type)
                     {
                         case PKT_FRAME_ACK:
-                            if (p.Length >= 4) { uint seq = ((uint)p[0] << 24) | ((uint)p[1] << 16) | ((uint)p[2] << 8) | p[3]; lock (_qLock) { _ackedFrames = seq; _clientSupportsAck = true; } }
+                            if (p.Length >= 4) { uint seq = ((uint)p[0] << 24) | ((uint)p[1] << 16) | ((uint)p[2] << 8) | p[3]; lock (_qLock)
+                                {
+                                    _ackedFrames = seq; _clientSupportsAck = true;
+                                    while (_sentAt.Count > 0 && _sentAt.Peek().Key <= seq)
+                                    {
+                                        KeyValuePair<uint, long> sent = _sentAt.Dequeue();
+                                        if (sent.Key == seq) _ackTimes.Add(Stopwatch.GetTimestamp() - sent.Value);
+                                    }
+                                }
+                            }
                             break;
                         case PKT_MOUSE_MOVE:
                             if (p.Length >= 4) { MonitorDesc m; lock (_stateLock) { m = _monitors[_curMonIdx]; } InjectMouse(m, ReadUInt16BE(p, 0), ReadUInt16BE(p, 2), 0, 0); }
@@ -1527,6 +1762,7 @@ internal static class WinHostEngine
                             {
                                 MonitorDesc m; lock (_stateLock) { m = _monitors[_curMonIdx]; }
                                 byte btn = p[0]; bool down = p[1] != 0;
+                                if (down) _clicks++;
                                 uint fl = btn == 0 ? (down ? 0x0002u : 0x0004u) : (btn == 1 ? (down ? 0x0008u : 0x0010u) : (down ? 0x0020u : 0x0040u));
                                 InjectMouse(m, ReadUInt16BE(p, 2), ReadUInt16BE(p, 4), fl, 0);
                             }
@@ -1549,8 +1785,8 @@ internal static class WinHostEngine
                                     bool sw = false;
                                     lock (_stateLock)
                                     {
-                                        _qualityMode = val <= 4 ? val : (byte)0; _videoPaused = false;
-                                        byte des = (val == 0) ? (_activeTier == 4 ? (byte)1 : _activeTier) : Math.Min((byte)4, val);
+                                        _qualityMode = val <= 6 ? val : (byte)0; _videoPaused = false;
+                                        byte des = (val == 0 || val > 6) ? (_activeTier >= 4 ? (byte)1 : _activeTier) : val;
                                         if (des != _activeTier) { _targetTier = des; _reconfigNeeded = true; sw = true; }
                                     }
                                     if (!sw) { SendStreamInfo(); if (_encoder != null) _encoder.RequestKeyframe(); }
@@ -1561,15 +1797,19 @@ internal static class WinHostEngine
                                 else if (action == 0x04) TriggerWindowsVirtualDesktop(val);
                                 else if (action == 0x05) { var nm = EnumerateMonitors(); if (nm.Count > 0) lock (_stateLock) { _monitors = nm; } SendStreamInfo(); }
                                 else if (action == 0x07) TriggerRemoteSystemAction(val);
+                                else if (action == 0x09) _reportMetrics = val != 0;
+                                else if (action == 0x0A) SetSound(val);
                             }
                             break;
                         case PKT_CLIP_TEXT:
                             if (p.Length > 0)
                             {
                                 string txt = Encoding.UTF8.GetString(p);
-                                if (txt != _lastClipText) { _lastClipText = txt; SetWindowsClipboardText(txt); _lastClipSeq = GetClipboardSequenceNumber(); }
+                                lock (_clipLock) { if (txt != _lastClipText) { _lastClipText = txt; SetWindowsClipboardText(txt); _lastClipSeq = GetClipboardSequenceNumber(); } }
                             }
                             break;
+                        case FileExchange.PktFile: if (_copies != null && !_copies.Handle(p, p.Length)) return; break;
+                        case FileExchange.PktDrop: if (_drops != null && !_drops.Handle(p, p.Length)) return; break;
                         case PKT_PING:
                             EnqueuePacket(PKT_PONG, p, false);
                             break;
@@ -1583,41 +1823,25 @@ internal static class WinHostEngine
     #endregion
 
     #region Helpers & Interop
-    private static byte[] BuildPacket(byte type, byte[] payload)
-    {
-        int len = payload == null ? 0 : payload.Length;
-        byte[] buf = new byte[5 + len];
-        buf[0] = type; buf[1] = (byte)((len >> 24) & 0xFF); buf[2] = (byte)((len >> 16) & 0xFF); buf[3] = (byte)((len >> 8) & 0xFF); buf[4] = (byte)(len & 0xFF);
-        if (len > 0) Buffer.BlockCopy(payload, 0, buf, 5, len);
-        return buf;
-    }
-    private static bool WritePacketSync(Stream s, byte type, byte[] payload) { try { byte[] b = BuildPacket(type, payload); s.Write(b, 0, b.Length); return true; } catch { return false; } }
-    private static bool ReadPacketSync(Stream s, out byte type, out byte[] payload)
-    {
-        type = 0; payload = null; byte[] hdr = new byte[5];
-        if (!ReadExact(s, hdr, 5)) return false;
-        type = hdr[0]; int len = (hdr[1] << 24) | (hdr[2] << 16) | (hdr[3] << 8) | hdr[4];
-        if (len < 0 || len > 4 * 1024 * 1024) return false;
-        payload = new byte[len];
-        return len == 0 || ReadExact(s, payload, len);
-    }
-    private static bool ReadExact(Stream s, byte[] buf, int count) { int g = 0; while (g < count) { int n = s.Read(buf, g, count - g); if (n <= 0) return false; g += n; } return true; }
-    private static bool OpenClipboardRetry() { for (int i = 0; i < 6; i++) { if (OpenClipboard(IntPtr.Zero)) return true; Thread.Sleep(10); } return false; }
+    private static bool OpenClipboardRetry(IntPtr owner) { for (int i = 0; i < 6; i++) { if (OpenClipboard(owner)) return true; Thread.Sleep(10); } return false; }
     private static string GetWindowsClipboardText()
     {
-        if (!IsClipboardFormatAvailable(13) || !OpenClipboardRetry()) return null;
+        if (!IsClipboardFormatAvailable(13) || !OpenClipboardRetry(IntPtr.Zero)) return null;
         try { IntPtr h = GetClipboardData(13); if (h == IntPtr.Zero) return null; IntPtr p = GlobalLock(h); if (p == IntPtr.Zero) return null; try { return Marshal.PtrToStringUni(p); } finally { GlobalUnlock(h); } }
         finally { CloseClipboard(); }
     }
     private static void SetWindowsClipboardText(string text)
     {
-        if (!OpenClipboardRetry()) return;
+        using (WinClipboard.Owner owner = new WinClipboard.Owner())
+        {
+        if (!OpenClipboardRetry(owner.Window)) return;
         try
         {
             EmptyClipboard(); IntPtr h = GlobalAlloc(0x0002, (UIntPtr)((text.Length + 1) * 2));
             if (h != IntPtr.Zero) { IntPtr p = GlobalLock(h); if (p != IntPtr.Zero) { Marshal.Copy(text.ToCharArray(), 0, p, text.Length); Marshal.WriteInt16(p, text.Length * 2, 0); GlobalUnlock(h); SetClipboardData(13, h); } }
         }
         finally { CloseClipboard(); }
+        }
     }
     private static void ReleaseCom(ref IntPtr ptr) { if (ptr != IntPtr.Zero) { try { Marshal.Release(ptr); } catch { } ptr = IntPtr.Zero; } }
     private static void WriteUInt16BE(byte[] b, int o, ushort v) { b[o] = (byte)(v >> 8); b[o + 1] = (byte)(v & 0xFF); }
@@ -1630,6 +1854,10 @@ internal static class WinHostEngine
     private static readonly Guid MFSampleExtension_CleanPoint = new Guid("9cdf01d8-a0f0-43ba-b077-eaa06cbd728a");
     private static readonly Guid MF_MT_MAJOR_TYPE = new Guid("48eba18e-f8c9-4687-bf11-0a74c9f96a8f");
     private static readonly Guid MF_MT_SUBTYPE = new Guid("f7e34c9a-42e8-4714-b74b-cb29d72c35e5");
+    private static readonly Guid MF_MT_YUV_MATRIX = new Guid("3e23d450-2c75-4d25-a00e-b91670d12327");
+    private static readonly Guid MF_MT_VIDEO_PRIMARIES = new Guid("dbfbe4d7-0740-4ee0-8192-850ab0e21935");
+    private static readonly Guid MF_MT_TRANSFER_FUNCTION = new Guid("5fb0fce9-be5c-4935-a811-ec838f8eed93");
+    private static readonly Guid MF_MT_VIDEO_NOMINAL_RANGE = new Guid("c21b8ee5-b956-4071-8daf-325edf5cab11");
     private static readonly Guid MF_MT_FRAME_SIZE = new Guid("1652c33d-d6b2-4012-b834-72030849a37d");
     private static readonly Guid MF_MT_FRAME_RATE = new Guid("c459a2e8-3d2c-4e44-b132-fee5156c7bb0");
     private static readonly Guid MF_MT_AVG_BITRATE = new Guid("20332624-fb0d-4d9e-bd0d-cbf6786c102e");
@@ -1711,7 +1939,7 @@ internal static class WinHostEngine
     [ComImport, Guid("10EC4D5B-975A-4689-B9E4-D0AAC30FE333"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
     private interface ID3D11VideoDevice { [PreserveSig] int CreateVideoDecoder(IntPtr a, IntPtr b, out IntPtr c); [PreserveSig] int CreateVideoProcessor(IntPtr pEnum, uint RateConversionIndex, out IntPtr ppVideoProcessor); [PreserveSig] int CreateAuthenticatedChannel(int a, out IntPtr b); [PreserveSig] int CreateCryptoSession(IntPtr a, IntPtr b, IntPtr c, out IntPtr d); [PreserveSig] int CreateVideoDecoderOutputView(IntPtr a, IntPtr b, out IntPtr c); [PreserveSig] int CreateVideoProcessorInputView(IntPtr pResource, IntPtr pEnum, ref D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC pDesc, out IntPtr ppVPIView); [PreserveSig] int CreateVideoProcessorOutputView(IntPtr pResource, IntPtr pEnum, ref D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC pDesc, out IntPtr ppVPOView); [PreserveSig] int CreateVideoProcessorEnumerator(ref D3D11_VIDEO_PROCESSOR_CONTENT_DESC pDesc, out IntPtr ppEnum); }
     [ComImport, Guid("61F21C45-3C0E-4a74-9CEA-67100D9AD5E4"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
-    private interface ID3D11VideoContext { [PreserveSig] void GetDevice(out IntPtr d); [PreserveSig] int GetPrivateData(ref Guid g, ref uint s, IntPtr d); [PreserveSig] int SetPrivateData(ref Guid g, uint s, IntPtr d); [PreserveSig] int SetPrivateDataInterface(ref Guid g, IntPtr d); [PreserveSig] int GetDecoderBuffer(IntPtr a, int b, out uint c, out IntPtr d); [PreserveSig] int ReleaseDecoderBuffer(IntPtr a, int b); [PreserveSig] int DecoderBeginFrame(IntPtr a, IntPtr b, uint c, IntPtr d); [PreserveSig] int DecoderEndFrame(IntPtr a); [PreserveSig] int SubmitDecoderBuffers(IntPtr a, uint b, IntPtr c); [PreserveSig] int DecoderExtension(IntPtr a, IntPtr b); [PreserveSig] void VideoProcessorSetOutputTargetRect(IntPtr pVP, bool Enable, ref RECT pRect); [PreserveSig] void VideoProcessorSetOutputBackgroundColor(IntPtr pVP, bool YCbCr, IntPtr pColor); [PreserveSig] void VideoProcessorSetOutputColorSpace(IntPtr pVP, IntPtr pColorSpace); [PreserveSig] void VideoProcessorSetOutputAlphaFillMode(IntPtr pVP, int m, uint s); [PreserveSig] void VideoProcessorSetOutputConstriction(IntPtr pVP, bool e, long sz); [PreserveSig] void VideoProcessorSetOutputStereoMode(IntPtr pVP, bool e); [PreserveSig] int VideoProcessorSetOutputExtension(IntPtr pVP, ref Guid g, uint s, IntPtr d); [PreserveSig] void VideoProcessorGetOutputTargetRect(IntPtr pVP, out bool e, out RECT r); [PreserveSig] void VideoProcessorGetOutputBackgroundColor(IntPtr pVP, out bool y, IntPtr c); [PreserveSig] void VideoProcessorGetOutputColorSpace(IntPtr pVP, IntPtr c); [PreserveSig] void VideoProcessorGetOutputAlphaFillMode(IntPtr pVP, out int m, out uint s); [PreserveSig] void VideoProcessorGetOutputConstriction(IntPtr pVP, out bool e, out long sz); [PreserveSig] void VideoProcessorGetOutputStereoMode(IntPtr pVP, out bool e); [PreserveSig] int VideoProcessorGetOutputExtension(IntPtr pVP, ref Guid g, uint s, IntPtr d); [PreserveSig] void VideoProcessorSetStreamFrameFormat(IntPtr pVP, uint s, int f); [PreserveSig] void VideoProcessorSetStreamColorSpace(IntPtr pVP, uint s, IntPtr c); [PreserveSig] void VideoProcessorSetStreamOutputRate(IntPtr pVP, uint s, int r, bool rep, IntPtr cr); [PreserveSig] void VideoProcessorSetStreamSourceRect(IntPtr pVP, uint StreamIndex, bool Enable, ref RECT pRect); [PreserveSig] void VideoProcessorSetStreamDestRect(IntPtr pVP, uint StreamIndex, bool Enable, ref RECT pRect); [PreserveSig] void VideoProcessorSetStreamAlpha(IntPtr pVP, uint s, bool e, float a); [PreserveSig] void VideoProcessorSetStreamPalette(IntPtr pVP, uint s, uint c, IntPtr e); [PreserveSig] void VideoProcessorSetStreamPixelAspectRatio(IntPtr pVP, uint s, bool e, IntPtr a, IntPtr b); [PreserveSig] void VideoProcessorSetStreamLumaKey(IntPtr pVP, uint s, bool e, float l, float u); [PreserveSig] void VideoProcessorSetStreamStereoFormat(IntPtr pVP, uint s, bool e, int f, bool a, bool b, int c, int d); [PreserveSig] void VideoProcessorSetStreamAutoProcessingMode(IntPtr pVP, uint StreamIndex, bool Enable); [PreserveSig] void VideoProcessorSetStreamFilter(IntPtr pVP, uint s, int f, bool e, int l); [PreserveSig] int VideoProcessorSetStreamExtension(IntPtr pVP, uint s, ref Guid g, uint sz, IntPtr d); [PreserveSig] void VideoProcessorGetStreamFrameFormat(IntPtr pVP, uint s, out int f); [PreserveSig] void VideoProcessorGetStreamColorSpace(IntPtr pVP, uint s, IntPtr c); [PreserveSig] void VideoProcessorGetStreamOutputRate(IntPtr pVP, uint s, out int r, out bool rep, IntPtr cr); [PreserveSig] void VideoProcessorGetStreamSourceRect(IntPtr pVP, uint s, out bool e, out RECT r); [PreserveSig] void VideoProcessorGetStreamDestRect(IntPtr pVP, uint s, out bool e, out RECT r); [PreserveSig] void VideoProcessorGetStreamAlpha(IntPtr pVP, uint s, out bool e, out float a); [PreserveSig] void VideoProcessorGetStreamPalette(IntPtr pVP, uint s, uint c, IntPtr e); [PreserveSig] void VideoProcessorGetStreamPixelAspectRatio(IntPtr pVP, uint s, out bool e, IntPtr a, IntPtr b); [PreserveSig] void VideoProcessorGetStreamLumaKey(IntPtr pVP, uint s, out bool e, out float l, out float u); [PreserveSig] void VideoProcessorGetStreamStereoFormat(IntPtr pVP, uint s, out bool e, out int f, out bool a, out bool b, out int c, out int d); [PreserveSig] void VideoProcessorGetStreamAutoProcessingMode(IntPtr pVP, uint s, out bool e); [PreserveSig] void VideoProcessorGetStreamFilter(IntPtr pVP, uint s, int f, out bool e, out int l); [PreserveSig] int VideoProcessorGetStreamExtension(IntPtr pVP, uint s, ref Guid g, uint sz, IntPtr d); [PreserveSig] int VideoProcessorBlt(IntPtr pVP, IntPtr pView, uint OutputFrame, uint StreamCount, ref D3D11_VIDEO_PROCESSOR_STREAM pStreams); }
+    private interface ID3D11VideoContext { [PreserveSig] void GetDevice(out IntPtr d); [PreserveSig] int GetPrivateData(ref Guid g, ref uint s, IntPtr d); [PreserveSig] int SetPrivateData(ref Guid g, uint s, IntPtr d); [PreserveSig] int SetPrivateDataInterface(ref Guid g, IntPtr d); [PreserveSig] int GetDecoderBuffer(IntPtr a, int b, out uint c, out IntPtr d); [PreserveSig] int ReleaseDecoderBuffer(IntPtr a, int b); [PreserveSig] int DecoderBeginFrame(IntPtr a, IntPtr b, uint c, IntPtr d); [PreserveSig] int DecoderEndFrame(IntPtr a); [PreserveSig] int SubmitDecoderBuffers(IntPtr a, uint b, IntPtr c); [PreserveSig] int DecoderExtension(IntPtr a, IntPtr b); [PreserveSig] void VideoProcessorSetOutputTargetRect(IntPtr pVP, bool Enable, ref RECT pRect); [PreserveSig] void VideoProcessorSetOutputBackgroundColor(IntPtr pVP, bool YCbCr, IntPtr pColor); [PreserveSig] void VideoProcessorSetOutputColorSpace(IntPtr pVP, ref uint pColorSpace); [PreserveSig] void VideoProcessorSetOutputAlphaFillMode(IntPtr pVP, int m, uint s); [PreserveSig] void VideoProcessorSetOutputConstriction(IntPtr pVP, bool e, long sz); [PreserveSig] void VideoProcessorSetOutputStereoMode(IntPtr pVP, bool e); [PreserveSig] int VideoProcessorSetOutputExtension(IntPtr pVP, ref Guid g, uint s, IntPtr d); [PreserveSig] void VideoProcessorGetOutputTargetRect(IntPtr pVP, out bool e, out RECT r); [PreserveSig] void VideoProcessorGetOutputBackgroundColor(IntPtr pVP, out bool y, IntPtr c); [PreserveSig] void VideoProcessorGetOutputColorSpace(IntPtr pVP, IntPtr c); [PreserveSig] void VideoProcessorGetOutputAlphaFillMode(IntPtr pVP, out int m, out uint s); [PreserveSig] void VideoProcessorGetOutputConstriction(IntPtr pVP, out bool e, out long sz); [PreserveSig] void VideoProcessorGetOutputStereoMode(IntPtr pVP, out bool e); [PreserveSig] int VideoProcessorGetOutputExtension(IntPtr pVP, ref Guid g, uint s, IntPtr d); [PreserveSig] void VideoProcessorSetStreamFrameFormat(IntPtr pVP, uint s, int f); [PreserveSig] void VideoProcessorSetStreamColorSpace(IntPtr pVP, uint s, ref uint c); [PreserveSig] void VideoProcessorSetStreamOutputRate(IntPtr pVP, uint s, int r, bool rep, IntPtr cr); [PreserveSig] void VideoProcessorSetStreamSourceRect(IntPtr pVP, uint StreamIndex, bool Enable, ref RECT pRect); [PreserveSig] void VideoProcessorSetStreamDestRect(IntPtr pVP, uint StreamIndex, bool Enable, ref RECT pRect); [PreserveSig] void VideoProcessorSetStreamAlpha(IntPtr pVP, uint s, bool e, float a); [PreserveSig] void VideoProcessorSetStreamPalette(IntPtr pVP, uint s, uint c, IntPtr e); [PreserveSig] void VideoProcessorSetStreamPixelAspectRatio(IntPtr pVP, uint s, bool e, IntPtr a, IntPtr b); [PreserveSig] void VideoProcessorSetStreamLumaKey(IntPtr pVP, uint s, bool e, float l, float u); [PreserveSig] void VideoProcessorSetStreamStereoFormat(IntPtr pVP, uint s, bool e, int f, bool a, bool b, int c, int d); [PreserveSig] void VideoProcessorSetStreamAutoProcessingMode(IntPtr pVP, uint StreamIndex, bool Enable); [PreserveSig] void VideoProcessorSetStreamFilter(IntPtr pVP, uint s, int f, bool e, int l); [PreserveSig] int VideoProcessorSetStreamExtension(IntPtr pVP, uint s, ref Guid g, uint sz, IntPtr d); [PreserveSig] void VideoProcessorGetStreamFrameFormat(IntPtr pVP, uint s, out int f); [PreserveSig] void VideoProcessorGetStreamColorSpace(IntPtr pVP, uint s, IntPtr c); [PreserveSig] void VideoProcessorGetStreamOutputRate(IntPtr pVP, uint s, out int r, out bool rep, IntPtr cr); [PreserveSig] void VideoProcessorGetStreamSourceRect(IntPtr pVP, uint s, out bool e, out RECT r); [PreserveSig] void VideoProcessorGetStreamDestRect(IntPtr pVP, uint s, out bool e, out RECT r); [PreserveSig] void VideoProcessorGetStreamAlpha(IntPtr pVP, uint s, out bool e, out float a); [PreserveSig] void VideoProcessorGetStreamPalette(IntPtr pVP, uint s, uint c, IntPtr e); [PreserveSig] void VideoProcessorGetStreamPixelAspectRatio(IntPtr pVP, uint s, out bool e, IntPtr a, IntPtr b); [PreserveSig] void VideoProcessorGetStreamLumaKey(IntPtr pVP, uint s, out bool e, out float l, out float u); [PreserveSig] void VideoProcessorGetStreamStereoFormat(IntPtr pVP, uint s, out bool e, out int f, out bool a, out bool b, out int c, out int d); [PreserveSig] void VideoProcessorGetStreamAutoProcessingMode(IntPtr pVP, uint s, out bool e); [PreserveSig] void VideoProcessorGetStreamFilter(IntPtr pVP, uint s, int f, out bool e, out int l); [PreserveSig] int VideoProcessorGetStreamExtension(IntPtr pVP, uint s, ref Guid g, uint sz, IntPtr d); [PreserveSig] int VideoProcessorBlt(IntPtr pVP, IntPtr pView, uint OutputFrame, uint StreamCount, ref D3D11_VIDEO_PROCESSOR_STREAM pStreams); }
     [ComImport, Guid("54ec77fa-1377-44e6-8c32-88fd5f44c84c"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
     private interface IDXGIDevice { [PreserveSig] int SetPrivateData(ref Guid a, uint b, IntPtr c); [PreserveSig] int SetPrivateDataInterface(ref Guid a, IntPtr b); [PreserveSig] int GetPrivateData(ref Guid a, ref uint b, IntPtr c); [PreserveSig] int GetParent(ref Guid r, out IntPtr p); [PreserveSig] int GetAdapter(out IntPtr ppAdapter); }
     [ComImport, Guid("2411e7e1-12ac-4ccf-bd14-9798e8534dc0"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]

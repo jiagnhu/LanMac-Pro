@@ -4,16 +4,26 @@
 .PARAMETER BundleEasyTier
     Download official EasyTier v2.6.4 (if not cached in .\easytier\) and embed all 5 runtime files
     inside one single standalone dist\LanMacPro.exe (~13.4 MB).
+.PARAMETER Release
+    Path to a text file with release notes. Also writes the two files that belong to a GitHub release into dist\:
+    LanMac-Pro-<version>-windows-x64.exe and latest-windows.json, which the app reads to find updates.
+    The version is set in src\windows\AppUpdate.cs and must match the tag, such as v5.0.3.
+    Every later release needs both files too: the app only looks at the latest one.
 .PARAMETER MeshConfig
     Optional path to a local mesh.conf file to embed as a build-time resource (defaults to .\mesh.conf if present).
 #>
 param(
     [switch]$BundleEasyTier,
     [string]$MeshConfig = ".\mesh.conf",
+    [string]$Release = "",
     [string]$EasyTierVersion = "v2.6.4"
 )
 
 $ErrorActionPreference = 'Stop'
+if ($Release) {
+    $notes = [System.IO.File]::ReadAllText((Resolve-Path $Release).Path, [System.Text.Encoding]::UTF8).Trim()
+    $BundleEasyTier = $true
+}
 $root = Split-Path -Parent $MyInvocation.MyCommand.Path
 Set-Location $root
 
@@ -23,7 +33,8 @@ if (-not (Test-Path $csc)) { throw "Cannot find .NET Framework 64-bit csc.exe at
 New-Item -ItemType Directory -Force -Path "$root\dist" | Out-Null
 $cscArgs = @(
     '/nologo', '/optimize+', '/warn:4', '/target:winexe', '/platform:x64',
-    "/win32icon:$root\assets\LanMac.ico"
+    "/win32icon:$root\assets\LanMac.ico",
+    '/reference:System.Runtime.Serialization.dll', '/reference:System.Drawing.dll'
 )
 
 if ($BundleEasyTier) {
@@ -65,9 +76,15 @@ if ($BundleEasyTier) {
         } finally { $gz.Dispose() }
     } finally { $fs.Dispose() }
     $cscArgs += "/resource:$bundlePath,LanMac.easytier"
+
+    $licensePath = Join-Path $root 'dist\licenses.txt'
+    $texts = @('EasyTier.txt', 'LGPL-3.0.txt', 'GPL-3.0.txt') | ForEach-Object { [System.IO.File]::ReadAllText((Join-Path $root "licenses\$_"), [System.Text.Encoding]::UTF8) }
+    [System.IO.File]::WriteAllText($licensePath, (($texts -join "`n`n----------------------------------------`n`n") -replace "`r?`n", "`r`n"), (New-Object System.Text.UTF8Encoding($true)))
+    $cscArgs += "/resource:$licensePath,LanMac.license"
 }
 
-if (Test-Path $MeshConfig) {
+# A published app must not contain a private network.
+if (-not $Release -and (Test-Path $MeshConfig)) {
     $resolvedMesh = (Resolve-Path $MeshConfig).Path
     Write-Host "Embedding local mesh config: $resolvedMesh"
     $cscArgs += "/resource:$resolvedMesh,LanMac.mesh"
@@ -77,10 +94,37 @@ $outExe = Join-Path $root 'dist\LanMacPro.exe'
 $cscArgs += @(
     "/out:$outExe",
     "$root\src\windows\LanMacClient.cs",
-    "$root\src\windows\WinHostEngine.cs"
+    "$root\src\windows\WinHostEngine.cs",
+    "$root\src\windows\SecureLink.cs",
+    "$root\src\windows\Reconnect.cs",
+    "$root\src\windows\FileExchange.cs",
+    "$root\src\windows\WinClipboard.cs",
+    "$root\src\windows\Sharing.cs",
+    "$root\src\windows\Sound.cs",
+    "$root\src\windows\VideoMetrics.cs",
+    "$root\src\windows\Features.cs",
+    "$root\src\windows\AppUpdate.cs"
 )
 
 Write-Host "Compiling LanMacPro.exe..."
 & $csc @cscArgs
 if ($LASTEXITCODE -ne 0) { throw "Compilation failed with exit code $LASTEXITCODE" }
 Write-Host ("SUCCESS! Built {0} ({1:N2} MB)" -f $outExe, ((Get-Item $outExe).Length / 1MB))
+
+if ($Release) {
+    $version = [System.Diagnostics.FileVersionInfo]::GetVersionInfo($outExe).FileVersion -replace '^(\d+\.\d+\.\d+)\.0$', '$1'
+    $name = "LanMac-Pro-$version-windows-x64.exe"
+    $package = Join-Path $root "dist\$name"
+    Copy-Item -Force $outExe $package
+    $feed = [ordered]@{
+        version = $version
+        notes = $notes
+        x64 = [ordered]@{
+            url = "https://github.com/jiagnhu/LanMac-Pro/releases/download/v$version/$name"
+            size = (Get-Item $package).Length
+            sha256 = (Get-FileHash -Algorithm SHA256 $package).Hash.ToLowerInvariant()
+        }
+    }
+    [System.IO.File]::WriteAllText((Join-Path $root 'dist\latest-windows.json'), ($feed | ConvertTo-Json), (New-Object System.Text.UTF8Encoding($false)))
+    Write-Host "Add dist\$name and dist\latest-windows.json to the GitHub release v$version."
+}

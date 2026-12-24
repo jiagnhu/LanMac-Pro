@@ -6,7 +6,7 @@ using System.Security.Cryptography;
 using System.Text;
 using Microsoft.Win32;
 
-// SecureLink.cs - v5.0.2 Wire-Compatible End-to-End Encryption, Mutual PIN Proof & Reconnect Policy
+// SecureLink.cs - v5.1.0 Wire-Compatible End-to-End Encryption, Mutual PIN Proof & Reconnect Policy
 // Exact wire compatibility with src/macos/SecureLink.swift & src/macos/Reconnect.swift:
 //   - Key agreement: X25519 (RFC 7748 pure C# constant-time Montgomery ladder)
 //   - Session transcript: SHA256("LanMac link 1" || viewerPub || hostPub)
@@ -16,7 +16,7 @@ using Microsoft.Win32;
 //   - Framing: PKT_SEALED (0x50) carrying AES-256-GCM(nonce=0x00000000||BE64(seq), plaintext=[type||payload]) || tag16
 internal static class LanProto
 {
-    public const string AppVersion = "5.0.2";
+    public const string AppVersion = "5.1.0";
 
     public const byte PKT_HELLO_REQ      = 0x01;
     public const byte PKT_HELLO_OK       = 0x02;

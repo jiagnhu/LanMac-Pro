@@ -28,7 +28,7 @@ if [ "$build_only" = 1 ] && [ -d "$HOME/Desktop" ]; then
     case "$parent/" in "$desktop/"*) fail "Use a staging directory outside the Desktop." ;; esac
 fi
 identifier=com.lanmac.desk
-version=5.0.2
+version=5.1.0
 [ ! -L "$target" ] || fail "Refusing to replace a symlink."
 if [ -e "$target" ]; then
     [ -x "$target/Contents/MacOS/LanDeskMac" ] &&

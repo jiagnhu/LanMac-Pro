@@ -16,7 +16,7 @@ Ultra-lightweight, native **Windows ↔ macOS** all-in-one multi-device surveill
   - **Windows**：支持编译为真正单文件独立 `LanMacPro.exe`（内置高分图标 + 内置 EasyTier 组件 + Win32 Job Object 自动清理子进程，无 `.cmd`、无 `.ico`、无残留）。
   - **macOS**：一键打包生成桌面原生 `LanMac Pro.app`（带 `AppIcon.icns` 与内置 EasyTier 生命周期管理）。
 - **局域网 + 公网穿透（兼容增强模式 VPN）**：局域网支持多网卡定向广播自动发现；可选配置私有 EasyTier 加密组网（AES-256-GCM + `no_tun` + `use_smoltcp` + 本地 SOCKS5 网关），在增强模式 VPN 环境下依然毫秒级直连。
-- **全平台 v5.0 完整互联（Win ↔ Mac / Win ↔ Win / Mac ↔ Mac）**：全程端到端加密（X25519 + AES-256-GCM + 60 万次 PBKDF2-SHA256 双向 PIN 证明，密码永不明文传输），防降级记忆，断线自动重连，剪贴板文字/图片/文件双向同步，拖放文件进大窗直达对方「下载」，48 kHz Opus 远端声音同步与被控端扬声器防崩溃自动静音，**双端隐私保护屏保**（物理屏幕覆盖暗色幕布防偷窥且拦截本机键鼠篡改，远端画面不受影响，支持本机 `Ctrl+Alt+Esc` / `⌃⌥Esc` 紧急解除与断连自动撤销），支持 `2560 2K` 与 `原生 4K` 高清画质。
+- **全平台 v5.1 完整互联（Win ↔ Mac / Win ↔ Win / Mac ↔ Mac）**：全程端到端加密（X25519 + AES-256-GCM + 60 万次 PBKDF2-SHA256 双向 PIN 证明，密码永不明文传输），防降级记忆，断线自动重连，剪贴板文字/图片/文件双向同步，拖放文件进大窗直达对方「下载」，48 kHz Opus 远端声音同步与被控端扬声器防崩溃自动静音，**双端隐私保护屏保**（物理屏幕覆盖暗色幕布防偷窥且拦截本机键鼠篡改，远端画面不受影响，支持本机 `Ctrl+Alt+Esc` / `⌃⌥Esc` 紧急解除与断连自动撤销），**Windows & macOS 双端应用内自动更新与启动异常自动回滚**，支持 `2560 2K` 与 `原生 4K` 高清画质。
 - **防死机与安全机制**：
   - 每台设备首次运行自动生成独立 8 位安全密码（PIN），可记住对方密码（Windows 用 DPAPI 加密保存，macOS 存在当前账户的偏好设置里），修改密码立即踢掉旧会话。
   - 4 层防双向互控死机保护（互控拦截 + 非阻塞发送队列 + 合成输入回环熔断 + 断连自动释放修饰键/鼠标按键）。
@@ -35,7 +35,8 @@ LanMac-Pro/
 │   │   ├── SecureLink.cs          # X25519 + AES-256-GCM 加密通道、PBKDF2 双向 PIN 验证与断线重连策略
 │   │   ├── FileExchange.cs        # 剪贴板图片/文件（CF_HDROP/PNG/DIB）双向同步与拖放传文件
 │   │   ├── RemoteAudio.cs         # 48 kHz Opus 远端声音编解码、WASAPI Loopback 采集与被控端防崩溃静音
-│   │   └── PrivacyShield.cs       # Windows 10 2004+ 捕获排除隐私保护屏保与物理输入拦截
+│   │   ├── PrivacyShield.cs       # Windows 10 2004+ 捕获排除隐私保护屏保与物理输入拦截
+│   │   └── WinUpdater.cs          # Windows 应用内自动更新（SHA-256/版本校验、私有组网保留、崩溃自动回滚）
 │   └── macos/
 │       ├── LanDeskMac.swift       # macOS 原生 AppKit/ScreenCaptureKit/VideoToolbox 二合一程序
 │       ├── SecureLink.swift       # 加密握手与数据包保护
@@ -51,6 +52,7 @@ LanMac-Pro/
 │   └── LanMac.png                 # macOS AppIcon 源文件 (512x512)
 ├── licenses/                      # 随安装包附带的 EasyTier（LGPL-3.0）与 Concentus（BSD-3-Clause）许可说明
 ├── build_windows.ps1              # Windows 一键编译脚本（支持单文件封装 EasyTier 与私有 mesh.conf）
+├── release_win.ps1                # Windows 公开版自动打包与发布脚本（生成 zip 与 latest-win.json 供应用内更新）
 ├── mesh.example.conf              # 公网加密组网配置模板（复制为 mesh.conf 使用，已被 .gitignore 忽略）
 └── LICENSE
 ```
@@ -77,8 +79,11 @@ cp mesh.example.conf mesh.conf
 
 # 完整单文件独立版（自动下载官方 EasyTier v2.6.4 + Concentus 并内嵌进单个 LanMacPro.exe，如本地存在 mesh.conf 也会一并封装）：
 .\build_windows.ps1 -BundleEasyTier
+
+# 打包不含任何私有配置的 GitHub Release 安装包与 latest-win.json（加 -Publish 可自动上传到 Release）：
+.\release_win.ps1 -NotesFile .\notes.md
 ```
-生成的可执行文件位于 `dist\LanMacPro.exe`，直接复制到桌面双击即可运行。
+生成的可执行文件位于 `dist\LanMacPro.exe`，直接复制到桌面双击即可运行。运行后会自动检测 GitHub Release 新版本并支持应用内一键下载更新与异常自动回滚（已内嵌私有 `mesh.conf` 的个人版在首次更新时会自动将其保留到 `%LOCALAPPDATA%\LanMac\mesh.conf`）。
 
 ### 3. macOS 构建（需要 Xcode Command Line Tools）
 在 Mac 上双击或在终端执行：

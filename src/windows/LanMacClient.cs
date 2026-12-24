@@ -13,7 +13,13 @@ using System.Text.RegularExpressions;
 using System.Threading;
 using Microsoft.Win32;
 
-// LanMacClient v3 - Ultra-lightweight Windows -> Multi-Mac Surveillance Video Wall & Remote Control
+[assembly: AssemblyTitle("LanMac Pro")]
+[assembly: AssemblyProduct("LanMac Pro")]
+[assembly: AssemblyVersion(LanProto.AppVersion + ".0")]
+[assembly: AssemblyFileVersion(LanProto.AppVersion + ".0")]
+[assembly: AssemblyInformationalVersion(LanProto.AppVersion)]
+
+// LanMacClient v5.1 - Ultra-lightweight Windows <-> Multi-Device Surveillance Video Wall & Remote Control
 // Tailor-made for ThinkPad X250 (i7-5600U + Intel HD Graphics 5500, 8GB RAM)
 // Architecture:
 //   - Grid Wall Mode (2x2 / 3x3): Up to 9 simultaneous live Macs at 480px @ 5fps (~220kbps each)
@@ -105,6 +111,7 @@ internal static class Program
     private const uint WM_APP_UPDATE_INFO  = 0x802B;
     private const uint WM_APP_DELAYED_PASTE = 0x802C;
     private const uint WM_APP_APPLY_FILES  = 0x802D;
+    private const uint WM_APP_APPLY_UPDATE = 0x802E;
 
     // Add-Mac Dialog Control IDs
     private const int IDC_ADD_IP   = 101;
@@ -229,9 +236,18 @@ internal static class Program
     private static int _hoverEmptyIdx = -1;
     private static bool _playRemoteSound = false;
     private static bool _muteRemoteSpeaker = true;
-    private static volatile string _latestUpdateTag = null;
+    private static string[] _launchArgs = new string[0];
+    private static readonly WinUpdater _winUpdater = new WinUpdater();
+    private static WinRelease _availableRelease = null;
+    private static WinRelease _pendingPromptRelease = null;
     private static string _pendingUpdateMsg = null;
+    private static volatile bool _pendingUpdateOfferBrowser = false;
+    private static volatile string _updateStatusLabel = null;
     private static volatile bool _updateCheckBusy = false;
+    private static volatile bool _updateInProgress = false;
+    private static string _stagedUpdateExe = null;
+    private static string _pendingSwapScript = null;
+    private static volatile bool _updatingRestart = false;
     private static readonly object _plainAskLock = new object();
     private static MacTileSession _askPlainTile = null;
     private static bool _askPlainUsedEnc = false;
@@ -318,6 +334,7 @@ internal static class Program
     [STAThread]
     private static void Main(string[] args)
     {
+        _launchArgs = args ?? new string[0];
         // Per-Monitor DPI v2 (Windows 10 1703+) for pixel-exact coordinates on mixed-DPI multi-monitor setups!
         try { if (!SetProcessDpiAwarenessContext(new IntPtr(-4))) SetProcessDPIAware(); }
         catch { try { SetProcessDPIAware(); } catch { } }
@@ -488,6 +505,9 @@ internal static class Program
             ShowAddMacDialog();
         }
 
+        // Silent background update check shortly after launch (never blocks startup)
+        SetTimer(_hWallWnd, new IntPtr(3), 4000, IntPtr.Zero);
+
         TrimMemory();
 
         MSG msg;
@@ -549,7 +569,7 @@ internal static class Program
         }
 
         _running = false;
-        WinHostEngine.Stop(1);
+        WinHostEngine.Stop(_updatingRestart ? (byte)2 : (byte)1);
         WinHostSpeaker.RestoreAll();
         StopManagedEasyTier();
         UninstallKeyboardHook();
@@ -570,6 +590,11 @@ internal static class Program
         if (_hEditBrush != IntPtr.Zero) DeleteObject(_hEditBrush);
         MFShutdown();
         if (_singleInstanceMutex != null) { try { _singleInstanceMutex.ReleaseMutex(); _singleInstanceMutex.Close(); } catch { } }
+        if (_updatingRestart && !string.IsNullOrEmpty(_pendingSwapScript))
+        {
+            try { WinUpdater.StartSwapScript(_pendingSwapScript); }
+            catch (Exception ex) { MessageBox(IntPtr.Zero, "启动自动更新替换程序失败：\n\n" + ex.Message, AppTitle, 0x10); }
+        }
     }
 
     #region Shared D3D11 + DXGI Device Manager (Single GPU Instance for All Tiles)
@@ -2135,6 +2160,7 @@ internal static class Program
         AppendMenu(_hGridMenu, 0x0000, new IntPtr(IDM_TOGGLE_HOST), "允许其他设备控制本机（需输入本机密码）");
         AppendMenu(_hGridMenu, 0x0000, new IntPtr(IDM_EDIT_HOST_PIN), "🔑 查看 / 复制 / 修改本机密码...");
         AppendMenu(_hGridMenu, 0x0800, IntPtr.Zero, null);
+        AppendMenu(_hGridMenu, 0x0000, new IntPtr(IDM_CHECK_UPDATE), "🔄 检查自动更新...");
         AppendMenu(_hGridMenu, 0x0000, new IntPtr(IDM_EXIT_ALL), "退出 LanMac");
 
         _hQualityMenu = CreatePopupMenu();
@@ -2260,18 +2286,21 @@ internal static class Program
             DotCol = controlled ? Rgb(244, 63, 94) : (hostReady ? Rgb(16, 185, 129) : Rgb(100, 116, 139)),
             MonoFont = false
         });
-        // 2b. Version & Update Pill
-        string updTag = _latestUpdateTag;
-        bool hasUpd = !string.IsNullOrEmpty(updTag);
+        // 2b. Version & In-App Auto-Update Pill
+        string updStatus = _updateStatusLabel;
+        WinRelease availRel = _availableRelease;
+        bool isBusyUpd = !string.IsNullOrEmpty(updStatus);
+        bool hasUpd = (availRel != null);
+        string verLabel = isBusyUpd ? updStatus : (hasUpd ? ("⬆ v" + availRel.Version) : ("v" + LanProto.AppVersion));
         list.Add(new TopBarButton
         {
             Id = IDM_CHECK_UPDATE,
-            Label = hasUpd ? ("⬆ " + updTag) : ("v" + LanProto.AppVersion),
-            FillCol = hasUpd ? Rgb(48, 34, 12) : Rgb(18, 25, 38),
-            HoverFillCol = hasUpd ? Rgb(68, 46, 16) : Rgb(28, 38, 56),
-            BorderCol = hasUpd ? Rgb(245, 158, 11) : Rgb(42, 58, 82),
-            TextCol = hasUpd ? Rgb(253, 211, 77) : Rgb(148, 163, 184),
-            DotCol = 0, MonoFont = true
+            Label = verLabel,
+            FillCol = isBusyUpd ? Rgb(14, 42, 62) : (hasUpd ? Rgb(48, 34, 12) : Rgb(18, 25, 38)),
+            HoverFillCol = isBusyUpd ? Rgb(18, 54, 78) : (hasUpd ? Rgb(68, 46, 16) : Rgb(28, 38, 56)),
+            BorderCol = isBusyUpd ? Rgb(56, 189, 248) : (hasUpd ? Rgb(245, 158, 11) : Rgb(42, 58, 82)),
+            TextCol = isBusyUpd ? Rgb(125, 211, 252) : (hasUpd ? Rgb(253, 211, 77) : Rgb(148, 163, 184)),
+            DotCol = 0, MonoFont = !isBusyUpd
         });
         // 3. Fullscreen (always keep accessible; compact icon on narrow windows)
         list.Add(new TopBarButton
@@ -4402,6 +4431,11 @@ internal static class Program
                 {
                     StartWanPeerRefresh();
                 }
+                else if (tid == 3)
+                {
+                    KillTimer(hWnd, new IntPtr(3));
+                    StartUpdateCheckAsync(false);
+                }
                 return IntPtr.Zero;
             }
 
@@ -4518,22 +4552,50 @@ internal static class Program
 
             case WM_APP_UPDATE_INFO:
             {
-                string msgTxt = Interlocked.Exchange(ref _pendingUpdateMsg, null);
                 if (_hTopBar != IntPtr.Zero) InvalidateRect(_hTopBar, IntPtr.Zero, false);
+                WinRelease promptRel = Interlocked.Exchange(ref _pendingPromptRelease, null);
+                if (promptRel != null)
+                {
+                    PromptInstallRelease(hWnd, promptRel);
+                    return IntPtr.Zero;
+                }
+                string msgTxt = Interlocked.Exchange(ref _pendingUpdateMsg, null);
                 if (!string.IsNullOrEmpty(msgTxt))
                 {
-                    string tag = _latestUpdateTag;
-                    if (!string.IsNullOrEmpty(tag))
+                    bool offerBrowser = _pendingUpdateOfferBrowser;
+                    _pendingUpdateOfferBrowser = false;
+                    if (offerBrowser)
                     {
-                        if (MessageBox(hWnd, msgTxt, AppTitle + " - 发现新版本", 0x0044) == 6)
+                        if (MessageBox(hWnd, msgTxt, AppTitle + " - 自动更新", 0x0034) == 6)
                         {
-                            try { Process.Start("https://github.com/jiagnhu/LanMac-Pro/releases/latest"); } catch { }
+                            try { Process.Start(WinUpdater.ReleasePageUrl); } catch { }
                         }
                     }
                     else
                     {
                         MessageBox(hWnd, msgTxt, AppTitle + " - 检查更新", 0x0040);
                     }
+                }
+                return IntPtr.Zero;
+            }
+
+            case WM_APP_APPLY_UPDATE:
+            {
+                string staged = Interlocked.Exchange(ref _stagedUpdateExe, null);
+                if (string.IsNullOrEmpty(staged)) return IntPtr.Zero;
+                try
+                {
+                    _winUpdater.ExportEmbeddedMeshIfNeeded();
+                    _pendingSwapScript = _winUpdater.PrepareSwapScript(Process.GetCurrentProcess().Id, staged, _launchArgs, 8);
+                    _updatingRestart = true;
+                    ExitApplication(hWnd, 2); // Send PKT_BYE(2=restarting) so remote viewers auto-reconnect!
+                }
+                catch (Exception ex)
+                {
+                    _updateInProgress = false;
+                    _updateStatusLabel = null;
+                    if (_hTopBar != IntPtr.Zero) InvalidateRect(_hTopBar, IntPtr.Zero, false);
+                    MessageBox(hWnd, "准备重启安装更新失败：\n\n" + ex.Message, AppTitle + " - 自动更新", 0x0030);
                 }
                 return IntPtr.Zero;
             }
@@ -4612,14 +4674,15 @@ internal static class Program
         return DefWindowProc(hWnd, msg, wParam, lParam);
     }
 
-    private static void ExitApplication(IntPtr hWnd)
+    private static void ExitApplication(IntPtr hWnd, byte hostByeReason = 1)
     {
         DestroyFsBar(ref _wallFsBar);
-        WinHostEngine.Stop(1);
+        WinHostEngine.Stop(hostByeReason);
         WinHostSpeaker.RestoreAll();
         StopManagedEasyTier();
         KillTimer(hWnd, new IntPtr(1));
         KillTimer(hWnd, new IntPtr(2));
+        KillTimer(hWnd, new IntPtr(3));
         CloseAllTiles();
         PostQuitMessage(0);
     }
@@ -4684,7 +4747,7 @@ internal static class Program
         }
         else if (id == IDM_CTX_REMOVE && _selectedTile != null) RemoveTile(_selectedTile);
         else if (id == IDM_FULLSCREEN) ToggleFullscreen(hWnd);
-        else if (id == IDM_CHECK_UPDATE) StartUpdateCheckAsync(true);
+        else if (id == IDM_CHECK_UPDATE) HandleCheckUpdateClick(hWnd);
         else if (id == IDM_AUDIO_PLAY) TogglePlayRemoteSound();
         else if (id == IDM_AUDIO_MUTE) ToggleMuteRemoteSpeaker();
         else HandleTileCommand(hWnd, id, _selectedTile);
@@ -6043,65 +6106,104 @@ internal static class Program
         SyncLocalClipboardToTile(tile);
     }
 
-    private static int CompareVersions(string a, string b)
+    private static void HandleCheckUpdateClick(IntPtr hWnd)
     {
-        string[] pa = (a ?? "").TrimStart('v', 'V').Split('.');
-        string[] pb = (b ?? "").TrimStart('v', 'V').Split('.');
-        int n = Math.Max(pa.Length, pb.Length);
-        for (int i = 0; i < n; i++)
+        if (_updateInProgress) return;
+        WinRelease ready = _availableRelease;
+        if (ready != null)
         {
-            int va = 0, vb = 0;
-            if (i < pa.Length) int.TryParse(pa[i], out va);
-            if (i < pb.Length) int.TryParse(pb[i], out vb);
-            if (va != vb) return va.CompareTo(vb);
+            PromptInstallRelease(hWnd, ready);
+            return;
         }
-        return 0;
+        StartUpdateCheckAsync(true);
+    }
+
+    private static void PromptInstallRelease(IntPtr hWnd, WinRelease rel)
+    {
+        if (rel == null || _updateInProgress) return;
+        StringBuilder sb = new StringBuilder();
+        sb.AppendFormat("发现新版本 v{0}（当前版本 v{1}）。\n", rel.Version, LanProto.AppVersion);
+        if (!string.IsNullOrEmpty(rel.Notes))
+        {
+            string notes = rel.Notes;
+            if (notes.Length > 600) notes = notes.Substring(0, 600) + "...";
+            sb.Append("\n").Append(notes).Append("\n");
+        }
+        sb.Append("\n是否立即下载并自动更新？\n（更新完成会自动重启，远端连接将自动重连；如新版异常将自动回滚）");
+        if (MessageBox(hWnd, sb.ToString(), AppTitle + " - 发现新版本", 0x0044) == 6)
+        {
+            StartDownloadAndInstallAsync(rel);
+        }
     }
 
     private static void StartUpdateCheckAsync(bool userInitiated)
     {
-        if (_updateCheckBusy) return;
+        if (_updateCheckBusy || _updateInProgress) return;
         _updateCheckBusy = true;
+        if (userInitiated)
+        {
+            _updateStatusLabel = "检查中...";
+            if (_hTopBar != IntPtr.Zero) InvalidateRect(_hTopBar, IntPtr.Zero, false);
+        }
         ThreadPool.QueueUserWorkItem(_ =>
         {
             try
             {
-                ServicePointManager.SecurityProtocol = (SecurityProtocolType)3072; // TLS 1.2
-                var req = (HttpWebRequest)WebRequest.Create("https://github.com/jiagnhu/LanMac-Pro/releases/latest");
-                req.Method = "HEAD";
-                req.AllowAutoRedirect = true;
-                req.Timeout = 10000;
-                req.UserAgent = "LanMacPro/" + LanProto.AppVersion;
-                string latestTag = null;
-                using (var resp = (HttpWebResponse)req.GetResponse())
+                WinRelease rel = _winUpdater.CheckForUpdate();
+                _availableRelease = rel;
+                if (userInitiated) _updateStatusLabel = null;
+                if (rel != null)
                 {
-                    string finalUrl = resp.ResponseUri != null ? resp.ResponseUri.AbsoluteUri : "";
-                    int idx = finalUrl.LastIndexOf("/tag/", StringComparison.OrdinalIgnoreCase);
-                    if (idx >= 0) latestTag = finalUrl.Substring(idx + 5).Trim('/');
+                    if (userInitiated) _pendingPromptRelease = rel;
                 }
-                if (!string.IsNullOrEmpty(latestTag) && CompareVersions(latestTag, LanProto.AppVersion) > 0)
+                else if (userInitiated)
                 {
-                    _latestUpdateTag = latestTag;
-                    if (userInitiated)
-                        _pendingUpdateMsg = string.Format("发现新版本 {0}（当前版本 v{1}）。\n\n是否打开 GitHub 发布页下载更新？", latestTag, LanProto.AppVersion);
-                }
-                else
-                {
-                    _latestUpdateTag = null;
-                    if (userInitiated)
-                        _pendingUpdateMsg = string.Format("当前已是最新版本（v{0}）。", LanProto.AppVersion);
+                    _pendingUpdateOfferBrowser = false;
+                    _pendingUpdateMsg = string.Format("当前已是最新版本（v{0}）。", LanProto.AppVersion);
                 }
                 if (_hWallWnd != IntPtr.Zero) PostMessage(_hWallWnd, WM_APP_UPDATE_INFO, IntPtr.Zero, IntPtr.Zero);
             }
-            catch
+            catch (Exception ex)
             {
                 if (userInitiated)
                 {
-                    _pendingUpdateMsg = "检查更新失败：无法连接 GitHub，请稍后再试。";
+                    _updateStatusLabel = null;
+                    _pendingUpdateOfferBrowser = false;
+                    _pendingUpdateMsg = "检查更新失败：" + ex.Message;
                     if (_hWallWnd != IntPtr.Zero) PostMessage(_hWallWnd, WM_APP_UPDATE_INFO, IntPtr.Zero, IntPtr.Zero);
                 }
             }
             finally { _updateCheckBusy = false; }
+        });
+    }
+
+    private static void StartDownloadAndInstallAsync(WinRelease rel)
+    {
+        if (rel == null || _updateInProgress) return;
+        _updateInProgress = true;
+        _updateStatusLabel = "⬇ 0%";
+        if (_hTopBar != IntPtr.Zero) InvalidateRect(_hTopBar, IntPtr.Zero, false);
+        ThreadPool.QueueUserWorkItem(_ =>
+        {
+            try
+            {
+                string staged = _winUpdater.DownloadAndStage(rel, (frac, label) =>
+                {
+                    _updateStatusLabel = label;
+                    if (_hWallWnd != IntPtr.Zero) PostMessage(_hWallWnd, WM_APP_UPDATE_INFO, IntPtr.Zero, IntPtr.Zero);
+                });
+                _updateStatusLabel = "重启更新...";
+                _stagedUpdateExe = staged;
+                if (_hWallWnd != IntPtr.Zero) PostMessage(_hWallWnd, WM_APP_APPLY_UPDATE, IntPtr.Zero, IntPtr.Zero);
+            }
+            catch (Exception ex)
+            {
+                _updateInProgress = false;
+                _updateStatusLabel = null;
+                _pendingUpdateOfferBrowser = true;
+                _pendingUpdateMsg = "自动更新失败：\n\n" + ex.Message + "\n\n是否打开 GitHub 发布页手动下载？";
+                if (_hWallWnd != IntPtr.Zero) PostMessage(_hWallWnd, WM_APP_UPDATE_INFO, IntPtr.Zero, IntPtr.Zero);
+            }
         });
     }
 

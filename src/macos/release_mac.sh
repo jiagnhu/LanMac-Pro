@@ -51,4 +51,8 @@ cd "$root"
 commit="$(git rev-parse HEAD)"
 git fetch -q origin
 git merge-base --is-ancestor "$commit" origin/main || fail "Push this commit to main first."
-gh release create "v$version" "$zip" "$feed" --target "$commit" --title "LanMac Pro $version" --notes-file "$notes"
+if gh release view "v$version" >/dev/null 2>&1; then
+    gh release upload "v$version" "$zip" "$feed" --clobber
+else
+    gh release create "v$version" "$zip" "$feed" --target "$commit" --title "LanMac Pro $version" --notes-file "$notes"
+fi

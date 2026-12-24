@@ -1,6 +1,6 @@
 <#
 .SYNOPSIS
-    Build LanMac Pro v5.0.2 for Windows (pure .NET 4.x csc.exe, zero Visual Studio required).
+    Build LanMac Pro for Windows (pure .NET 4.x csc.exe, zero Visual Studio required).
 .PARAMETER BundleEasyTier
     Download official EasyTier v2.6.4 (if not cached in .\easytier\) and embed all 5 runtime files
     inside one single standalone dist\LanMacPro.exe (~13.5 MB).
@@ -29,6 +29,8 @@ New-Item -ItemType Directory -Force -Path "$root\dist" | Out-Null
 $cscArgs = @(
     '/nologo', '/optimize+', '/warn:4', '/target:winexe', '/platform:x64',
     '/r:System.Drawing.dll',
+    '/r:System.IO.Compression.dll',
+    '/r:System.IO.Compression.FileSystem.dll',
     "/win32icon:$root\assets\LanMac.ico"
 )
 
@@ -108,11 +110,15 @@ if ($BundleEasyTier) {
     $cscArgs += "/resource:$bundlePath,LanMac.easytier"
 }
 
-if (Test-Path $MeshConfig) {
+if (-not [string]::IsNullOrWhiteSpace($MeshConfig) -and (Test-Path $MeshConfig)) {
     $resolvedMesh = (Resolve-Path $MeshConfig).Path
     Write-Host "Embedding local mesh config: $resolvedMesh"
     $cscArgs += "/resource:$resolvedMesh,LanMac.mesh"
 }
+
+$appVer = '5.1.0'
+$secText = Get-Content -Raw -Path "$root\src\windows\SecureLink.cs"
+if ($secText -match 'AppVersion\s*=\s*"([^"]+)"') { $appVer = $Matches[1] }
 
 $outExe = Join-Path $root 'dist\LanMacPro.exe'
 $cscArgs += @(
@@ -122,10 +128,11 @@ $cscArgs += @(
     "$root\src\windows\SecureLink.cs",
     "$root\src\windows\FileExchange.cs",
     "$root\src\windows\RemoteAudio.cs",
-    "$root\src\windows\PrivacyShield.cs"
+    "$root\src\windows\PrivacyShield.cs",
+    "$root\src\windows\WinUpdater.cs"
 )
 
-Write-Host "Compiling LanMacPro.exe (v5.0.2)..."
+Write-Host "Compiling LanMacPro.exe (v$appVer)..."
 & $csc @cscArgs
 if ($LASTEXITCODE -ne 0) { throw "Compilation failed with exit code $LASTEXITCODE" }
 Write-Host ("SUCCESS! Built {0} ({1:N2} MB)" -f $outExe, ((Get-Item $outExe).Length / 1MB))

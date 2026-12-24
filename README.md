@@ -16,7 +16,7 @@ Ultra-lightweight, native **Windows ↔ macOS** all-in-one multi-device surveill
   - **Windows**：支持编译为真正单文件独立 `LanMacPro.exe`（内置高分图标 + 内置 EasyTier 组件 + Win32 Job Object 自动清理子进程，无 `.cmd`、无 `.ico`、无残留）。
   - **macOS**：一键打包生成桌面原生 `LanMac Pro.app`（带 `AppIcon.icns` 与内置 EasyTier 生命周期管理）。
 - **局域网 + 公网穿透（兼容增强模式 VPN）**：局域网支持多网卡定向广播自动发现；可选配置私有 EasyTier 加密组网（AES-256-GCM + `no_tun` + `use_smoltcp` + 本地 SOCKS5 网关），在增强模式 VPN 环境下依然毫秒级直连。
-- **Mac 之间的完整连接（5.0 起）**：全程加密（X25519 + AES-256-GCM，密码不在网络上发送），断线自动重连，复制粘贴图片和文件，拖文件进大窗即可发送，远端声音同步播放。Windows 端暂不支持这些功能，连接时会提示未加密。
+- **全平台 v5.0 完整互联（Win ↔ Mac / Win ↔ Win / Mac ↔ Mac）**：全程端到端加密（X25519 + AES-256-GCM + 60 万次 PBKDF2-SHA256 双向 PIN 证明，密码永不明文传输），防降级记忆，断线自动重连，剪贴板文字/图片/文件双向同步，拖放文件进大窗直达对方「下载」，48 kHz Opus 远端声音同步与被控端扬声器防崩溃自动静音，支持 `2560 2K` 与 `原生 4K` 高清画质。
 - **防死机与安全机制**：
   - 每台设备首次运行自动生成独立 8 位安全密码（PIN），可记住对方密码（Windows 用 DPAPI 加密保存，macOS 存在当前账户的偏好设置里），修改密码立即踢掉旧会话。
   - 4 层防双向互控死机保护（互控拦截 + 非阻塞发送队列 + 合成输入回环熔断 + 断连自动释放修饰键/鼠标按键）。
@@ -31,7 +31,10 @@ LanMac-Pro/
 ├── src/
 │   ├── windows/
 │   │   ├── LanMacClient.cs        # Windows 原生 Win32/D3D11/DXVA 监控墙、多独立大屏与嵌入式 EasyTier 管理
-│   │   └── WinHostEngine.cs       # Windows 原生 DXGI 抓屏 + QuickSync/NVENC/AMF H.264 硬件编码被控引擎
+│   │   ├── WinHostEngine.cs       # Windows 原生 DXGI 抓屏 + QuickSync/NVENC/AMF H.264 硬件编码被控引擎
+│   │   ├── SecureLink.cs          # X25519 + AES-256-GCM 加密通道、PBKDF2 双向 PIN 验证与断线重连策略
+│   │   ├── FileExchange.cs        # 剪贴板图片/文件（CF_HDROP/PNG/DIB）双向同步与拖放传文件
+│   │   └── RemoteAudio.cs         # 48 kHz Opus 远端声音编解码、WASAPI Loopback 采集与被控端防崩溃静音
 │   └── macos/
 │       ├── LanDeskMac.swift       # macOS 原生 AppKit/ScreenCaptureKit/VideoToolbox 二合一程序
 │       ├── SecureLink.swift       # 加密握手与数据包保护
@@ -45,7 +48,7 @@ LanMac-Pro/
 ├── assets/
 │   ├── LanMac.ico                 # Windows 4 分辨率高分图标 (256/48/32/16)
 │   └── LanMac.png                 # macOS AppIcon 源文件 (512x512)
-├── licenses/                      # 随安装包附带的 EasyTier 许可说明（LGPL-3.0）
+├── licenses/                      # 随安装包附带的 EasyTier（LGPL-3.0）与 Concentus（BSD-3-Clause）许可说明
 ├── build_windows.ps1              # Windows 一键编译脚本（支持单文件封装 EasyTier 与私有 mesh.conf）
 ├── mesh.example.conf              # 公网加密组网配置模板（复制为 mesh.conf 使用，已被 .gitignore 忽略）
 └── LICENSE
@@ -68,10 +71,10 @@ cp mesh.example.conf mesh.conf
 使用 Windows 自带 .NET Framework 4.x `csc.exe`，在 PowerShell 中执行：
 
 ```powershell
-# 纯局域网 / 外置 mesh.conf 快速构建（约 150 KB 极简版）：
+# 纯局域网 / 外置 mesh.conf 快速构建（约 430 KB，自动内嵌纯 C# Concentus Opus 音频引擎）：
 .\build_windows.ps1
 
-# 完整单文件独立版（自动下载官方 EasyTier v2.6.4 并内嵌进单个 LanMacPro.exe，如本地存在 mesh.conf 也会一并封装）：
+# 完整单文件独立版（自动下载官方 EasyTier v2.6.4 + Concentus 并内嵌进单个 LanMacPro.exe，如本地存在 mesh.conf 也会一并封装）：
 .\build_windows.ps1 -BundleEasyTier
 ```
 生成的可执行文件位于 `dist\LanMacPro.exe`，直接复制到桌面双击即可运行。
@@ -95,7 +98,8 @@ chmod +x src/macos/build_mac_app.command src/macos/start_mac_lan.command
 |---|---|---|
 | 切换全屏 / 退出全屏 | `Ctrl+Alt+F`（监控墙支持 `Esc` / `F11`） | `⌃⌥F` / `⌃⌥Esc` |
 | 将当前大屏缩回监控宫格 | `Ctrl+Alt+G`（或点大屏 `×`） | `⌃⌥G`（或点大屏 `×`） |
-| 切换画质（自动 / 1920 / 1600 / 1280） | `Ctrl+Alt+0` ~ `3` | `⌃⌥0` ~ `3` |
+| 切换画质（自动 / 1920 / 1600 / 1280 / 2K / 原生） | `Ctrl+Alt+0` ~ `3` / `5` / `6` | `⌃⌥0` ~ `3` / `5` / `6` |
+| 开关远端声音 / 静音对方扬声器 | `Ctrl+Alt+S` / `Ctrl+Alt+U` | 菜单栏「声音」 |
 | 切换远端下一块物理显示器 | `Ctrl+Alt+M` | `⌃⌥M` |
 | 切换远端虚拟桌面（上/下） | `Ctrl+Alt+[` / `Ctrl+Alt+]` | `⌃⌥[` / `⌃⌥]` |
 | 切换远端输入法 | `Ctrl+Alt+Space` | `⌃⌥Space` |
@@ -109,3 +113,5 @@ chmod +x src/macos/build_mac_app.command src/macos/start_mac_lan.command
 LanMac Pro 自己的代码使用 MIT License，见 [LICENSE](LICENSE)。
 
 安装包内置 [EasyTier](https://github.com/EasyTier/EasyTier) v2.6.4 的官方程序，未经修改，作为独立程序运行。它按 [LGPL-3.0](licenses/LGPL-3.0.txt) 发布，版权归其作者所有。许可说明和源代码地址见 [licenses/EasyTier.txt](licenses/EasyTier.txt)，在 macOS 的菜单「LanMac Pro → 开源许可…」里也能打开。
+
+Windows 端另可选内置纯 C# Opus 编解码库 [Concentus](https://github.com/lostromb/concentus)（BSD-3-Clause / Opus License，见 [licenses/Concentus.txt](licenses/Concentus.txt)），完全内存加载、无额外 DLL 释放。

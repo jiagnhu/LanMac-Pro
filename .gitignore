@@ -6,8 +6,10 @@ wan_secret.txt
 # Build outputs & bundled third-party binaries
 dist/
 build/
+deps/
 easytier/
 easytier_bundle.gz
+concentus_bundle.gz
 *.exe
 *.dll
 *.sys

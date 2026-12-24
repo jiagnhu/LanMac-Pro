@@ -15,32 +15,44 @@ internal static class WinHostEngine
     private const int TcpPort = 38900;
     private const int UdpDiscoveryPort = 38901;
 
-    private const byte PKT_HELLO_REQ    = 0x01;
-    private const byte PKT_HELLO_OK     = 0x02;
-    private const byte PKT_HELLO_ERR    = 0x03;
-    private const byte PKT_H264_AU      = 0x10;
-    private const byte PKT_FRAME_ACK    = 0x11;
-    private const byte PKT_STREAM_INFO  = 0x12;
-    private const byte PKT_MOUSE_MOVE   = 0x20;
-    private const byte PKT_MOUSE_BTN    = 0x21;
-    private const byte PKT_MOUSE_WHEEL  = 0x22;
-    private const byte PKT_KEY_EVENT    = 0x23;
-    private const byte PKT_REQ_KEYFRAME = 0x24;
-    private const byte PKT_SET_CONFIG   = 0x25;
-    private const byte PKT_CLIP_TEXT    = 0x30;
-    private const byte PKT_PING         = 0x40;
-    private const byte PKT_PONG         = 0x41;
+    private const byte PKT_HELLO_REQ      = LanProto.PKT_HELLO_REQ;
+    private const byte PKT_HELLO_OK       = LanProto.PKT_HELLO_OK;
+    private const byte PKT_HELLO_ERR      = LanProto.PKT_HELLO_ERR;
+    private const byte PKT_KEY_REQ        = LanProto.PKT_KEY_REQ;
+    private const byte PKT_HOST_PROOF     = LanProto.PKT_HOST_PROOF;
+    private const byte PKT_H264_AU        = LanProto.PKT_H264_AU;
+    private const byte PKT_FRAME_ACK      = LanProto.PKT_FRAME_ACK;
+    private const byte PKT_STREAM_INFO    = LanProto.PKT_STREAM_INFO;
+    private const byte PKT_CONTROL_STATUS = LanProto.PKT_CONTROL_STATUS;
+    private const byte PKT_VIDEO_METRICS  = LanProto.PKT_VIDEO_METRICS;
+    private const byte PKT_MOUSE_MOVE     = LanProto.PKT_MOUSE_MOVE;
+    private const byte PKT_MOUSE_BTN      = LanProto.PKT_MOUSE_BTN;
+    private const byte PKT_MOUSE_WHEEL    = LanProto.PKT_MOUSE_WHEEL;
+    private const byte PKT_KEY_EVENT      = LanProto.PKT_KEY_EVENT;
+    private const byte PKT_REQ_KEYFRAME   = LanProto.PKT_REQ_KEYFRAME;
+    private const byte PKT_SET_CONFIG     = LanProto.PKT_SET_CONFIG;
+    private const byte PKT_CLIP_TEXT      = LanProto.PKT_CLIP_TEXT;
+    private const byte PKT_FILE           = LanProto.PKT_FILE;
+    private const byte PKT_AUDIO          = LanProto.PKT_AUDIO;
+    private const byte PKT_DROP           = LanProto.PKT_DROP;
+    private const byte PKT_PING           = LanProto.PKT_PING;
+    private const byte PKT_PONG           = LanProto.PKT_PONG;
+    private const byte PKT_BYE            = LanProto.PKT_BYE;
 
     private static readonly object _lock = new object();
     private static volatile bool _enabled = false;
     private static volatile bool _beingControlled = false;
+    private static volatile bool _encryptedSession = false;
     private static string _controllerAddr = "";
     private static string _pin = "";
     private static string _hostName = Environment.MachineName;
+    private static readonly string _hostId = Guid.NewGuid().ToString("N").Substring(0, 16);
     private static TcpListener _listener;
     private static UdpClient _udp;
     private static WinClientSession _activeSession;
     private static WinClientSession _lastStoppingSession;
+    private static byte[] _activeViewer = null;
+    private static uint _activeAttempt = 0;
 
     // Magic dwExtraInfo marker for all SendInput calls so our own Controller ignores synthetic echo!
     public static readonly IntPtr INJECTED_EXTRA_INFO = new IntPtr(0x4C414E4D);
@@ -49,6 +61,7 @@ internal static class WinHostEngine
     public static Func<string> CheckCanAcceptInbound;
     public static bool IsEnabled { get { return _enabled; } }
     public static bool IsBeingControlled { get { return _beingControlled; } }
+    public static bool IsEncryptedSession { get { return _encryptedSession; } }
     public static string ControllerAddr { get { return _controllerAddr; } }
     public static string CurrentPin { get { return _pin; } }
 
@@ -106,7 +119,7 @@ internal static class WinHostEngine
         }
     }
 
-    public static void Stop()
+    public static void Stop(byte byeReason = 1)
     {
         WinClientSession sess;
         lock (_lock)
@@ -114,13 +127,17 @@ internal static class WinHostEngine
             _enabled = false;
             sess = _activeSession;
             _activeSession = null;
+            _activeViewer = null;
+            _activeAttempt = 0;
+            _encryptedSession = false;
             if (sess != null) _lastStoppingSession = sess;
             try { if (_listener != null) _listener.Stop(); } catch { }
             _listener = null;
             try { if (_udp != null) _udp.Close(); } catch { }
             _udp = null;
         }
-        if (sess != null) sess.Stop();
+        if (sess != null) sess.End(byeReason);
+        WinHostSpeaker.RestoreAll();
         SetControlledState(false, "");
     }
 
@@ -132,9 +149,12 @@ internal static class WinHostEngine
         {
             sess = _activeSession;
             _activeSession = null;
+            _activeViewer = null;
+            _activeAttempt = 0;
+            _encryptedSession = false;
             if (sess != null) _lastStoppingSession = sess;
         }
-        if (sess != null) sess.Stop();
+        if (sess != null) sess.End(1);
         SetControlledState(false, "");
     }
 
@@ -143,6 +163,7 @@ internal static class WinHostEngine
         bool changed = (_beingControlled != active) || (_controllerAddr != addr);
         _beingControlled = active;
         _controllerAddr = addr ?? "";
+        if (!active) _encryptedSession = false;
         if (changed)
         {
             Action<bool, string> cb = OnBeingControlledChanged;
@@ -158,7 +179,8 @@ internal static class WinHostEngine
             udp.Client.SetSocketOption(SocketOptionLevel.Socket, SocketOptionName.ReuseAddress, true);
             udp.Client.Bind(new IPEndPoint(IPAddress.Any, UdpDiscoveryPort));
             lock (_lock) { _udp = udp; }
-            byte[] reply = Encoding.UTF8.GetBytes("LANMAC_HOST|[Win] " + _hostName + "|" + TcpPort);
+            string safeName = (_hostName ?? "Windows").Replace('|', ' ');
+            byte[] reply = Encoding.UTF8.GetBytes("LANMAC_HOST|[Win] " + safeName + "|" + TcpPort + "|" + _hostId);
             while (_enabled)
             {
                 IPEndPoint remote = new IPEndPoint(IPAddress.Any, 0);
@@ -168,6 +190,30 @@ internal static class WinHostEngine
             }
         }
         catch { }
+    }
+
+    // Send a rejection reason before closing so an encrypted viewer sees Refused instead of Unsupported.
+    private static void TurnAway(Socket sock, string reason)
+    {
+        try
+        {
+            if (!LanProto.SendAll(sock, LanProto.BuildPacket(PKT_HELLO_ERR, Encoding.UTF8.GetBytes(reason ?? "")))) return;
+            sock.Shutdown(SocketShutdown.Send);
+            double deadline = LanProto.SteadyTime() + 1.0;
+            byte[] drain = new byte[64];
+            for (int i = 0; i < 16; i++)
+            {
+                if (!LanProto.RecvExact(sock, drain, 0, 1, deadline)) return;
+            }
+        }
+        catch { }
+    }
+
+    private static bool BytesEqual(byte[] a, byte[] b)
+    {
+        if (a == null || b == null || a.Length != b.Length) return false;
+        for (int i = 0; i < a.Length; i++) if (a[i] != b[i]) return false;
+        return true;
     }
 
     private static void AcceptLoop()
@@ -201,7 +247,7 @@ internal static class WinHostEngine
         }
 
         int failedAuth = 0;
-        long lockoutUntilTick = 0;
+        double lockoutUntil = 0.0;
         // Standby Anti-Sleep (per-thread): allow screen to turn off for low power, keep system/network awake 24/7!
         try { SetThreadExecutionState(0x80000000u | 0x00000001u); } catch { }
 
@@ -210,6 +256,7 @@ internal static class WinHostEngine
         while (_enabled)
         {
             TcpClient tcp = null;
+            PacketChannel channel = null;
             try
             {
                 tcp = listener.AcceptTcpClient();
@@ -218,46 +265,100 @@ internal static class WinHostEngine
                 tcp.NoDelay = true;
                 tcp.SendBufferSize = 512 * 1024;
                 tcp.ReceiveBufferSize = 256 * 1024;
-                try { tcp.Client.SetSocketOption(SocketOptionLevel.Socket, SocketOptionName.KeepAlive, true); } catch { }
+                Socket sock = tcp.Client;
+                sock.ReceiveTimeout = 10000;
+                sock.SendTimeout = 5000;
+                try { sock.SetSocketOption(SocketOptionLevel.Socket, SocketOptionName.KeepAlive, true); } catch { }
 
-                NetworkStream ns = tcp.GetStream();
-                ns.ReadTimeout = 5000;
-                ns.WriteTimeout = 5000;
-
-                long nowTick = Stopwatch.GetTimestamp();
-                if (nowTick < lockoutUntilTick)
+                double nowSec = LanProto.SteadyTime();
+                if (nowSec < lockoutUntil)
                 {
-                    int remain = (int)Math.Ceiling((lockoutUntilTick - nowTick) / (double)Stopwatch.Frequency);
-                    WritePacketSync(ns, PKT_HELLO_ERR, Encoding.UTF8.GetBytes("密码错误次数过多，请 " + remain + " 秒后再试"));
+                    int remain = (int)Math.Ceiling(lockoutUntil - nowSec);
+                    TurnAway(sock, "密码错误次数过多，请 " + remain + " 秒后再试");
                     tcp.Close();
                     continue;
                 }
 
+                double deadline = nowSec + 10.0;
+                string pin = _pin;
                 byte pktType;
                 byte[] payload;
-                if (!ReadPacketSync(ns, out pktType, out payload) || pktType != PKT_HELLO_REQ || payload.Length < 6)
+                if (!LanProto.ReadPacket(sock, out pktType, out payload, 1024, deadline))
                 {
+                    tcp.Close();
+                    continue;
+                }
+
+                LinkKeys keys = null;
+                if (pktType == PKT_KEY_REQ)
+                {
+                    if (!SecureHandshake.AcceptEncryption(sock, payload, out channel, out keys))
+                    {
+                        tcp.Close();
+                        continue;
+                    }
+                    if (!channel.Read(out pktType, out payload, 1024, deadline))
+                    {
+                        channel.Dispose();
+                        tcp.Close();
+                        continue;
+                    }
+                }
+                else
+                {
+                    channel = new PacketChannel(sock, null);
+                }
+
+                if (pktType != PKT_HELLO_REQ || payload == null || payload.Length < 6)
+                {
+                    channel.Dispose();
                     tcp.Close();
                     continue;
                 }
 
                 int pinLen = payload[0];
-                if (payload.Length < 1 + pinLen + 5) { tcp.Close(); continue; }
-                string clientPin = Encoding.UTF8.GetString(payload, 1, pinLen);
-                if (clientPin != _pin)
+                if (payload.Length < 1 + pinLen + 5) { channel.Dispose(); tcp.Close(); continue; }
+                byte[] secret = new byte[pinLen];
+                if (pinLen > 0) Buffer.BlockCopy(payload, 1, secret, 0, pinLen);
+
+                LinkProofs proofs = (keys != null) ? keys.Proofs(pin) : null;
+                bool right = (proofs != null)
+                    ? proofs.Accepts(secret)
+                    : (Encoding.UTF8.GetString(secret) == pin);
+
+                nowSec = LanProto.SteadyTime();
+                if (nowSec < lockoutUntil)
+                {
+                    int remain = (int)Math.Ceiling(lockoutUntil - nowSec);
+                    channel.Send(PKT_HELLO_ERR, Encoding.UTF8.GetBytes("密码错误次数过多，请 " + remain + " 秒后再试"));
+                    channel.Dispose();
+                    tcp.Close();
+                    continue;
+                }
+
+                if (!right)
                 {
                     failedAuth++;
-                    Thread.Sleep(300);
                     if (failedAuth >= 5)
                     {
-                        lockoutUntilTick = Stopwatch.GetTimestamp() + Stopwatch.Frequency * 60;
+                        lockoutUntil = LanProto.SteadyTime() + 60.0;
                         failedAuth = 0;
                     }
-                    WritePacketSync(ns, PKT_HELLO_ERR, Encoding.UTF8.GetBytes("密码 (PIN) 不正确"));
+                    Thread.Sleep(300);
+                    channel.Send(PKT_HELLO_ERR, Encoding.UTF8.GetBytes("密码 (PIN) 不正确"));
+                    channel.Dispose();
                     tcp.Close();
                     continue;
                 }
                 failedAuth = 0;
+
+                // Prove knowledge of PIN back to the viewer before any refusal or session setup (matches macOS v5.0)
+                if (proofs != null && !channel.Send(PKT_HOST_PROOF, proofs.Own))
+                {
+                    channel.Dispose();
+                    tcp.Close();
+                    continue;
+                }
 
                 // Layer 1 Anti-Deadlock Guard: reject reverse/mutual control while THIS machine is actively controlling others!
                 Func<string> checkCb = CheckCanAcceptInbound;
@@ -266,46 +367,82 @@ internal static class WinHostEngine
                     string blockReason = checkCb();
                     if (!string.IsNullOrEmpty(blockReason))
                     {
-                        WritePacketSync(ns, PKT_HELLO_ERR, Encoding.UTF8.GetBytes(blockReason));
+                        channel.Send(PKT_HELLO_ERR, Encoding.UTF8.GetBytes(blockReason));
+                        channel.Dispose();
                         tcp.Close();
                         continue;
                     }
                 }
 
+                int off = 1 + pinLen;
+                int rem = payload.Length - off;
+                byte[] viewerId = null;
+                uint attemptNum = 0;
+                bool isAutoReconnect = false;
+                if (rem >= 20)
+                {
+                    isAutoReconnect = (payload[off + 7] & 1) == 1;
+                    viewerId = new byte[8];
+                    Buffer.BlockCopy(payload, off + 8, viewerId, 0, 8);
+                    attemptNum = ((uint)payload[off + 16] << 24) | ((uint)payload[off + 17] << 16) | ((uint)payload[off + 18] << 8) | payload[off + 19];
+                }
+
                 WinClientSession prev, stopping;
+                bool staleAttempt = false;
+                bool taken = false;
                 lock (_lock)
                 {
-                    prev = _activeSession; _activeSession = null;
-                    stopping = _lastStoppingSession; _lastStoppingSession = null;
+                    prev = _activeSession;
+                    stopping = _lastStoppingSession;
+                    if (prev != null && viewerId != null && BytesEqual(viewerId, _activeViewer) && attemptNum <= _activeAttempt)
+                    {
+                        staleAttempt = true;
+                    }
+                    else
+                    {
+                        taken = prev != null && isAutoReconnect && (viewerId == null || !BytesEqual(viewerId, _activeViewer));
+                        if (!taken) { _activeSession = null; _lastStoppingSession = null; }
+                    }
                 }
-                if (prev != null) { prev.Stop(); prev.WaitCaptureStopped(600); }
+                if (staleAttempt) { channel.Dispose(); tcp.Close(); continue; }
+                if (taken)
+                {
+                    channel.Send(PKT_HELLO_ERR, Encoding.UTF8.GetBytes(LanProto.HostTakenReason));
+                    channel.Dispose();
+                    tcp.Close();
+                    continue;
+                }
+                if (prev != null) { prev.End(1); prev.WaitCaptureStopped(600); }
                 else if (stopping != null) { stopping.WaitCaptureStopped(600); }
 
-                ns.ReadTimeout = 12000;
-                int off = 1 + pinLen;
+                sock.ReceiveTimeout = 12000;
                 int reqW = (payload[off] << 8) | payload[off + 1];
                 int reqFps = Math.Max(5, Math.Min(60, (int)payload[off + 4]));
                 int reqBpsKbps = 8000;
-                if (payload.Length >= off + 7)
+                if (rem >= 7)
                 {
                     int kb = (payload[off + 5] << 8) | payload[off + 6];
                     if (kb >= 150 && kb <= 16000) reqBpsKbps = kb;
                 }
                 bool isWan = reqBpsKbps <= 4500;
+                bool isFast = reqBpsKbps >= 16000;
                 if (isWan) { try { tcp.SendBufferSize = 64 * 1024; } catch { } }
 
                 byte initialTier = (reqW > 0 && reqW <= 640) ? (byte)4
                     : ((reqW > 0 && reqW <= 1280) ? (byte)3
-                    : ((reqW > 0 && reqW <= 1600) ? (byte)2 : (byte)1));
+                    : ((reqW > 0 && reqW <= 1600) ? (byte)2 : (isFast ? (byte)5 : (byte)1)));
                 int baseFps = (initialTier == 4) ? 60 : reqFps;
 
                 List<MonitorDesc> mons = EnumerateMonitors();
                 if (mons.Count == 0)
                 {
-                    WritePacketSync(ns, PKT_HELLO_ERR, Encoding.UTF8.GetBytes("未检测到可用显示器"));
+                    channel.Send(PKT_HELLO_ERR, Encoding.UTF8.GetBytes("未检测到可用显示器"));
+                    channel.Dispose();
                     tcp.Close();
                     continue;
                 }
+
+                if (!_enabled || _pin != pin) { channel.Dispose(); tcp.Close(); continue; }
 
                 MonitorDesc m0 = mons[0];
                 int outW, outH;
@@ -318,26 +455,34 @@ internal static class WinHostEngine
                 WriteUInt16BE(okP, 4, (ushort)m0.Width);
                 WriteUInt16BE(okP, 6, (ushort)m0.Height);
                 Buffer.BlockCopy(nameBytes, 0, okP, 8, nameBytes.Length);
-                if (!WritePacketSync(ns, PKT_HELLO_OK, okP)) { tcp.Close(); continue; }
+                if (!channel.Send(PKT_HELLO_OK, okP)) { channel.Dispose(); tcp.Close(); continue; }
 
                 string remoteIp = "";
-                try { remoteIp = ((IPEndPoint)tcp.Client.RemoteEndPoint).Address.ToString(); } catch { }
+                try { remoteIp = ((IPEndPoint)sock.RemoteEndPoint).Address.ToString(); } catch { }
 
-                WinClientSession sess = new WinClientSession(tcp, ns, mons, outW, outH, baseFps, isWan, initialTier);
-                lock (_lock) { _activeSession = sess; }
+                WinClientSession sess = new WinClientSession(tcp, channel, mons, outW, outH, baseFps, isWan, isFast, initialTier);
+                lock (_lock)
+                {
+                    _activeSession = sess;
+                    _activeViewer = viewerId;
+                    _activeAttempt = attemptNum;
+                    _encryptedSession = channel.IsEncrypted;
+                }
+                channel = null; // Ownership transferred to sess
                 SetControlledState(true, remoteIp);
                 sess.StartAsync(() =>
                 {
                     bool cleared = false;
                     lock (_lock)
                     {
-                        if (_activeSession == sess) { _activeSession = null; cleared = true; }
+                        if (_activeSession == sess) { _activeSession = null; _activeViewer = null; _activeAttempt = 0; _encryptedSession = false; cleared = true; }
                     }
                     if (cleared) SetControlledState(false, "");
                 });
             }
             catch
             {
+                try { if (channel != null) channel.Dispose(); } catch { }
                 try { if (tcp != null) tcp.Close(); } catch { }
                 if (!_enabled) break;
             }
@@ -400,6 +545,8 @@ internal static class WinHostEngine
             case 2: targetW = 1600; maxH = 1200; minW = 640; minH = 480; break;
             case 3: targetW = 1280; maxH = 960;  minW = 640; minH = 480; break;
             case 4: targetW = 480;  maxH = 360;  minW = 320; minH = 200; break;
+            case 5: targetW = Math.Min(2560, Math.Max(1920, srcW)); maxH = 1920; minW = 640; minH = 480; break;
+            case 6: targetW = Math.Min(3840, Math.Max(1920, srcW)); maxH = 2304; minW = 640; minH = 480; break;
             default: targetW = 1920; maxH = 1440; minW = 640; minH = 480; break;
         }
         int capW = tier == 4 ? targetW : Math.Min(targetW, Math.Max(minW, srcW));
@@ -413,11 +560,17 @@ internal static class WinHostEngine
 
     private static int TierFps(byte tier, int baseFps) { return tier == 4 ? 5 : Math.Max(30, Math.Min(60, baseFps)); }
 
-    private static int TierBitrate(byte tier, bool isWan)
+    private static int TierBitrate(byte tier, bool isWan, bool isFast = false)
     {
         if (tier == 4) return 220000;
-        if (isWan) return tier == 2 ? 1800000 : (tier == 3 ? 1100000 : 2600000);
-        return tier == 2 ? 6000000 : (tier == 3 ? 3500000 : 9000000);
+        switch (tier)
+        {
+            case 6: return isFast ? 70000000 : (isWan ? 4400000 : 22000000);
+            case 5: return isFast ? 45000000 : (isWan ? 3600000 : 14000000);
+            case 3: return isFast ? 16000000 : (isWan ? 1100000 : 3500000);
+            case 2: return isFast ? 24000000 : (isWan ? 1800000 : 6000000);
+            default: return isFast ? 30000000 : (isWan ? 2600000 : 9000000);
+        }
     }
 
     private static void InjectMouse(MonitorDesc mon, ushort nx, ushort ny, uint extraFlags, int mouseData)
@@ -1023,50 +1176,138 @@ internal static class WinHostEngine
     #region Active Remote Host Session
     private sealed class WinClientSession
     {
+        private struct OutPacket { public byte Type; public byte[] Payload; public byte Kind; } // Kind: 0=ctrl, 1=video, 2=audio
+
         private readonly TcpClient _tcp;
-        private readonly NetworkStream _ns;
+        private readonly PacketChannel _channel;
         private readonly object _stateLock = new object();
         private readonly object _qLock = new object();
-        private readonly Queue<Tuple<byte[], bool>> _sendQ = new Queue<Tuple<byte[], bool>>();
+        private readonly Queue<OutPacket> _sendQ = new Queue<OutPacket>();
 
         private List<MonitorDesc> _monitors;
         private int _curMonIdx = 0, _streamW, _streamH, _maxBitrate, _curBitrate;
         private readonly int _baseFps;
         private readonly bool _isWan;
+        private readonly bool _isFast;
         private byte _qualityMode, _activeTier;
-        private volatile bool _alive = true, _videoPaused = false, _reconfigNeeded = false, _refreshMonitors = false;
+        private volatile bool _alive = true, _ending = false, _videoPaused = false, _reconfigNeeded = false, _refreshMonitors = false, _reportMetrics = false;
         private volatile int _targetMonIdx = 0;
         private volatile byte _targetTier = 1;
 
         private uint _sentFrames = 0, _ackedFrames = 0, _maxInFlightInSec = 0;
+        private ushort _receivedClicks = 0;
         private bool _clientSupportsAck = false;
         private long _lastFrameSentTick = 0, _lastSwitchTick = 0;
-        private int _pendingVideoFrames = 0, _congestedStreak = 0, _clearStreak = 0, _droppedInSec = 0, _sentInSec = 0, _autoCongestSecs = 0, _autoClearSecs = 0;
+        private int _pendingVideoFrames = 0, _pendingAudio = 0, _congestedStreak = 0, _clearStreak = 0, _droppedInSec = 0, _sentInSec = 0, _autoCongestSecs = 0, _autoClearSecs = 0;
         private string _lastClipText = "";
         private uint _lastClipSeq = 0;
         private H264Encoder _encoder;
+        private FileExchange _copies, _drops;
+        private WinHostAudioCapture _audioCapture;
         private Action _onDone;
         private readonly ManualResetEvent _capDone = new ManualResetEvent(false);
         private Thread _capThread;
 
-        public WinClientSession(TcpClient tcp, NetworkStream ns, List<MonitorDesc> mons, int outW, int outH, int baseFps, bool isWan, byte initialTier)
+        public WinClientSession(TcpClient tcp, PacketChannel channel, List<MonitorDesc> mons, int outW, int outH, int baseFps, bool isWan, bool isFast, byte initialTier)
         {
-            _tcp = tcp; _ns = ns; _monitors = mons; _streamW = outW; _streamH = outH;
-            _baseFps = baseFps; _isWan = isWan; _activeTier = initialTier; _targetTier = initialTier;
+            _tcp = tcp; _channel = channel; _monitors = mons; _streamW = outW; _streamH = outH;
+            _baseFps = baseFps; _isWan = isWan; _isFast = isFast; _activeTier = initialTier; _targetTier = initialTier;
             _qualityMode = (initialTier == 4) ? (byte)4 : (byte)0;
-            _maxBitrate = TierBitrate(initialTier, isWan); _curBitrate = _maxBitrate;
+            _maxBitrate = TierBitrate(initialTier, isWan, isFast); _curBitrate = _maxBitrate;
             _lastClipSeq = GetClipboardSequenceNumber();
         }
 
         public void StartAsync(Action onDone)
         {
             _onDone = onDone;
+            if (_channel.IsEncrypted)
+            {
+                _copies = CreateExchange(PKT_FILE);
+                _drops = CreateExchange(PKT_DROP);
+            }
             WakeDisplayNudge();
             new Thread(SendLoop) { IsBackground = true, Name = "WinHostSend" }.Start();
             _capThread = new Thread(CaptureAndEncodeLoop) { IsBackground = true, Name = "WinHostCap" };
             _capThread.Start();
             new Thread(ClipboardAndAutoLoop) { IsBackground = true, Name = "WinHostAux" }.Start();
             new Thread(ReceiveLoop) { IsBackground = true, Name = "WinHostRecv" }.Start();
+            ReportControlStatus();
+        }
+
+        private FileExchange CreateExchange(byte pktType)
+        {
+            return new FileExchange(
+                slow: _isWan,
+                send: data => EnqueuePacket(pktType, data, 0),
+                deliver: (purpose, paths) =>
+                {
+                    if (!_alive) throw new TransferException("连接已断开。");
+                    if (purpose == "drop")
+                    {
+                        WinClipboardFiles.MoveToDownloads(paths);
+                        return "已存到对方的「下载」";
+                    }
+                    uint seq = WinClipboardFiles.WriteFilesOrImage(IntPtr.Zero, purpose, paths);
+                    lock (_stateLock) { _lastClipSeq = seq; _lastClipText = ""; }
+                    return "已放入对方的剪贴板";
+                },
+                status: _ => { },
+                accepts: purpose => (purpose == "drop") == (pktType == PKT_DROP)
+            );
+        }
+
+        private void SetAudio(byte mode)
+        {
+            if (!_channel.IsEncrypted || mode < 1 || mode > 2)
+            {
+                WinHostAudioCapture old;
+                lock (_stateLock) { old = _audioCapture; _audioCapture = null; }
+                if (old != null) old.Stop();
+                WinHostSpeaker.RestoreFor(this);
+                return;
+            }
+            lock (_stateLock)
+            {
+                if (_alive && _audioCapture == null)
+                {
+                    _audioCapture = new WinHostAudioCapture(_isWan, pkt => SendAudioPacket(pkt));
+                }
+            }
+            if (mode == 1) WinHostSpeaker.MuteFor(this);
+            else WinHostSpeaker.RestoreFor(this);
+            if (!_alive) WinHostSpeaker.RestoreFor(this);
+        }
+
+        private void SendAudioPacket(byte[] pkt)
+        {
+            if (!_alive || _ending || pkt == null || pkt.Length == 0) return;
+            lock (_qLock)
+            {
+                if (_pendingAudio >= 10) return; // Drop stale audio if socket is congested
+                _pendingAudio++;
+                _sendQ.Enqueue(new OutPacket { Type = PKT_AUDIO, Payload = pkt, Kind = 2 });
+                Monitor.Pulse(_qLock);
+            }
+        }
+
+        private void ReportControlStatus()
+        {
+            bool isMain; ushort clicks;
+            lock (_stateLock)
+            {
+                isMain = (_curMonIdx >= 0 && _curMonIdx < _monitors.Count) ? _monitors[_curMonIdx].IsPrimary : true;
+                clicks = _receivedClicks;
+            }
+            var st = new HostControlStatus
+            {
+                CanPost = true,
+                Accessibility = true,
+                Virtual = false,
+                Main = isMain,
+                Clicks = clicks,
+                Sharp = true
+            };
+            EnqueuePacket(PKT_CONTROL_STATUS, st.ToPayload(), 0);
         }
 
         public void WaitCaptureStopped(int timeoutMs)
@@ -1077,10 +1318,39 @@ internal static class WinHostEngine
             }
         }
 
+        // Politely send PKT_BYE (1=replaced/stopped, 2=restarting) so v5.0 viewers know whether to auto-reconnect!
+        public void End(byte reason)
+        {
+            if (!_alive) return;
+            _ending = true;
+            try
+            {
+                _channel.Send(PKT_BYE, new byte[] { reason });
+                _tcp.Client.Shutdown(SocketShutdown.Send);
+                double limit = LanProto.SteadyTime() + 0.3;
+                while (_alive && LanProto.SteadyTime() < limit) Thread.Sleep(5);
+            }
+            catch { }
+            Stop();
+        }
+
         public void Stop()
         {
             if (!_alive) return;
             _alive = false;
+            WinHostAudioCapture audio;
+            FileExchange cpy, drp;
+            lock (_stateLock)
+            {
+                audio = _audioCapture; _audioCapture = null;
+                cpy = _copies; _copies = null;
+                drp = _drops; _drops = null;
+            }
+            if (audio != null) audio.Stop();
+            WinHostSpeaker.RestoreFor(this);
+            if (cpy != null) cpy.Close();
+            if (drp != null) drp.Close();
+
             // Safety: release any modifiers/mouse buttons held if controller drops mid-drag or mid-shortcut!
             try
             {
@@ -1092,20 +1362,20 @@ internal static class WinHostEngine
                 SendInput(1, ref mu, Marshal.SizeOf(typeof(INPUT)));
             }
             catch { }
-            lock (_qLock) { Monitor.PulseAll(_qLock); }
-            try { _ns.Close(); } catch { }
+            lock (_qLock) { _sendQ.Clear(); Monitor.PulseAll(_qLock); }
+            try { _tcp.Client.Shutdown(SocketShutdown.Both); } catch { }
             try { _tcp.Close(); } catch { }
+            try { _channel.Dispose(); } catch { }
             Action cb = _onDone; if (cb != null) cb();
         }
 
-        private void EnqueuePacket(byte type, byte[] payload, bool isVideo)
+        private void EnqueuePacket(byte type, byte[] payload, byte kind)
         {
-            if (!_alive) return;
-            byte[] pkt = BuildPacket(type, payload);
+            if (!_alive || _ending) return;
             lock (_qLock)
             {
-                if (isVideo) { _pendingVideoFrames++; _sentFrames++; _sentInSec++; _lastFrameSentTick = Stopwatch.GetTimestamp(); }
-                _sendQ.Enqueue(Tuple.Create(pkt, isVideo));
+                if (kind == 1) { _pendingVideoFrames++; _sentFrames++; _sentInSec++; _lastFrameSentTick = Stopwatch.GetTimestamp(); }
+                _sendQ.Enqueue(new OutPacket { Type = type, Payload = payload, Kind = kind });
                 Monitor.Pulse(_qLock);
             }
         }
@@ -1114,17 +1384,26 @@ internal static class WinHostEngine
         {
             while (_alive)
             {
-                Tuple<byte[], bool> item = null;
+                OutPacket item;
+                bool hasItem = false;
                 lock (_qLock)
                 {
                     while (_alive && _sendQ.Count == 0) Monitor.Wait(_qLock, 100);
                     if (!_alive) break;
-                    if (_sendQ.Count > 0) item = _sendQ.Dequeue();
+                    if (_sendQ.Count > 0) { item = _sendQ.Dequeue(); hasItem = true; }
+                    else item = default(OutPacket);
                 }
-                if (item == null) continue;
-                try { _ns.Write(item.Item1, 0, item.Item1.Length); }
+                if (!hasItem || _ending) continue;
+                try
+                {
+                    if (!_channel.Send(item.Type, item.Payload)) { Stop(); break; }
+                }
                 catch { Stop(); break; }
-                finally { if (item.Item2) lock (_qLock) { _pendingVideoFrames--; } }
+                finally
+                {
+                    if (item.Kind == 1) lock (_qLock) { _pendingVideoFrames--; }
+                    else if (item.Kind == 2) lock (_qLock) { _pendingAudio = Math.Max(0, _pendingAudio - 1); }
+                }
             }
         }
 
@@ -1138,7 +1417,7 @@ internal static class WinHostEngine
             byte[] p = new byte[8 + nb.Length];
             p[0] = (byte)idx; p[1] = (byte)snap.Count; WriteUInt16BE(p, 2, (ushort)w); WriteUInt16BE(p, 4, (ushort)h); p[6] = qm; p[7] = at;
             Buffer.BlockCopy(nb, 0, p, 8, nb.Length);
-            EnqueuePacket(PKT_STREAM_INFO, p, false);
+            EnqueuePacket(PKT_STREAM_INFO, p, 0);
         }
 
         private void CaptureAndEncodeLoop()
@@ -1181,11 +1460,11 @@ internal static class WinHostEngine
                         lock (_stateLock)
                         {
                             int mIdx = ((_targetMonIdx % _monitors.Count) + _monitors.Count) % _monitors.Count;
-                            byte tier = Math.Max((byte)1, Math.Min((byte)4, _targetTier));
+                            byte tier = Math.Max((byte)1, Math.Min((byte)6, _targetTier));
                             _curMonIdx = mIdx; _activeTier = tier; curMon = _monitors[mIdx];
                             ComputeStreamSize(curMon.Width, curMon.Height, tier, out _streamW, out _streamH);
                             activeFps = TierFps(tier, _baseFps);
-                            _maxBitrate = TierBitrate(tier, _isWan); _curBitrate = _maxBitrate;
+                            _maxBitrate = TierBitrate(tier, _isWan, _isFast); _curBitrate = _maxBitrate;
                             _congestedStreak = 0; _clearStreak = 0; _autoCongestSecs = 0; _autoClearSecs = 0;
                             _droppedInSec = 0; _sentInSec = 0; _maxInFlightInSec = 0; _lastSwitchTick = Stopwatch.GetTimestamp();
                         }
@@ -1216,6 +1495,7 @@ internal static class WinHostEngine
                         _encoder = new H264Encoder();
                         if (!_encoder.Init(pD3dDev, pD3dCtx, pDxgiMgr, activeMonW, activeMonH, _streamW, _streamH, activeFps, _curBitrate, OnEncodedAU)) { Stop(); break; }
                         SendStreamInfo();
+                        ReportControlStatus();
                         _encoder.RequestKeyframe();
                     }
 
@@ -1454,7 +1734,7 @@ internal static class WinHostEngine
             byte[] payload = new byte[1 + annexB.Length];
             payload[0] = (byte)(isKey ? 1 : 0);
             Buffer.BlockCopy(annexB, 0, payload, 1, annexB.Length);
-            EnqueuePacket(PKT_H264_AU, payload, true);
+            EnqueuePacket(PKT_H264_AU, payload, 1);
         }
 
         private void ClipboardAndAutoLoop()
@@ -1467,14 +1747,30 @@ internal static class WinHostEngine
                 try
                 {
                     uint seq = GetClipboardSequenceNumber();
-                    if (seq != _lastClipSeq)
+                    bool seqChanged;
+                    lock (_stateLock)
                     {
-                        _lastClipSeq = seq;
-                        string txt = GetWindowsClipboardText();
-                        if (!string.IsNullOrEmpty(txt) && txt != _lastClipText && txt.Length <= 131072)
+                        seqChanged = (seq != _lastClipSeq);
+                        if (seqChanged) _lastClipSeq = seq;
+                    }
+                    if (seqChanged)
+                    {
+                        FileExchange cpy = _copies;
+                        string purpose; Func<string[]> factory;
+                        if (cpy != null && WinClipboardFiles.TryReadFilesOrImage(IntPtr.Zero, out purpose, out factory))
                         {
-                            _lastClipText = txt;
-                            EnqueuePacket(PKT_CLIP_TEXT, Encoding.UTF8.GetBytes(txt), false);
+                            lock (_stateLock) { _lastClipText = ""; }
+                            cpy.Offer(purpose, factory);
+                        }
+                        else if (WinClipboardFiles.HasTextOnly())
+                        {
+                            if (cpy != null) cpy.Withdraw();
+                            string txt = GetWindowsClipboardText();
+                            if (!string.IsNullOrEmpty(txt) && txt != _lastClipText && txt.Length <= 131072)
+                            {
+                                lock (_stateLock) { _lastClipText = txt; }
+                                EnqueuePacket(PKT_CLIP_TEXT, Encoding.UTF8.GetBytes(txt), 0);
+                            }
                         }
                     }
                 }
@@ -1486,8 +1782,21 @@ internal static class WinHostEngine
         private void EvaluateAutoQuality()
         {
             long now = Stopwatch.GetTimestamp();
-            int dropped, sent; uint peak;
-            lock (_qLock) { dropped = _droppedInSec; sent = _sentInSec; peak = _maxInFlightInSec; _droppedInSec = 0; _sentInSec = 0; _maxInFlightInSec = 0; }
+            int dropped, sent; uint peak; int inFlight;
+            lock (_qLock)
+            {
+                dropped = _droppedInSec; sent = _sentInSec; peak = _maxInFlightInSec;
+                inFlight = (int)(_sentFrames - _ackedFrames);
+                _droppedInSec = 0; _sentInSec = 0; _maxInFlightInSec = 0;
+            }
+            if (_reportMetrics && !_videoPaused)
+            {
+                int kbps;
+                lock (_stateLock) { kbps = _curBitrate / 1000; }
+                string json = string.Format(System.Globalization.CultureInfo.InvariantCulture,
+                    "{{\"targetKbps\":{0},\"inFlight\":{1},\"replaced\":{2}}}", kbps, Math.Max(0, inFlight), dropped);
+                EnqueuePacket(PKT_VIDEO_METRICS, Encoding.UTF8.GetBytes(json), 0);
+            }
             lock (_stateLock)
             {
                 if (_qualityMode != 0 || _videoPaused) return;
@@ -1500,7 +1809,7 @@ internal static class WinHostEngine
                 else if (dropped == 0 && peak <= 2 && sent >= 2)
                 {
                     _autoClearSecs++; _autoCongestSecs = 0;
-                    if (_autoClearSecs >= 10 && _activeTier > 1 && since >= 10.0) { _autoClearSecs = 0; _targetTier = (byte)(_activeTier - 1); _reconfigNeeded = true; }
+                    if (_autoClearSecs >= 10 && _activeTier > 1 && _activeTier <= 3 && since >= 10.0) { _autoClearSecs = 0; _targetTier = (byte)(_activeTier - 1); _reconfigNeeded = true; }
                 }
                 else if (dropped == 0) _autoCongestSecs = Math.Max(0, _autoCongestSecs - 1);
             }
@@ -1513,9 +1822,16 @@ internal static class WinHostEngine
                 while (_alive)
                 {
                     byte type; byte[] p;
-                    if (!ReadPacketSync(_ns, out type, out p)) break;
+                    if (!_channel.Read(out type, out p)) break;
+                    if (_ending) continue;
                     switch (type)
                     {
+                        case PKT_FILE:
+                            if (_copies != null && !_copies.Handle(p)) return;
+                            break;
+                        case PKT_DROP:
+                            if (_drops != null && !_drops.Handle(p)) return;
+                            break;
                         case PKT_FRAME_ACK:
                             if (p.Length >= 4) { uint seq = ((uint)p[0] << 24) | ((uint)p[1] << 16) | ((uint)p[2] << 8) | p[3]; lock (_qLock) { _ackedFrames = seq; _clientSupportsAck = true; } }
                             break;
@@ -1525,7 +1841,8 @@ internal static class WinHostEngine
                         case PKT_MOUSE_BTN:
                             if (p.Length >= 6)
                             {
-                                MonitorDesc m; lock (_stateLock) { m = _monitors[_curMonIdx]; }
+                                MonitorDesc m;
+                                lock (_stateLock) { m = _monitors[_curMonIdx]; if (p[1] != 0) _receivedClicks = unchecked((ushort)(_receivedClicks + 1)); }
                                 byte btn = p[0]; bool down = p[1] != 0;
                                 uint fl = btn == 0 ? (down ? 0x0002u : 0x0004u) : (btn == 1 ? (down ? 0x0008u : 0x0010u) : (down ? 0x0020u : 0x0040u));
                                 InjectMouse(m, ReadUInt16BE(p, 2), ReadUInt16BE(p, 4), fl, 0);
@@ -1549,8 +1866,8 @@ internal static class WinHostEngine
                                     bool sw = false;
                                     lock (_stateLock)
                                     {
-                                        _qualityMode = val <= 4 ? val : (byte)0; _videoPaused = false;
-                                        byte des = (val == 0) ? (_activeTier == 4 ? (byte)1 : _activeTier) : Math.Min((byte)4, val);
+                                        _qualityMode = val <= 6 ? val : (byte)0; _videoPaused = false;
+                                        byte des = (val == 0 || val > 6) ? (_isFast ? (byte)5 : (byte)1) : val;
                                         if (des != _activeTier) { _targetTier = des; _reconfigNeeded = true; sw = true; }
                                     }
                                     if (!sw) { SendStreamInfo(); if (_encoder != null) _encoder.RequestKeyframe(); }
@@ -1561,17 +1878,24 @@ internal static class WinHostEngine
                                 else if (action == 0x04) TriggerWindowsVirtualDesktop(val);
                                 else if (action == 0x05) { var nm = EnumerateMonitors(); if (nm.Count > 0) lock (_stateLock) { _monitors = nm; } SendStreamInfo(); }
                                 else if (action == 0x07) TriggerRemoteSystemAction(val);
+                                else if (action == 0x08 && val == 1) ReportControlStatus();
+                                else if (action == 0x09 && val == 1) { _reportMetrics = true; lock (_qLock) { _clientSupportsAck = true; } }
+                                else if (action == 0x0A) SetAudio(val);
                             }
                             break;
                         case PKT_CLIP_TEXT:
                             if (p.Length > 0)
                             {
                                 string txt = Encoding.UTF8.GetString(p);
-                                if (txt != _lastClipText) { _lastClipText = txt; SetWindowsClipboardText(txt); _lastClipSeq = GetClipboardSequenceNumber(); }
+                                if (txt != _lastClipText)
+                                {
+                                    SetWindowsClipboardText(txt);
+                                    lock (_stateLock) { _lastClipText = txt; _lastClipSeq = GetClipboardSequenceNumber(); }
+                                }
                             }
                             break;
                         case PKT_PING:
-                            EnqueuePacket(PKT_PONG, p, false);
+                            EnqueuePacket(PKT_PONG, p, 0);
                             break;
                     }
                 }
@@ -1583,25 +1907,6 @@ internal static class WinHostEngine
     #endregion
 
     #region Helpers & Interop
-    private static byte[] BuildPacket(byte type, byte[] payload)
-    {
-        int len = payload == null ? 0 : payload.Length;
-        byte[] buf = new byte[5 + len];
-        buf[0] = type; buf[1] = (byte)((len >> 24) & 0xFF); buf[2] = (byte)((len >> 16) & 0xFF); buf[3] = (byte)((len >> 8) & 0xFF); buf[4] = (byte)(len & 0xFF);
-        if (len > 0) Buffer.BlockCopy(payload, 0, buf, 5, len);
-        return buf;
-    }
-    private static bool WritePacketSync(Stream s, byte type, byte[] payload) { try { byte[] b = BuildPacket(type, payload); s.Write(b, 0, b.Length); return true; } catch { return false; } }
-    private static bool ReadPacketSync(Stream s, out byte type, out byte[] payload)
-    {
-        type = 0; payload = null; byte[] hdr = new byte[5];
-        if (!ReadExact(s, hdr, 5)) return false;
-        type = hdr[0]; int len = (hdr[1] << 24) | (hdr[2] << 16) | (hdr[3] << 8) | hdr[4];
-        if (len < 0 || len > 4 * 1024 * 1024) return false;
-        payload = new byte[len];
-        return len == 0 || ReadExact(s, payload, len);
-    }
-    private static bool ReadExact(Stream s, byte[] buf, int count) { int g = 0; while (g < count) { int n = s.Read(buf, g, count - g); if (n <= 0) return false; g += n; } return true; }
     private static bool OpenClipboardRetry() { for (int i = 0; i < 6; i++) { if (OpenClipboard(IntPtr.Zero)) return true; Thread.Sleep(10); } return false; }
     private static string GetWindowsClipboardText()
     {

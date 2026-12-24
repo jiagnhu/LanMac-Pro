@@ -28,22 +28,29 @@ internal static class Program
     private const int DiscoveryPort = 38901;
     private const int MaxTiles = 9;
 
-    // Wire protocol packet types (must match LanMacHost.swift)
-    private const byte PKT_HELLO_REQ    = 0x01;
-    private const byte PKT_HELLO_OK     = 0x02;
-    private const byte PKT_HELLO_ERR    = 0x03;
-    private const byte PKT_H264_AU      = 0x10;
-    private const byte PKT_FRAME_ACK    = 0x11;
-    private const byte PKT_STREAM_INFO  = 0x12;
-    private const byte PKT_MOUSE_MOVE   = 0x20;
-    private const byte PKT_MOUSE_BTN    = 0x21;
-    private const byte PKT_MOUSE_WHEEL  = 0x22;
-    private const byte PKT_KEY_EVENT    = 0x23;
-    private const byte PKT_REQ_KEYFRAME = 0x24;
-    private const byte PKT_SET_CONFIG   = 0x25;
-    private const byte PKT_CLIP_TEXT    = 0x30;
-    private const byte PKT_PING         = 0x40;
-    private const byte PKT_PONG         = 0x41;
+    // Wire protocol packet types (v5.0.2, aligned with src/macos/*.swift)
+    private const byte PKT_HELLO_REQ      = LanProto.PKT_HELLO_REQ;
+    private const byte PKT_HELLO_OK       = LanProto.PKT_HELLO_OK;
+    private const byte PKT_HELLO_ERR      = LanProto.PKT_HELLO_ERR;
+    private const byte PKT_HOST_PROOF     = LanProto.PKT_HOST_PROOF;
+    private const byte PKT_H264_AU        = LanProto.PKT_H264_AU;
+    private const byte PKT_FRAME_ACK      = LanProto.PKT_FRAME_ACK;
+    private const byte PKT_STREAM_INFO    = LanProto.PKT_STREAM_INFO;
+    private const byte PKT_CONTROL_STATUS = LanProto.PKT_CONTROL_STATUS;
+    private const byte PKT_VIDEO_METRICS  = LanProto.PKT_VIDEO_METRICS;
+    private const byte PKT_MOUSE_MOVE     = LanProto.PKT_MOUSE_MOVE;
+    private const byte PKT_MOUSE_BTN      = LanProto.PKT_MOUSE_BTN;
+    private const byte PKT_MOUSE_WHEEL    = LanProto.PKT_MOUSE_WHEEL;
+    private const byte PKT_KEY_EVENT      = LanProto.PKT_KEY_EVENT;
+    private const byte PKT_REQ_KEYFRAME   = LanProto.PKT_REQ_KEYFRAME;
+    private const byte PKT_SET_CONFIG     = LanProto.PKT_SET_CONFIG;
+    private const byte PKT_CLIP_TEXT      = LanProto.PKT_CLIP_TEXT;
+    private const byte PKT_FILE           = LanProto.PKT_FILE;
+    private const byte PKT_AUDIO          = LanProto.PKT_AUDIO;
+    private const byte PKT_DROP           = LanProto.PKT_DROP;
+    private const byte PKT_PING           = LanProto.PKT_PING;
+    private const byte PKT_PONG           = LanProto.PKT_PONG;
+    private const byte PKT_BYE            = LanProto.PKT_BYE;
 
     // Win32 Messages
     private const uint WM_DESTROY = 0x0002;
@@ -80,6 +87,7 @@ internal static class Program
     private const uint WM_MOUSEHWHEEL = 0x020E;
     private const uint WM_CAPTURECHANGED = 0x0215;
     private const uint WM_POWERBROADCAST = 0x0218;
+    private const uint WM_DROPFILES = 0x0233;
     private const uint WM_CLIPBOARDUPDATE = 0x031D;
 
     private const uint WM_APP_WAN_PEERS    = 0x8020;
@@ -91,6 +99,11 @@ internal static class Program
     private const uint WM_APP_REPROMPT_PIN = 0x8026;
     private const uint WM_APP_EXIT_FS      = 0x8027;
     private const uint WM_APP_DOCK_TILE    = 0x8028;
+    private const uint WM_APP_ASK_PLAIN    = 0x8029;
+    private const uint WM_APP_TRANSFER_UI  = 0x802A;
+    private const uint WM_APP_UPDATE_INFO  = 0x802B;
+    private const uint WM_APP_DELAYED_PASTE = 0x802C;
+    private const uint WM_APP_APPLY_FILES  = 0x802D;
 
     // Add-Mac Dialog Control IDs
     private const int IDC_ADD_IP   = 101;
@@ -129,6 +142,8 @@ internal static class Program
     private const int IDM_QUAL_1920     = 211;
     private const int IDM_QUAL_1600     = 212;
     private const int IDM_QUAL_1280     = 213;
+    private const int IDM_QUAL_NATIVE   = 214;
+    private const int IDM_QUAL_2560     = 215;
 
     private const int IDM_DISP_NEXT     = 220;
     private const int IDM_DISP_REFRESH  = 221;
@@ -156,12 +171,19 @@ internal static class Program
     private const int IDM_POP_DOCK      = 243;
     private const int IDM_POP_FULL      = 244;
     private const int IDM_FS_PIN        = 246;
+    private const int IDM_TB_AUDIO_MENU = 247;
+    private const int IDM_AUDIO_PLAY    = 248;
+    private const int IDM_AUDIO_MUTE    = 249;
     private const int IDM_DISP_BASE     = 250; // 250..257
+    private const int IDM_CHECK_UPDATE  = 260;
+    private const int IDM_XFER_FETCH    = 261;
+    private const int IDM_XFER_CANCEL   = 262;
 
     private const int IDC_HEADER_BASE   = 400; // 400..408
     private const int IDC_EMPTY_BASE    = 420; // 420..428
     private const int TopBarHeight      = 48;
     private const int PopoutBarHeight   = 40;
+    private const int XferBarHeight     = 30;
     private const int TileHeaderHeight  = 30;
 
     // Embedded Single-File EasyTier Mesh Runtime (loads private mesh credentials from build resource, mesh.conf, or env vars)
@@ -200,9 +222,22 @@ internal static class Program
     private static IntPtr _hPinDlg, _hPinTitle, _hPinEdit, _hPinShow, _hPinOk, _hPinRandom, _hPinCopy, _hPinSave;
     private static MacTileSession _pinDlgTile = null;
     private static MacTileSession _repromptPinTile = null;
-    private static IntPtr _hGridMenu, _hQualityMenu, _hDisplayMenu;
+    private static IntPtr _hGridMenu, _hQualityMenu, _hDisplayMenu, _hAudioMenu;
     private static IntPtr[] _emptySlots = new IntPtr[MaxTiles];
     private static int _hoverEmptyIdx = -1;
+    private static bool _playRemoteSound = false;
+    private static bool _muteRemoteSpeaker = true;
+    private static volatile string _latestUpdateTag = null;
+    private static string _pendingUpdateMsg = null;
+    private static volatile bool _updateCheckBusy = false;
+    private static readonly object _plainAskLock = new object();
+    private static MacTileSession _askPlainTile = null;
+    private static bool _askPlainUsedEnc = false;
+    private static readonly object _pasteLock = new object();
+    private static MacTileSession _pendingPasteTile = null;
+    private static readonly object _applyFilesLock = new object();
+    private sealed class PendingFileApply { public MacTileSession Tile; public string Purpose; public string[] Paths; public ManualResetEvent Done = new ManualResetEvent(false); public Exception Error; }
+    private static readonly Queue<PendingFileApply> _pendingFileApplies = new Queue<PendingFileApply>();
 
     private struct TopBarButton
     {
@@ -225,6 +260,7 @@ internal static class Program
     private static WndProcDelegate _tileProcDel;
     private static WndProcDelegate _popoutProcDel;
     private static WndProcDelegate _popoutBarProcDel;
+    private static WndProcDelegate _xferBarProcDel;
     private static WndProcDelegate _placeholderProcDel;
     private static WndProcDelegate _fsBarProcDel;
     private static WndProcDelegate _addDlgProcDel;
@@ -261,6 +297,7 @@ internal static class Program
     private static readonly Dictionary<IntPtr, MacTileSession> _tileByHeader = new Dictionary<IntPtr, MacTileSession>();
     private static readonly Dictionary<IntPtr, MacTileSession> _tileByPopout = new Dictionary<IntPtr, MacTileSession>();
     private static readonly Dictionary<IntPtr, MacTileSession> _tileByPopoutBar = new Dictionary<IntPtr, MacTileSession>();
+    private static readonly Dictionary<IntPtr, MacTileSession> _tileByXferBar = new Dictionary<IntPtr, MacTileSession>();
     private static readonly Dictionary<IntPtr, MacTileSession> _tileByPlaceholder = new Dictionary<IntPtr, MacTileSession>();
     private static readonly Dictionary<IntPtr, FsFloatingBar> _fsBarByHwnd = new Dictionary<IntPtr, FsFloatingBar>();
     private static FsFloatingBar _wallFsBar = null;
@@ -382,6 +419,7 @@ internal static class Program
         _tileProcDel = TileWndProc;
         _popoutProcDel = PopoutWndProc;
         _popoutBarProcDel = PopoutBarWndProc;
+        _xferBarProcDel = XferBarWndProc;
         _placeholderProcDel = PlaceholderSlotWndProc;
         _fsBarProcDel = FsBarWndProc;
         _addDlgProcDel = AddDlgWndProc;
@@ -395,10 +433,15 @@ internal static class Program
         RegisterWindowClass("LanMacTileClass", _tileProcDel, _hBgDark, 0x000B);            // CS_DBLCLKS | CS_HREDRAW | CS_VREDRAW
         RegisterWindowClass("LanMacPopoutClass", _popoutProcDel, _hBgDark, 0x0003);        // Independent Big-Screen Popout Window
         RegisterWindowClass("LanMacPopoutBarClass", _popoutBarProcDel, _hBgDark, 0x000B);  // Popout Cyber-Tech 40px TopBar
+        RegisterWindowClass("LanMacXferBarClass", _xferBarProcDel, _hBgDark, 0x000B);      // Popout File Transfer Status Strip
         RegisterWindowClass("LanMacPopoutSlotClass", _placeholderProcDel, _hSlotBrush, 0x000B); // Wall Placeholder while Popped Out
         RegisterWindowClass("LanMacFsBarClass", _fsBarProcDel, _hBgDark, 0x000B);          // Auto-Hide Floating Fullscreen Control Pill
         RegisterWindowClass("LanMacAddDlgClass", _addDlgProcDel, _hDlgBrush, 0);
         RegisterWindowClass("LanMacPinDlgClass", _pinDlgProcDel, _hDlgBrush, 0);
+
+        // Crash-safe startup recovery: restore any speaker silenced before a crash + prune stale clipboard transfers
+        WinHostSpeaker.RestoreAll();
+        ThreadPool.QueueUserWorkItem(_ => FileExchange.RemoveOldFiles());
 
         LoadSettings();
         _myLocalIp = WinHostEngine.GetLocalIPv4();
@@ -504,7 +547,8 @@ internal static class Program
         }
 
         _running = false;
-        WinHostEngine.Stop();
+        WinHostEngine.Stop(1);
+        WinHostSpeaker.RestoreAll();
         StopManagedEasyTier();
         UninstallKeyboardHook();
         CloseAllTiles();
@@ -615,6 +659,7 @@ internal static class Program
         public IntPtr PlaceholderHwnd;
         public IntPtr PopoutHwnd;
         public IntPtr PopoutTopBarHwnd;
+        public IntPtr PopoutXferBarHwnd;
         public int HeaderCtrlId;
 
         // Per-tile independent Big-Screen Popout state
@@ -627,19 +672,37 @@ internal static class Program
         public TopBarButton[] PopoutBtns = new TopBarButton[0];
         public int PopoutHoverBtn = -1;
         public bool PopoutTracking = false;
+        public TopBarButton[] XferBtns = new TopBarButton[0];
+        public int XferHoverBtn = -1;
+        public bool XferTracking = false;
+
+        // v5.0.2 Transfer banner & Clipboard sync state (UI thread)
+        public readonly object XferUiLock = new object();
+        public FileTransferStatus ActiveTransfer = null;
+        public byte ActiveTransferLane = 0;
+        public double TransferHideAt = 0;
+        public uint LastClipSeq = 0;
+        public string LastClipText = "";
+        public double LastClipTime = 0;
+        public bool ClipLost = false;
 
         public volatile bool Alive = false;
         public volatile bool Connecting = false;
+        public volatile bool Reconnecting = false;
         public volatile bool Connected = false;
+        public volatile bool IsEncrypted = false;
         public volatile bool NeedResize = false;
         public volatile bool NeedGpuReset = false;
         public volatile bool IsZoomed = false;
         public volatile bool IsPaused = false;
         public volatile bool UsedSavedPin = false;
+        public volatile bool HostSharp = false;
+        public volatile bool HostInputBlocked = false;
+        public volatile int LatestTargetKbps = 0;
         private volatile bool _leftBtnDown = false, _rightBtnDown = false, _midBtnDown = false;
         private ushort _lastBtnNx = 0, _lastBtnNy = 0;
-        public volatile int PreferredQuality = 0; // 0=Auto, 1=1920, 2=1600, 3=1280
-        public volatile int QualityMode = 4;      // 4=Grid sub-stream, 0..3=Main stream
+        public volatile int PreferredQuality = 0; // 0=Auto, 1=1920, 2=1600, 3=1280, 5=2560, 6=Native
+        public volatile int QualityMode = 4;      // 4=Grid sub-stream, 0..6=Main stream
         public volatile int ActiveTier = 4;
         public volatile int CurDisplayIdx = 0;
         public volatile int DisplayCount = 1;
@@ -655,38 +718,59 @@ internal static class Program
         public bool DxvaActive = false;
         public string StatusText = "在线待连（双击输入密码连接）";
 
+        // v5.0.2 Encryption, FileExchange, Audio & Reconnect state
+        private sealed class OutItem { public byte Type; public byte[] Payload; public bool Uncounted; }
+        private long _sessionGen = 0;
         private TcpClient _tcp;
-        private NetworkStream _netStream;
+        private PacketChannel _channel;
         private readonly object _sendQLock = new object();
-        private readonly Queue<byte[]> _sendQ = new Queue<byte[]>();
+        private readonly Queue<OutItem> _sendQ = new Queue<OutItem>();
+        private OutItem _sendTail = null;
+        private int _countedPending = 0;
         private readonly object _rectLock = new object();
-        private byte[] _rxHdr = new byte[5];
-        private byte[] _rxBuf = new byte[256 * 1024];
         private uint _decodedSeq = 0;
         private long _samplePts = 0;
         private long _lastMoveTick = 0;
         private long _lastResizeKeyTick = 0;
+        private double _heard = 0;
         private Thread _thread;
         private Thread _sendThread;
+
+        public FileExchange Copies = null;
+        public FileExchange Drops = null;
+        private WinRemoteAudioPlayer _audioPlayer = null;
+        private byte _audioMode = 0;
+        private int _pasteSeq = 0;
+        private volatile int _waitingPaste = 0;
 
         // Per-tile D3D11 SwapChain & Media Foundation DXVA Decoder
         private IntPtr _pSwapChain, _pVpEnum, _pVp, _pBackBuf, _pOutView;
         private IDXGISwapChain _swapChain;
         private IMFTransform _h264Dec;
 
+        public bool IsActiveGen(long gen)
+        {
+            return Alive && Interlocked.Read(ref _sessionGen) == gen;
+        }
+
         public void ConnectWithPin(string pin, bool usedSavedPin)
         {
             Stop(300);
+            long gen = Interlocked.Increment(ref _sessionGen);
             Pin = pin ?? "";
             UsedSavedPin = usedSavedPin;
             Alive = true;
             Connecting = true;
+            Reconnecting = false;
             Connected = false;
+            IsEncrypted = false;
+            HostSharp = false;
+            HostInputBlocked = false;
             NeedGpuReset = false;
-            lock (_sendQLock) { _sendQ.Clear(); }
+            lock (_sendQLock) { _sendQ.Clear(); _sendTail = null; _countedPending = 0; }
             StatusText = usedSavedPin ? "正在使用记住的密码连接..." : "正在验证密码并连接...";
             NotifyWallChanged();
-            _thread = new Thread(SessionLoop) { IsBackground = true, Name = "Tile-" + Key };
+            _thread = new Thread(() => SessionLoop(gen)) { IsBackground = true, Name = "Tile-" + Key };
             _thread.Start();
         }
 
@@ -694,12 +778,15 @@ internal static class Program
 
         public void Stop(int waitMs)
         {
+            Interlocked.Increment(ref _sessionGen);
             Alive = false;
             Connecting = false;
+            Reconnecting = false;
             Connected = false;
-            lock (_sendQLock) { _sendQ.Clear(); Monitor.PulseAll(_sendQLock); }
-            try { if (_netStream != null) _netStream.Close(); } catch { }
-            try { if (_tcp != null) _tcp.Close(); } catch { }
+            IsEncrypted = false;
+            StopAudioPlayer();
+            lock (_sendQLock) { _sendQ.Clear(); _sendTail = null; _countedPending = 0; Monitor.PulseAll(_sendQLock); }
+            try { if (_tcp != null) { try { _tcp.Client.Shutdown(SocketShutdown.Both); } catch { } _tcp.Close(); } } catch { }
             if (waitMs > 0)
             {
                 if (_thread != null && _thread.IsAlive && Thread.CurrentThread != _thread)
@@ -719,7 +806,99 @@ internal static class Program
             LastFps = 0;
             LastRttMs = 0;
             StatusText = "在线待连（双击输入密码连接）";
+            ClearTransferUi();
             NotifyWallChanged();
+        }
+
+        public void StopAudioPlayer()
+        {
+            WinRemoteAudioPlayer old;
+            lock (_sendQLock) { old = _audioPlayer; _audioPlayer = null; _audioMode = 0; }
+            if (old != null) old.Stop();
+        }
+
+        public void UpdateAudio()
+        {
+            byte wanted = (Connected && IsEncrypted && IsPoppedOut) ? GetDesiredSoundMode() : (byte)0;
+            WinRemoteAudioPlayer oldToStop = null;
+            bool changed = false;
+            lock (_sendQLock)
+            {
+                if (wanted == _audioMode) return;
+                _audioMode = wanted;
+                changed = true;
+                if (wanted == 0) { oldToStop = _audioPlayer; _audioPlayer = null; }
+                else if (_audioPlayer == null) { _audioPlayer = new WinRemoteAudioPlayer(WanMode ? 120 : 40); }
+            }
+            if (oldToStop != null) oldToStop.Stop();
+            if (changed && Connected) SendSetConfig(0x0A, wanted);
+        }
+
+        public void SendQuality()
+        {
+            if (!Connected) return;
+            if (PreferredQuality == 0)
+            {
+                if (!HostSharp) SendSetConfig(0x01, 1);
+                SendSetConfig(0x01, 0);
+            }
+            else
+            {
+                byte tier = (byte)((PreferredQuality > 4 && !HostSharp) ? 1 : PreferredQuality);
+                SendSetConfig(0x01, tier);
+            }
+        }
+
+        public bool PasteWhenDelivered()
+        {
+            FileExchange cpy = Copies;
+            if (!Connected || cpy == null || !cpy.IsDelivering) return false;
+            if (_waitingPaste != 0) return true;
+            int mine = ++_pasteSeq;
+            _waitingPaste = mine;
+            cpy.WhenDelivered(ok =>
+            {
+                if (_waitingPaste != mine) return;
+                _waitingPaste = 0;
+                if (!ok || Copies != cpy || !Connected || !IsPoppedOut) return;
+                lock (_pasteLock) { _pendingPasteTile = this; }
+                if (_hWallWnd != IntPtr.Zero) PostMessage(_hWallWnd, WM_APP_DELAYED_PASTE, IntPtr.Zero, IntPtr.Zero);
+            });
+            return true;
+        }
+
+        public void ForgetPaste() { _waitingPaste = 0; }
+
+        public void ClearTransferUi()
+        {
+            lock (XferUiLock) { ActiveTransfer = null; ActiveTransferLane = 0; TransferHideAt = 0; }
+            if (_hWallWnd != IntPtr.Zero) PostMessage(_hWallWnd, WM_APP_TRANSFER_UI, IntPtr.Zero, IntPtr.Zero);
+        }
+
+        public void ShowTransferStatus(FileTransferStatus st, byte lane)
+        {
+            if (st == null) return;
+            lock (XferUiLock)
+            {
+                if (st.Kind == FileTransferStateKind.Idle)
+                {
+                    if (ActiveTransferLane == 0 || ActiveTransferLane == lane)
+                    {
+                        ActiveTransfer = null;
+                        ActiveTransferLane = 0;
+                        TransferHideAt = 0;
+                    }
+                }
+                else
+                {
+                    ActiveTransfer = st;
+                    ActiveTransferLane = lane;
+                    if (st.Kind == FileTransferStateKind.Finished) TransferHideAt = LanProto.SteadyTime() + 3.0;
+                    else if (st.Kind == FileTransferStateKind.Failed) TransferHideAt = LanProto.SteadyTime() + 5.0;
+                    else TransferHideAt = 0;
+                }
+            }
+            if (_hWallWnd != IntPtr.Zero) PostMessage(_hWallWnd, WM_APP_TRANSFER_UI, IntPtr.Zero, IntPtr.Zero);
         }
 
         public void UpdateVideoRect()
@@ -773,67 +952,70 @@ internal static class Program
             return true;
         }
 
-        private static byte[] BuildPacketBytes(byte type, byte[] payload)
-        {
-            int len = payload == null ? 0 : payload.Length;
-            byte[] buf = new byte[5 + len];
-            buf[0] = type;
-            buf[1] = (byte)((len >> 24) & 0xFF);
-            buf[2] = (byte)((len >> 16) & 0xFF);
-            buf[3] = (byte)((len >> 8) & 0xFF);
-            buf[4] = (byte)(len & 0xFF);
-            if (len > 0) Buffer.BlockCopy(payload, 0, buf, 5, len);
-            return buf;
-        }
-
-        private bool SendPacketSync(byte type, byte[] payload)
-        {
-            NetworkStream ns = _netStream;
-            if (ns == null) return false;
-            try
-            {
-                byte[] buf = BuildPacketBytes(type, payload);
-                ns.Write(buf, 0, buf.Length);
-                return true;
-            }
-            catch { return false; }
-        }
-
         // Non-blocking async enqueue: NEVER blocks Win32 UI thread or WH_KEYBOARD_LL hook!
         public void SendPacket(byte type, byte[] payload)
         {
-            if (!Alive || _netStream == null) return;
-            byte[] buf = BuildPacketBytes(type, payload);
+            if (!Alive || !Connected) return;
             lock (_sendQLock)
             {
-                if (!Alive) return;
-                if (type == PKT_MOUSE_MOVE && _sendQ.Count >= 16) return;
-                if (_sendQ.Count >= 128) return;
-                _sendQ.Enqueue(buf);
+                if (!Alive || _channel == null) return;
+                if ((type == PKT_MOUSE_MOVE || type == PKT_FRAME_ACK) && _sendTail != null && _sendTail.Type == type && !_sendTail.Uncounted)
+                {
+                    _sendTail.Payload = payload;
+                    return;
+                }
+                if (type == PKT_MOUSE_MOVE && _countedPending >= 8) return;
+                if (_countedPending >= 128) return;
+                var item = new OutItem { Type = type, Payload = payload, Uncounted = false };
+                _sendTail = item;
+                _countedPending++;
+                _sendQ.Enqueue(item);
                 Monitor.Pulse(_sendQLock);
             }
         }
 
-        private void SendLoop()
+        // File chunks self-pace via BDP window; must not be dropped or starve mouse/key budget.
+        private void SendUncounted(byte type, byte[] payload, PacketChannel expectedLink)
         {
-            while (Alive && _running)
+            lock (_sendQLock)
             {
-                byte[] pkt = null;
+                if (!Alive || _channel != expectedLink) return;
+                var item = new OutItem { Type = type, Payload = payload, Uncounted = true };
+                _sendTail = item;
+                _sendQ.Enqueue(item);
+                Monitor.Pulse(_sendQLock);
+            }
+        }
+
+        private void SendLoop(PacketChannel link, long gen)
+        {
+            while (IsActiveGen(gen) && _running)
+            {
+                OutItem item = null;
                 lock (_sendQLock)
                 {
-                    while (Alive && _running && _sendQ.Count == 0) Monitor.Wait(_sendQLock, 100);
-                    if (!Alive || !_running) break;
-                    if (_sendQ.Count > 0) pkt = _sendQ.Dequeue();
+                    while (IsActiveGen(gen) && _running && _channel == link && _sendQ.Count == 0)
+                        Monitor.Wait(_sendQLock, 100);
+                    if (!IsActiveGen(gen) || !_running || _channel != link) break;
+                    if (_sendQ.Count > 0)
+                    {
+                        item = _sendQ.Dequeue();
+                        if (_sendTail == item) _sendTail = null;
+                        if (!item.Uncounted) _countedPending = Math.Max(0, _countedPending - 1);
+                    }
                 }
-                if (pkt == null) continue;
-                NetworkStream ns = _netStream;
-                if (ns == null) break;
-                try { ns.Write(pkt, 0, pkt.Length); }
+                if (item == null) continue;
+                try
+                {
+                    if (!link.Send(item.Type, item.Payload))
+                    {
+                        try { link.Socket.Shutdown(SocketShutdown.Both); } catch { }
+                        break;
+                    }
+                }
                 catch
                 {
-                    Alive = false;
-                    Connected = false;
-                    try { ns.Close(); } catch { }
+                    try { link.Socket.Shutdown(SocketShutdown.Both); } catch { }
                     break;
                 }
             }
@@ -880,6 +1062,7 @@ internal static class Program
             if (btn == 0) _leftBtnDown = down;
             else if (btn == 1) _rightBtnDown = down;
             else _midBtnDown = down;
+            if (down) ForgetPaste();
             byte[] p = new byte[6];
             p[0] = btn; p[1] = (byte)(down ? 1 : 0);
             WriteUInt16BE(p, 2, nx);
@@ -937,133 +1120,295 @@ internal static class Program
             SendPacket(PKT_MOUSE_BTN, p);
         }
 
-        private bool ReadPacket(Stream s, out byte type, out int payloadLen)
+        private FileExchange MakeExchange(byte pktType, long gen, PacketChannel link)
         {
-            type = 0; payloadLen = 0;
-            if (!ReadExact(s, _rxHdr, 5)) return false;
-            type = _rxHdr[0];
-            int len = (_rxHdr[1] << 24) | (_rxHdr[2] << 16) | (_rxHdr[3] << 8) | _rxHdr[4];
-            if (len < 0 || len > 8 * 1024 * 1024) return false;
-            if (len > _rxBuf.Length) _rxBuf = new byte[Math.Max(len, _rxBuf.Length * 2)];
-            if (len > 0 && !ReadExact(s, _rxBuf, len)) return false;
-            payloadLen = len;
-            return true;
+            return new FileExchange(
+                slow: WanMode,
+                send: data => SendUncounted(pktType, data, link),
+                deliver: (purpose, paths) =>
+                {
+                    if (!IsActiveGen(gen)) throw new TransferException("连接已断开。");
+                    ApplyRemoteFilesOnUiThread(this, purpose, paths);
+                    return "已复制到本机，可以粘贴";
+                },
+                status: st =>
+                {
+                    if (IsActiveGen(gen)) ShowTransferStatus(st, pktType);
+                },
+                accepts: purpose => pktType == PKT_FILE && purpose != "drop" && IsPoppedOut && (_focusedPopoutTile == this || _focusedPopoutTile == null)
+            );
         }
 
-        private void SessionLoop()
+        private TcpClient OpenSocket()
         {
-            // Single-shot manual connection: ZERO automatic reconnect storm!
-            string endStatus = "已断开（双击输入密码重连）";
+            TcpClient tcp = new TcpClient();
+            tcp.NoDelay = true;
+            tcp.ReceiveBufferSize = 1024 * 1024;
+            tcp.SendBufferSize = 128 * 1024;
+            try { tcp.Client.SetSocketOption(SocketOptionLevel.Socket, SocketOptionName.KeepAlive, true); } catch { }
+            if (UseSocks5)
+            {
+                ConnectViaSocks5(tcp, "127.0.0.1", 10880, Host, Port);
+            }
+            else
+            {
+                var ar = tcp.BeginConnect(Host, Port, null, null);
+                if (!ar.AsyncWaitHandle.WaitOne(5000)) { try { tcp.Close(); } catch { } throw new Exception("连接超时"); }
+                tcp.EndConnect(ar);
+            }
+            tcp.Client.ReceiveTimeout = 5000;
+            tcp.Client.SendTimeout = 5000;
+            return tcp;
+        }
+
+        // ReconnectPolicy loop: auto-reconnects smoothly after encrypted v5.0+ connections drop,
+        // while keeping single-shot fail-fast behavior for wrong PINs, mutual blocks, or legacy hosts.
+        private void SessionLoop(long gen)
+        {
+            var policy = new ReconnectPolicy();
+            byte[] viewerId = new byte[8];
+            using (var rng = new System.Security.Cryptography.RNGCryptoServiceProvider()) rng.GetBytes(viewerId);
+            uint attempt = 0;
+            while (IsActiveGen(gen) && _running)
+            {
+                attempt++;
+                byte[] mark = new byte[12];
+                Buffer.BlockCopy(viewerId, 0, mark, 0, 8);
+                mark[8] = (byte)((attempt >> 24) & 0xFF);
+                mark[9] = (byte)((attempt >> 16) & 0xFF);
+                mark[10] = (byte)((attempt >> 8) & 0xFF);
+                mark[11] = (byte)(attempt & 0xFF);
+
+                string endStatus, refusal;
+                LinkEnd end = RunConnection(gen, mark, canReconnect => { if (canReconnect) policy.Connected(LanProto.SteadyTime()); }, out endStatus, out refusal);
+
+                double? delay = IsActiveGen(gen) && _running ? policy.Wait(end, LanProto.SteadyTime(), _heard > 0 ? (double?)_heard : null) : null;
+                bool again = IsActiveGen(gen) && _running && delay.HasValue;
+                lock (_sendQLock)
+                {
+                    if (Interlocked.Read(ref _sessionGen) != gen) return;
+                    Connected = false;
+                    Connecting = again;
+                    Reconnecting = again;
+                    if (!again) Alive = false;
+                }
+                LastFps = 0;
+                if (!again)
+                {
+                    if (_running && Interlocked.Read(ref _sessionGen) == gen && !string.IsNullOrEmpty(endStatus))
+                        StatusText = endStatus;
+                    NotifyWallChanged();
+                    return;
+                }
+                StatusText = end == LinkEnd.Restarting
+                    ? "对方正在重新启动，稍后自动连接..."
+                    : (!string.IsNullOrEmpty(refusal) ? (refusal + "，稍后自动重试...") : "连接中断，正在自动重连...");
+                NotifyWallChanged();
+                double resumeAt = LanProto.SteadyTime() + delay.Value;
+                while (LanProto.SteadyTime() < resumeAt && IsActiveGen(gen) && _running) Thread.Sleep(50);
+            }
+        }
+
+        private LinkEnd RunConnection(long gen, byte[] mark, Action<bool> onConnected, out string endStatus, out string refusal)
+        {
+            endStatus = "已断开（双击输入密码重连）";
+            refusal = null;
+            TcpClient tcp = null;
+            PacketChannel link = null;
+            FileExchange copies = null, drops = null;
+            Thread sendThr = null;
+            bool pipelineInited = false;
             try
             {
-                StatusText = "正在验证密码并连接...";
-                NotifyWallChanged();
+                if (!Reconnecting) { StatusText = "正在验证密码并连接..."; NotifyWallChanged(); }
 
-                _tcp = new TcpClient();
-                _tcp.NoDelay = true;
-                _tcp.ReceiveBufferSize = 1024 * 1024;
-                _tcp.SendBufferSize = 128 * 1024;
-                try { _tcp.Client.SetSocketOption(SocketOptionLevel.Socket, SocketOptionName.KeepAlive, true); } catch { }
-
-                if (UseSocks5)
+                Func<bool> openFresh = () =>
                 {
-                    ConnectViaSocks5(_tcp, "127.0.0.1", 10880, Host, Port);
-                }
-                else
+                    try { if (tcp != null) tcp.Close(); } catch { }
+                    tcp = OpenSocket();
+                    if (!IsActiveGen(gen)) return false;
+                    lock (_sendQLock) { _tcp = tcp; }
+                    return true;
+                };
+
+                if (!openFresh()) { endStatus = UseSocks5 ? "连接失败：通道未就绪（双击重试）" : "连接失败（双击重试）"; return LinkEnd.Lost; }
+
+                // Step 1: Offer X25519 + AES-256-GCM encryption (matches macOS v5.0 SecureLink.swift)
+                bool mustEncrypt = LinkMemory.MustEncrypt(Key, Name);
+                LinkOfferResult offer = SecureHandshake.OfferEncryption(tcp.Client);
+                if (offer.Kind == LinkOfferKind.Unsupported)
                 {
-                    var ar = _tcp.BeginConnect(Host, Port, null, null);
-                    if (!ar.AsyncWaitHandle.WaitOne(5000)) throw new Exception("连接超时");
-                    _tcp.EndConnect(ar);
+                    Thread.Sleep(300);
+                    if (!IsActiveGen(gen) || !openFresh()) { endStatus = "连接失败（双击重试）"; return LinkEnd.Lost; }
+                    offer = SecureHandshake.OfferEncryption(tcp.Client);
                 }
 
-                _netStream = _tcp.GetStream();
-                _netStream.ReadTimeout = 5000;
-                _netStream.WriteTimeout = 5000;
+                LinkProofs proofs = null;
+                if (offer.Kind == LinkOfferKind.Ready)
+                {
+                    link = offer.Channel;
+                    proofs = offer.Keys.Proofs(Pin ?? "");
+                }
+                else if (offer.Kind == LinkOfferKind.Refused)
+                {
+                    return HandleRefused(offer.RefusedReason, false, out endStatus, out refusal);
+                }
+                else if (offer.Kind == LinkOfferKind.Failed)
+                {
+                    endStatus = "连接失败：对方没有响应（双击重试）";
+                    return LinkEnd.Lost;
+                }
+                else // Unsupported (legacy v4.0 peer)
+                {
+                    if (Reconnecting) { endStatus = "连接失败：对方没有响应（双击重试）"; return LinkEnd.Lost; }
+                    if (!LinkMemory.MayUsePlain(Key, Name))
+                    {
+                        lock (_plainAskLock) { _askPlainTile = this; _askPlainUsedEnc = mustEncrypt; }
+                        if (_hWallWnd != IntPtr.Zero) PostMessage(_hWallWnd, WM_APP_ASK_PLAIN, IntPtr.Zero, IntPtr.Zero);
+                        endStatus = "连接失败：对方不支持加密（双击重试）";
+                        return LinkEnd.Final;
+                    }
+                    if (!openFresh()) { endStatus = "连接失败（双击重试）"; return LinkEnd.Lost; }
+                    link = new PacketChannel(tcp.Client, null);
+                }
 
+                // Step 2: Send PKT_HELLO_REQ (with PIN proof + reconnect metadata when encrypted)
                 bool wantMain = IsZoomed || StartZoomed;
                 ushort reqW = (ushort)(wantMain ? 1920 : 480);
                 ushort reqH = (ushort)(wantMain ? 1080 : 320);
                 byte reqFps = 60;
                 ushort reqBps = (ushort)(WanMode ? 2600 : 9000);
 
-                byte[] pinBytes = Encoding.UTF8.GetBytes(Pin ?? "");
-                byte[] hello = new byte[1 + pinBytes.Length + 7];
-                hello[0] = (byte)Math.Min(64, pinBytes.Length);
-                Buffer.BlockCopy(pinBytes, 0, hello, 1, hello[0]);
-                int off = 1 + hello[0];
+                byte[] secret;
+                if (proofs != null) secret = proofs.Own;
+                else
+                {
+                    byte[] rawPin = Encoding.UTF8.GetBytes(Pin ?? "");
+                    int take = Math.Min(64, rawPin.Length);
+                    secret = new byte[take];
+                    if (take > 0) Buffer.BlockCopy(rawPin, 0, secret, 0, take);
+                }
+
+                int extraLen = (proofs != null) ? 13 : 0; // flags(1) + viewerId(8) + attempt(4)
+                byte[] hello = new byte[1 + secret.Length + 7 + extraLen];
+                hello[0] = (byte)secret.Length;
+                if (secret.Length > 0) Buffer.BlockCopy(secret, 0, hello, 1, secret.Length);
+                int off = 1 + secret.Length;
                 WriteUInt16BE(hello, off, reqW);
                 WriteUInt16BE(hello, off + 2, reqH);
                 hello[off + 4] = reqFps;
                 WriteUInt16BE(hello, off + 5, reqBps);
-                if (!SendPacketSync(PKT_HELLO_REQ, hello))
-                    throw new Exception("发送认证请求失败");
-
-                byte pktType;
-                int payloadLen;
-                if (!ReadPacket(_netStream, out pktType, out payloadLen))
-                    throw new Exception("对方未响应");
-                if (pktType == PKT_HELLO_ERR)
+                if (proofs != null)
                 {
-                    string reason = payloadLen > 0 ? Encoding.UTF8.GetString(_rxBuf, 0, payloadLen) : "密码错误";
-                    if (reason.IndexOf("互控") >= 0 || reason.IndexOf("正在控制") >= 0)
-                    {
-                        endStatus = "已拦截: " + reason;
-                        _pendingAlertText = "【防双向互控死机保护】\n\n目标设备「" + Name + "」已自动拦截本次连接：\n" + reason;
-                        if (_hWallWnd != IntPtr.Zero) PostMessage(_hWallWnd, WM_APP_TILE_ALERT, IntPtr.Zero, IntPtr.Zero);
-                    }
-                    else
-                    {
-                        if (UsedSavedPin && reason.IndexOf("密码") >= 0)
-                        {
-                            ClearTrustedPin(Key, Name);
-                            endStatus = "已记住的密码已失效，请重新输入对方最新密码";
-                            _repromptPinTile = this;
-                            if (_hWallWnd != IntPtr.Zero) PostMessage(_hWallWnd, WM_APP_REPROMPT_PIN, IntPtr.Zero, IntPtr.Zero);
-                        }
-                        else
-                        {
-                            endStatus = "认证失败: " + reason + "（双击重输密码）";
-                        }
-                    }
-                    return;
+                    hello[off + 7] = (byte)(Reconnecting ? 1 : 0);
+                    Buffer.BlockCopy(mark, 0, hello, off + 8, 12);
                 }
-                if (pktType != PKT_HELLO_OK || payloadLen < 4) throw new Exception("协议异常");
 
-                _netStream.ReadTimeout = 15000;
-                StreamW = ReadUInt16BE(_rxBuf, 0);
-                StreamH = ReadUInt16BE(_rxBuf, 2);
-                SurfW = StreamW; SurfH = StreamH;
-                if (payloadLen > 8)
+                if (!link.Send(PKT_HELLO_REQ, hello))
                 {
-                    string rn = Encoding.UTF8.GetString(_rxBuf, 8, payloadLen - 8);
+                    endStatus = "连接失败：发送认证请求失败（双击重试）";
+                    return LinkEnd.Lost;
+                }
+
+                byte ht; byte[] hp;
+                if (!link.Read(out ht, out hp))
+                {
+                    endStatus = "连接失败：对方没有响应（双击重试）";
+                    return LinkEnd.Lost;
+                }
+
+                bool proven = false;
+                if (proofs != null && ht != PKT_HELLO_ERR)
+                {
+                    if (ht != PKT_HOST_PROOF || !proofs.Accepts(hp))
+                    {
+                        endStatus = "连接失败：对方无法证明身份，可能有人冒充";
+                        return LinkEnd.Final;
+                    }
+                    if (!link.Read(out ht, out hp))
+                    {
+                        endStatus = "连接失败：对方没有响应（双击重试）";
+                        return LinkEnd.Lost;
+                    }
+                    proven = true;
+                }
+
+                if (ht == PKT_HELLO_ERR)
+                {
+                    string reason = (hp != null && hp.Length > 0) ? Encoding.UTF8.GetString(hp) : "密码不正确";
+                    return HandleRefused(reason, proven || proofs == null, out endStatus, out refusal);
+                }
+                if (ht != PKT_HELLO_OK || hp == null || hp.Length < 4)
+                {
+                    endStatus = "连接失败：协议异常（双击重试）";
+                    return LinkEnd.Final;
+                }
+
+                if (proofs != null) LinkMemory.UsedEncryption(Key, Name);
+
+                tcp.Client.ReceiveTimeout = (proofs == null) ? 15000 : (WanMode ? 10000 : 5000);
+                StreamW = ReadUInt16BE(hp, 0);
+                StreamH = ReadUInt16BE(hp, 2);
+                SurfW = StreamW; SurfH = StreamH;
+                if (hp.Length > 8)
+                {
+                    string rn = Encoding.UTF8.GetString(hp, 8, hp.Length - 8);
                     if (rn.StartsWith("WIN|"))
                     {
                         IsWindowsHost = true;
-                        string clean = rn.Substring(4);
+                        string clean = LanProto.OneLine(rn.Substring(4));
                         if (!string.IsNullOrEmpty(clean)) Name = clean;
                     }
                     else if (rn.StartsWith("MAC|"))
                     {
                         IsWindowsHost = false;
-                        string clean = rn.Substring(4);
+                        string clean = LanProto.OneLine(rn.Substring(4));
                         if (!string.IsNullOrEmpty(clean)) Name = clean;
                     }
                     else if (!string.IsNullOrEmpty(rn) && string.IsNullOrEmpty(Name))
                     {
-                        Name = rn;
+                        Name = LanProto.OneLine(rn);
                     }
                 }
+                if (proofs != null) LinkMemory.UsedEncryption("", Name);
+                else LinkMemory.AllowPlain(Key, Name);
 
+                if (!IsActiveGen(gen)) return LinkEnd.Final;
                 UpdateVideoRect();
-                if (!InitTilePipeline()) throw new Exception("硬件渲染初始化失败");
+                if (!InitTilePipeline()) { endStatus = "硬件渲染初始化失败"; return LinkEnd.Final; }
+                pipelineInited = true;
 
-                Connecting = false;
-                Connected = true;
-                _decodedSeq = 0;
-                StatusText = "在线";
-                _sendThread = new Thread(SendLoop) { IsBackground = true, Name = "TileSend-" + Key };
-                _sendThread.Start();
+                if (link.IsEncrypted)
+                {
+                    copies = MakeExchange(PKT_FILE, gen, link);
+                    drops = MakeExchange(PKT_DROP, gen, link);
+                }
+
+                lock (_sendQLock)
+                {
+                    if (!IsActiveGen(gen)) return LinkEnd.Final;
+                    _channel = link;
+                    _sendQ.Clear(); _sendTail = null; _countedPending = 0;
+                    Copies = copies;
+                    Drops = drops;
+                    IsEncrypted = link.IsEncrypted;
+                    HostSharp = false;
+                    HostInputBlocked = false;
+                    _audioMode = 0;
+                    _decodedSeq = 0;
+                    Connecting = false;
+                    Reconnecting = false;
+                    Connected = true;
+                    StatusText = "在线";
+                }
+                _heard = LanProto.SteadyTime();
+                sendThr = new Thread(() => SendLoop(link, gen)) { IsBackground = true, Name = "TileSend-" + Key };
+                _sendThread = sendThr;
+                sendThr.Start();
                 NotifyWallChanged();
+
+                // Opt in to v5.0 video metrics & feedback ACK gating
+                SendSetConfig(0x09, 1);
 
                 if (WinHostEngine.IsBeingControlled)
                 {
@@ -1072,21 +1417,11 @@ internal static class Program
                 }
                 else if (IsPoppedOut)
                 {
-                    if (PopoutMinimized)
-                    {
-                        IsPaused = true;
-                        SendSetConfig(0x06, 1);
-                    }
-                    else if (!wantMain)
-                    {
-                        if (PreferredQuality == 0) { SendSetConfig(0x01, 1); SendSetConfig(0x01, 0); }
-                        else SendSetConfig(0x01, (byte)PreferredQuality);
-                        SendSetConfig(0x06, 0);
-                    }
-                    else
-                    {
-                        SendPacket(PKT_REQ_KEYFRAME, null);
-                    }
+                    if (PopoutMinimized) { IsPaused = true; SendSetConfig(0x06, 1); }
+                    else if (!wantMain) { SendQuality(); SendSetConfig(0x06, 0); }
+                    else if (PreferredQuality >= 1 && PreferredQuality <= 3) { SendQuality(); }
+                    else { SendPacket(PKT_REQ_KEYFRAME, null); }
+                    UpdateAudio();
                 }
                 else if (_wallMinimized)
                 {
@@ -1098,8 +1433,10 @@ internal static class Program
                     SendPacket(PKT_REQ_KEYFRAME, null);
                 }
 
+                double since = _heard;
+                bool useful = false;
                 byte[] ack = new byte[4];
-                while (Alive && _running && Connected)
+                while (IsActiveGen(gen) && _running && Connected)
                 {
                     if (NeedGpuReset)
                     {
@@ -1114,14 +1451,21 @@ internal static class Program
                         SendPacket(PKT_REQ_KEYFRAME, null);
                     }
                     if (NeedResize) { NeedResize = false; ResizeTileSwapChain(); }
-                    if (!ReadPacket(_netStream, out pktType, out payloadLen)) break;
+                    byte pktType; byte[] payload;
+                    if (!link.Read(out pktType, out payload)) break;
+                    _heard = LanProto.SteadyTime();
+                    if (!useful && (pktType == PKT_H264_AU || _heard - since > 10.0))
+                    {
+                        useful = true;
+                        onConnected(link.IsEncrypted);
+                    }
                     if (NeedResize) { NeedResize = false; ResizeTileSwapChain(); }
 
                     if (pktType == PKT_H264_AU)
                     {
-                        if (payloadLen > 1)
+                        if (payload.Length > 1)
                         {
-                            DecodeAndRender(_rxBuf, 1, payloadLen - 1);
+                            DecodeAndRender(payload, 1, payload.Length - 1);
                             _decodedSeq++;
                             ack[0] = (byte)(_decodedSeq >> 24);
                             ack[1] = (byte)(_decodedSeq >> 16);
@@ -1130,15 +1474,57 @@ internal static class Program
                             SendPacket(PKT_FRAME_ACK, ack);
                         }
                     }
-                    else if (pktType == PKT_STREAM_INFO && payloadLen >= 8)
+                    else if (pktType == PKT_FILE)
                     {
-                        int dIdx = _rxBuf[0];
-                        int dCnt = Math.Max(1, (int)_rxBuf[1]);
-                        int nw = ReadUInt16BE(_rxBuf, 2);
-                        int nh = ReadUInt16BE(_rxBuf, 4);
-                        int qm = _rxBuf[6];
-                        int at = _rxBuf[7];
-                        string nr = payloadLen > 8 ? Encoding.UTF8.GetString(_rxBuf, 8, payloadLen - 8) : "屏幕 1";
+                        if (copies != null && !copies.Handle(payload)) break;
+                    }
+                    else if (pktType == PKT_DROP)
+                    {
+                        if (drops != null && !drops.Handle(payload)) break;
+                    }
+                    else if (pktType == PKT_AUDIO)
+                    {
+                        WinRemoteAudioPlayer pl;
+                        lock (_sendQLock) { pl = _audioPlayer; }
+                        if (pl != null) pl.Play(payload);
+                    }
+                    else if (pktType == PKT_BYE)
+                    {
+                        byte reason = payload.Length > 0 ? payload[0] : (byte)1;
+                        if (reason == 2) { endStatus = "对方已退出（双击重新连接）"; return LinkEnd.Restarting; }
+                        if (reason == 3) { endStatus = "对方停止了屏幕录制，或没有屏幕录制权限（双击重试）"; return LinkEnd.Final; }
+                        endStatus = "对方已断开连接（双击重新连接）";
+                        return LinkEnd.Final;
+                    }
+                    else if (pktType == PKT_CONTROL_STATUS)
+                    {
+                        HostControlStatus hcs;
+                        if (HostControlStatus.TryParse(payload, out hcs))
+                        {
+                            bool learnedSharp = hcs.Sharp && !HostSharp;
+                            HostSharp = hcs.Sharp;
+                            HostInputBlocked = !hcs.InputAllowed;
+                            if (!hcs.Sharp && PreferredQuality > 4) PreferredQuality = 1;
+                            if (learnedSharp && PreferredQuality > 4 && IsPoppedOut && !IsPaused) SendQuality();
+                            NotifyWallChanged();
+                        }
+                    }
+                    else if (pktType == PKT_VIDEO_METRICS && payload.Length <= 1024)
+                    {
+                        string mj = Encoding.UTF8.GetString(payload);
+                        Match m = Regex.Match(mj, "\"targetKbps\"\\s*:\\s*(\\d+)");
+                        int kb;
+                        if (m.Success && int.TryParse(m.Groups[1].Value, out kb)) LatestTargetKbps = kb;
+                    }
+                    else if (pktType == PKT_STREAM_INFO && payload.Length >= 8)
+                    {
+                        int dIdx = payload[0];
+                        int dCnt = Math.Max(1, (int)payload[1]);
+                        int nw = ReadUInt16BE(payload, 2);
+                        int nh = ReadUInt16BE(payload, 4);
+                        int qm = payload[6];
+                        int at = payload[7];
+                        string nr = payload.Length > 8 ? Encoding.UTF8.GetString(payload, 8, payload.Length - 8) : "屏幕 1";
                         CurDisplayIdx = dIdx;
                         DisplayCount = dCnt;
                         QualityMode = qm;
@@ -1154,39 +1540,95 @@ internal static class Program
                     }
                     else if (pktType == PKT_CLIP_TEXT && IsPoppedOut && (_focusedPopoutTile == this || _focusedPopoutTile == null))
                     {
-                        string txt = Encoding.UTF8.GetString(_rxBuf, 0, payloadLen);
+                        string txt = Encoding.UTF8.GetString(payload);
                         if (txt != _lastRemoteClip)
                         {
                             _pendingClipText = txt;
                             if (_hWallWnd != IntPtr.Zero) PostMessage(_hWallWnd, WM_APP_SET_CLIP, IntPtr.Zero, IntPtr.Zero);
                         }
                     }
-                    else if (pktType == PKT_PONG && payloadLen >= 8)
+                    else if (pktType == PKT_PONG && payload.Length >= 8)
                     {
-                        long sent = ReadInt64BE(_rxBuf, 0);
+                        long sent = ReadInt64BE(payload, 0);
                         LastRttMs = (Stopwatch.GetTimestamp() - sent) * 1000.0 / Stopwatch.Frequency;
                     }
                 }
+                return LinkEnd.Lost;
             }
             catch (Exception ex)
             {
-                if (Alive && _running) endStatus = "连接失败: " + ex.Message + "（双击重试）";
+                if (IsActiveGen(gen) && _running) endStatus = "连接失败: " + ex.Message + "（双击重试）";
+                return LinkEnd.Lost;
             }
             finally
             {
-                bool wasAlive = Alive;
-                Alive = false;
-                Connecting = false;
-                Connected = false;
-                LastFps = 0;
-                lock (_sendQLock) { _sendQ.Clear(); Monitor.PulseAll(_sendQLock); }
-                ReleaseTilePipeline();
-                try { if (_netStream != null) _netStream.Close(); } catch { }
-                try { if (_tcp != null) _tcp.Close(); } catch { }
-                _netStream = null; _tcp = null;
-                if (wasAlive && _running) StatusText = endStatus;
-                NotifyWallChanged();
+                bool lostCopy = copies != null && copies.IsDelivering;
+                if (lostCopy || (LastClipTime > 0 && LastClipTime > _heard - 1.0)) ClipLost = true;
+                if (copies != null) copies.Close();
+                if (drops != null) drops.Close();
+                StopAudioPlayer();
+                lock (_sendQLock)
+                {
+                    if (_channel == link) { _channel = null; _sendQ.Clear(); _sendTail = null; _countedPending = 0; }
+                    if (Copies == copies) Copies = null;
+                    if (Drops == drops) Drops = null;
+                    Connected = false;
+                    Monitor.PulseAll(_sendQLock);
+                }
+                try { if (tcp != null) { try { tcp.Client.Shutdown(SocketShutdown.Both); } catch { } tcp.Close(); } } catch { }
+                if (sendThr != null && sendThr.IsAlive && Thread.CurrentThread != sendThr)
+                {
+                    try { sendThr.Join(250); } catch { }
+                }
+                if (pipelineInited) ReleaseTilePipeline();
+                try { if (link != null) link.Dispose(); } catch { }
             }
+        }
+
+        private LinkEnd HandleRefused(string said, bool proven, out string endStatus, out string refusal)
+        {
+            refusal = null;
+            said = said ?? "";
+            if (said.IndexOf("互控") >= 0 || said.IndexOf("正在控制") >= 0)
+            {
+                if (proven && said == LanProto.HostTakenReason)
+                {
+                    endStatus = LanProto.HostTakenReason + "（双击重新连接）";
+                    return LinkEnd.Final;
+                }
+                if (proven && !Reconnecting)
+                {
+                    _pendingAlertText = "【防双向互控死机保护】\n\n目标设备「" + Name + "」已自动拦截本次连接：\n" + LanProto.MutualBlockReason;
+                    if (_hWallWnd != IntPtr.Zero) PostMessage(_hWallWnd, WM_APP_TILE_ALERT, IntPtr.Zero, IntPtr.Zero);
+                }
+                endStatus = "已拦截: " + LanProto.MutualBlockReason;
+                return LinkEnd.Final;
+            }
+            if (said.IndexOf("不正确") >= 0 || said.IndexOf("密码错误") >= 0)
+            {
+                if (said.IndexOf("次数过多") >= 0)
+                {
+                    refusal = "密码错误次数过多，请一分钟后再试";
+                    endStatus = "连接失败: " + refusal + "（双击重试）";
+                    return LinkEnd.Lost;
+                }
+                if (UsedSavedPin && !Reconnecting)
+                {
+                    ClearTrustedPin(Key, Name);
+                    endStatus = "已记住的密码已失效，请重新输入对方最新密码";
+                    _repromptPinTile = this;
+                    if (_hWallWnd != IntPtr.Zero) PostMessage(_hWallWnd, WM_APP_REPROMPT_PIN, IntPtr.Zero, IntPtr.Zero);
+                    return LinkEnd.Final;
+                }
+                endStatus = "认证失败: 密码不正确（双击重输密码）";
+                return LinkEnd.Final;
+            }
+            string reason = said.IndexOf("次数过多") >= 0
+                ? "密码错误次数过多，请一分钟后再试"
+                : (proven ? LanProto.OneLine(said, 120) : "对方拒绝了连接");
+            refusal = reason;
+            endStatus = "连接失败: " + reason + "（双击重试）";
+            return LinkEnd.Lost;
         }
 
         private void NotifyWallChanged()
@@ -1672,24 +2114,54 @@ internal static class Program
         _hQualityMenu = CreatePopupMenu();
         AppendMenu(_hQualityMenu, 0x0000, new IntPtr(IDM_QUAL_AUTO), "自动切换画质 (推荐)\tCtrl+Alt+0");
         AppendMenu(_hQualityMenu, 0x0800, IntPtr.Zero, null);
-        AppendMenu(_hQualityMenu, 0x0000, new IntPtr(IDM_QUAL_1920), "1920 超清 (1920×1080 / Retina满宽)\tCtrl+Alt+1");
+        AppendMenu(_hQualityMenu, 0x0000, new IntPtr(IDM_QUAL_NATIVE), "原生画质 (最高 4K)\tCtrl+Alt+6");
+        AppendMenu(_hQualityMenu, 0x0000, new IntPtr(IDM_QUAL_2560), "2560 2K 超清\tCtrl+Alt+5");
+        AppendMenu(_hQualityMenu, 0x0000, new IntPtr(IDM_QUAL_1920), "1920 超清 (1920×1080)\tCtrl+Alt+1");
         AppendMenu(_hQualityMenu, 0x0000, new IntPtr(IDM_QUAL_1600), "1600 高清 (平衡流畅)\tCtrl+Alt+2");
         AppendMenu(_hQualityMenu, 0x0000, new IntPtr(IDM_QUAL_1280), "1280 流畅 (弱网/热点)\tCtrl+Alt+3");
         AppendMenu(_hQualityMenu, 0x0800, IntPtr.Zero, null);
         AppendMenu(_hQualityMenu, 0x0000, new IntPtr(IDM_REFRESH_FRAME), "强制刷新关键帧\tCtrl+Alt+R");
 
+        _hAudioMenu = CreatePopupMenu();
+        AppendMenu(_hAudioMenu, 0x0000, new IntPtr(IDM_AUDIO_PLAY), "🔊 播放远端声音\tCtrl+Alt+S");
+        AppendMenu(_hAudioMenu, 0x0000, new IntPtr(IDM_AUDIO_MUTE), "🔇 播放时静音对方扬声器\tCtrl+Alt+U");
+
         _hDisplayMenu = CreatePopupMenu();
         RefreshWallMenu();
+    }
+
+    private static byte GetDesiredSoundMode()
+    {
+        return _playRemoteSound ? (_muteRemoteSpeaker ? (byte)1 : (byte)2) : (byte)0;
+    }
+
+    private static void UpdateAllTileAudio()
+    {
+        foreach (MacTileSession t in _tiles) t.UpdateAudio();
     }
 
     private static void RefreshTileMenusFor(MacTileSession t)
     {
         if (_hQualityMenu == IntPtr.Zero || _hDisplayMenu == IntPtr.Zero) return;
         int qm = (t != null) ? t.PreferredQuality : 0;
+        bool sharp = (t != null && t.HostSharp);
+        EnableMenuItem(_hQualityMenu, IDM_QUAL_NATIVE, sharp ? 0x0000u : 0x0003u);
+        EnableMenuItem(_hQualityMenu, IDM_QUAL_2560, sharp ? 0x0000u : 0x0003u);
         CheckMenuItem(_hQualityMenu, IDM_QUAL_AUTO, (uint)(qm == 0 ? 0x0008 : 0x0000));
+        CheckMenuItem(_hQualityMenu, IDM_QUAL_NATIVE, (uint)(qm == 6 ? 0x0008 : 0x0000));
+        CheckMenuItem(_hQualityMenu, IDM_QUAL_2560, (uint)(qm == 5 ? 0x0008 : 0x0000));
         CheckMenuItem(_hQualityMenu, IDM_QUAL_1920, (uint)(qm == 1 ? 0x0008 : 0x0000));
         CheckMenuItem(_hQualityMenu, IDM_QUAL_1600, (uint)(qm == 2 ? 0x0008 : 0x0000));
         CheckMenuItem(_hQualityMenu, IDM_QUAL_1280, (uint)(qm == 3 ? 0x0008 : 0x0000));
+
+        if (_hAudioMenu != IntPtr.Zero)
+        {
+            bool enc = (t != null && t.IsEncrypted);
+            EnableMenuItem(_hAudioMenu, IDM_AUDIO_PLAY, enc ? 0x0000u : 0x0003u);
+            EnableMenuItem(_hAudioMenu, IDM_AUDIO_MUTE, (enc && _playRemoteSound) ? 0x0000u : 0x0003u);
+            CheckMenuItem(_hAudioMenu, IDM_AUDIO_PLAY, (uint)(_playRemoteSound ? 0x0008 : 0x0000));
+            CheckMenuItem(_hAudioMenu, IDM_AUDIO_MUTE, (uint)(_muteRemoteSpeaker ? 0x0008 : 0x0000));
+        }
 
         while (GetMenuItemCount(_hDisplayMenu) > 0) RemoveMenu(_hDisplayMenu, 0, 0x0400);
         string[] names = (t != null && t.DisplayNames != null) ? t.DisplayNames : new string[] { "屏幕 1" };
@@ -1748,16 +2220,30 @@ internal static class Program
             DotCol = 0, MonoFont = true
         });
         // 2. Host Status Pill
+        bool hostEnc = WinHostEngine.IsEncryptedSession;
         list.Add(new TopBarButton
         {
             Id = IDM_HOST_STATUS,
-            Label = controlled ? "正在被控 · 断开" : (hostReady ? (compact ? "可被控" : "本机可被控") : (compact ? "仅主控" : "仅主控模式")),
+            Label = controlled ? (hostEnc ? "🔒 正在被控 · 断开" : "⚠ 明文被控 · 断开") : (hostReady ? (compact ? "可被控" : "本机可被控") : (compact ? "仅主控" : "仅主控模式")),
             FillCol = controlled ? Rgb(58, 18, 32) : (hostReady ? Rgb(13, 44, 36) : Rgb(24, 32, 44)),
             HoverFillCol = controlled ? Rgb(84, 24, 44) : (hostReady ? Rgb(18, 62, 50) : Rgb(34, 45, 62)),
             BorderCol = controlled ? Rgb(244, 63, 94) : (hostReady ? Rgb(16, 185, 129) : Rgb(71, 85, 105)),
             TextCol = controlled ? Rgb(253, 164, 175) : (hostReady ? Rgb(110, 231, 183) : Rgb(148, 163, 184)),
             DotCol = controlled ? Rgb(244, 63, 94) : (hostReady ? Rgb(16, 185, 129) : Rgb(100, 116, 139)),
             MonoFont = false
+        });
+        // 2b. Version & Update Pill
+        string updTag = _latestUpdateTag;
+        bool hasUpd = !string.IsNullOrEmpty(updTag);
+        list.Add(new TopBarButton
+        {
+            Id = IDM_CHECK_UPDATE,
+            Label = hasUpd ? ("⬆ " + updTag) : ("v" + LanProto.AppVersion),
+            FillCol = hasUpd ? Rgb(48, 34, 12) : Rgb(18, 25, 38),
+            HoverFillCol = hasUpd ? Rgb(68, 46, 16) : Rgb(28, 38, 56),
+            BorderCol = hasUpd ? Rgb(245, 158, 11) : Rgb(42, 58, 82),
+            TextCol = hasUpd ? Rgb(253, 211, 77) : Rgb(148, 163, 184),
+            DotCol = 0, MonoFont = true
         });
         // 3. Fullscreen (always keep accessible; compact icon on narrow windows)
         list.Add(new TopBarButton
@@ -1778,9 +2264,11 @@ internal static class Program
                 BorderCol = Rgb(38, 53, 77), TextCol = Rgb(203, 213, 225), DotCol = 0, MonoFont = false
             });
             MacTileSession actT = _selectedTile;
-            string qLbl = (actT != null && actT.PreferredQuality == 1) ? "1920 ▾"
+            string qLbl = (actT != null && actT.PreferredQuality == 6) ? "原生 ▾"
+                : ((actT != null && actT.PreferredQuality == 5) ? "2560 ▾"
+                : ((actT != null && actT.PreferredQuality == 1) ? "1920 ▾"
                 : ((actT != null && actT.PreferredQuality == 2) ? "1600 ▾"
-                : ((actT != null && actT.PreferredQuality == 3) ? "1280 ▾" : "画质 ▾"));
+                : ((actT != null && actT.PreferredQuality == 3) ? "1280 ▾" : "画质 ▾"))));
             list.Add(new TopBarButton
             {
                 Id = IDM_TB_QUAL_MENU,
@@ -2100,13 +2588,20 @@ internal static class Program
                         uint mFill, mTxt, mBorder;
                         if (tile.Connected && tile.IsPoppedOut)
                         {
-                            metricTxt = string.Format("📺 独立大屏 · {0} FPS", tile.LastFps);
+                            string sec = tile.IsEncrypted ? "🔒 " : "⚠ ";
+                            metricTxt = string.Format("{0}大屏 · {1} FPS", sec, tile.LastFps);
                             mFill = Rgb(12, 42, 62); mBorder = Rgb(0, 210, 255); mTxt = Rgb(125, 224, 255);
                         }
                         else if (tile.Connected)
                         {
-                            metricTxt = string.Format("{0} FPS · {1:F0} ms", tile.LastFps, tile.LastRttMs);
+                            string sec = tile.IsEncrypted ? "🔒 " : "⚠ ";
+                            metricTxt = string.Format("{0}{1} FPS · {2:F0} ms", sec, tile.LastFps, tile.LastRttMs);
                             mFill = Rgb(12, 40, 34); mBorder = Rgb(16, 185, 129); mTxt = Rgb(110, 231, 183);
+                        }
+                        else if (tile.Reconnecting)
+                        {
+                            metricTxt = "自动重连中...";
+                            mFill = Rgb(44, 30, 12); mBorder = Rgb(245, 158, 11); mTxt = Rgb(253, 211, 77);
                         }
                         else if (tile.Connecting)
                         {
@@ -2412,6 +2907,7 @@ internal static class Program
         _tileByPlaceholder.Clear();
         _tileByPopout.Clear();
         _tileByPopoutBar.Clear();
+        _tileByXferBar.Clear();
         _focusedPopoutTile = null;
         _selectedTile = null;
     }
@@ -2469,13 +2965,17 @@ internal static class Program
 
         EnableDarkTitleBar(hPop);
         ApplyWindowIcons(hPop);
+        DragAcceptFiles(hPop, true);
         ShowWindow(hPop, 5);
 
         IntPtr hBar = CreateWindowEx(0, "LanMacPopoutBarClass", "",
             0x50000000, 0, 0, pw, PopoutBarHeight, hPop, IntPtr.Zero, _hInst, IntPtr.Zero);
+        IntPtr hXfer = CreateWindowEx(0, "LanMacXferBarClass", "",
+            0x40000000, 0, PopoutBarHeight, pw, XferBarHeight, hPop, IntPtr.Zero, _hInst, IntPtr.Zero);
 
         tile.PopoutHwnd = hPop;
         tile.PopoutTopBarHwnd = hBar;
+        tile.PopoutXferBarHwnd = hXfer;
         tile.IsPoppedOut = true;
         tile.IsZoomed = true;
         tile.PopoutMinimized = false;
@@ -2483,27 +2983,23 @@ internal static class Program
         tile.IsPaused = false;
         tile.PopoutHoverBtn = -1;
         tile.PopoutTracking = false;
+        tile.XferHoverBtn = -1;
+        tile.XferTracking = false;
         _tileByPopout[hPop] = tile;
         if (hBar != IntPtr.Zero) _tileByPopoutBar[hBar] = tile;
+        if (hXfer != IntPtr.Zero) _tileByXferBar[hXfer] = tile;
 
         // Zero-flash live D3D11 SwapChain reparenting into the new Big-Screen window!
         SetParent(tile.VideoHwnd, hPop);
         ShowWindow(tile.VideoHwnd, 5);
         LayoutPopoutWindow(tile);
 
-        // Upgrade ONLY this device from 480px@5fps grid sub-stream -> full 1920@60fps main stream (NEVER pauses other Big Screens!)
+        // Upgrade ONLY this device from 480px@5fps grid sub-stream -> full main stream (NEVER pauses other Big Screens!)
         if (tile.Connected)
         {
-            if (tile.PreferredQuality == 0)
-            {
-                tile.SendSetConfig(0x01, 1); // Instantly jump to 1920
-                tile.SendSetConfig(0x01, 0); // Keep Auto adaptation enabled
-            }
-            else
-            {
-                tile.SendSetConfig(0x01, (byte)tile.PreferredQuality);
-            }
+            tile.SendQuality();
             tile.SendSetConfig(0x06, 0);
+            tile.UpdateAudio();
             SyncLocalClipboardToTile(tile);
         }
 
@@ -2535,6 +3031,9 @@ internal static class Program
         tile.PopoutFullscreen = false;
         tile.PopoutHoverBtn = -1;
         tile.PopoutTracking = false;
+        tile.XferHoverBtn = -1;
+        tile.XferTracking = false;
+        tile.UpdateAudio();
 
         // CRITICAL: Reparent live VideoHwnd back to _hWallWnd BEFORE destroying PopoutHwnd!
         if (tile.VideoHwnd != IntPtr.Zero && IsWindow(tile.VideoHwnd) && _hWallWnd != IntPtr.Zero && IsWindow(_hWallWnd))
@@ -2543,10 +3042,13 @@ internal static class Program
         }
 
         IntPtr hBar = tile.PopoutTopBarHwnd;
+        IntPtr hXfer = tile.PopoutXferBarHwnd;
         IntPtr hPop = tile.PopoutHwnd;
         tile.PopoutTopBarHwnd = IntPtr.Zero;
+        tile.PopoutXferBarHwnd = IntPtr.Zero;
         tile.PopoutHwnd = IntPtr.Zero;
         if (hBar != IntPtr.Zero) { _tileByPopoutBar.Remove(hBar); if (IsWindow(hBar)) DestroyWindow(hBar); }
+        if (hXfer != IntPtr.Zero) { _tileByXferBar.Remove(hXfer); if (IsWindow(hXfer)) DestroyWindow(hXfer); }
         if (hPop != IntPtr.Zero) { _tileByPopout.Remove(hPop); if (IsWindow(hPop)) DestroyWindow(hPop); }
 
         // Downgrade ONLY this tile back to 480px@5fps grid thumbnail (other open Big Screens stay untouched!)
@@ -2587,6 +3089,19 @@ internal static class Program
                 InvalidateRect(tile.PopoutTopBarHwnd, IntPtr.Zero, false);
             }
         }
+        bool showXfer = false;
+        lock (tile.XferUiLock) { showXfer = (tile.ActiveTransfer != null && tile.ActiveTransfer.Kind != FileTransferStateKind.Idle); }
+        if (tile.PopoutXferBarHwnd != IntPtr.Zero)
+        {
+            if (showXfer && !tile.PopoutFullscreen)
+            {
+                ShowWindow(tile.PopoutXferBarHwnd, 5);
+                MoveWindow(tile.PopoutXferBarHwnd, 0, topOff, cw, XferBarHeight, true);
+                InvalidateRect(tile.PopoutXferBarHwnd, IntPtr.Zero, false);
+                topOff += XferBarHeight;
+            }
+            else ShowWindow(tile.PopoutXferBarHwnd, 0);
+        }
         if (tile.VideoHwnd != IntPtr.Zero)
         {
             ShowWindow(tile.VideoHwnd, 5);
@@ -2599,11 +3114,15 @@ internal static class Program
     {
         if (tile == null || !tile.IsPoppedOut || tile.PopoutHwnd == IntPtr.Zero) return;
         string osTag = tile.IsWindowsHost ? "[WIN] " : "[MAC] ";
+        string secTag = tile.IsEncrypted ? "🔒 " : "⚠明文 ";
         string dispTag = tile.DisplayCount > 1 ? string.Format(" [屏{0}/{1}]", tile.CurDisplayIdx + 1, tile.DisplayCount) : "";
         string qTag = tile.QualityMode == 0 ? "自动" : (tile.QualityMode == 4 ? "缩略" : "手动");
         string mode = (tile.DxvaActive ? "DXVA硬解" : "软解") + (tile.WanMode ? "|公网" : "");
-        SetWindowText(tile.PopoutHwnd, string.Format("LanMac Pro - {0}{1}{2} ({3}×{4} | {5} | {6} fps | {7:F1} ms | {8} | 点×缩回宫格)",
-            osTag, tile.Name, dispTag, tile.StreamW, tile.StreamH, qTag, tile.LastFps, tile.LastRttMs, mode));
+        string state = tile.Connected
+            ? string.Format("{0}×{1} | {2} | {3} fps | {4:F1} ms | {5}", tile.StreamW, tile.StreamH, qTag, tile.LastFps, tile.LastRttMs, mode)
+            : tile.StatusText;
+        SetWindowText(tile.PopoutHwnd, string.Format("LanMac Pro - {0}{1}{2}{3} ({4} | 点×缩回宫格)",
+            secTag, osTag, tile.Name, dispTag, state));
     }
 
     private sealed class FsFloatingBar
@@ -2624,7 +3143,7 @@ internal static class Program
     {
         FsFloatingBar bar = new FsFloatingBar { OwnerHwnd = ownerHwnd, Tile = tile, MonRect = monRect, Expanded = true, Pinned = false };
         int monW = Math.Max(400, monRect.Right - monRect.Left);
-        int bw = Math.Min(monW - 20, tile != null ? 510 : 390);
+        int bw = Math.Min(monW - 20, tile != null ? 580 : 390);
         int bh = 38;
         int bx = monRect.Left + (monW - bw) / 2;
         int by = monRect.Top;
@@ -2662,7 +3181,7 @@ internal static class Program
         if (bar == null || bar.Hwnd == IntPtr.Zero || !IsWindow(bar.Hwnd)) return;
         bar.Expanded = expand;
         int monW = Math.Max(400, bar.MonRect.Right - bar.MonRect.Left);
-        int bw = expand ? Math.Min(monW - 20, bar.Tile != null ? 510 : 390) : 164;
+        int bw = expand ? Math.Min(monW - 20, bar.Tile != null ? 580 : 390) : 164;
         int bh = expand ? 38 : 7;
         int bx = bar.MonRect.Left + (monW - bw) / 2;
         int by = bar.MonRect.Top;
@@ -2715,6 +3234,19 @@ internal static class Program
                 BorderCol = Rgb(44, 62, 88), TextCol = Rgb(220, 232, 245),
                 DotCol = 0, MonoFont = false
             });
+            if (bar.Tile.IsEncrypted)
+            {
+                list.Add(new TopBarButton
+                {
+                    Id = IDM_AUDIO_PLAY,
+                    Label = _playRemoteSound ? "🔊" : "🔇",
+                    FillCol = _playRemoteSound ? Rgb(13, 44, 36) : Rgb(20, 28, 42),
+                    HoverFillCol = _playRemoteSound ? Rgb(18, 62, 50) : Rgb(30, 42, 62),
+                    BorderCol = _playRemoteSound ? Rgb(16, 185, 129) : Rgb(44, 62, 88),
+                    TextCol = _playRemoteSound ? Rgb(110, 231, 183) : Rgb(180, 198, 220),
+                    DotCol = 0, MonoFont = false
+                });
+            }
         }
         int rightX = barW - 10;
         int btnH = 26;
@@ -2807,6 +3339,11 @@ internal static class Program
                         else if (id == IDM_POP_DOCK && bar.Tile != null)
                         {
                             DockTileBackToWall(bar.Tile);
+                        }
+                        else if (id == IDM_AUDIO_PLAY && bar.Tile != null)
+                        {
+                            TogglePlayRemoteSound();
+                            InvalidateRect(hWnd, IntPtr.Zero, false);
                         }
                         return IntPtr.Zero;
                     }
@@ -2921,12 +3458,25 @@ internal static class Program
                 if (!tile.PopoutFullscreen && lParam != IntPtr.Zero)
                 {
                     MINMAXINFO mmi = (MINMAXINFO)Marshal.PtrToStructure(lParam, typeof(MINMAXINFO));
-                    mmi.ptMinTrackSize.X = 520;
-                    mmi.ptMinTrackSize.Y = 340;
+                    mmi.ptMinTrackSize.X = 620;
+                    mmi.ptMinTrackSize.Y = 360;
                     Marshal.StructureToPtr(mmi, lParam, false);
                     return IntPtr.Zero;
                 }
                 break;
+            }
+            case WM_DROPFILES:
+            {
+                string[] dropped = WinClipboardFiles.ReadDropHandle(wParam);
+                DragFinish(wParam);
+                if (dropped.Length > 0)
+                {
+                    if (tile.Connected && tile.IsEncrypted && tile.Drops != null)
+                        tile.Drops.Offer(dropped, "drop");
+                    else
+                        tile.ShowTransferStatus(new FileTransferStatus { Kind = FileTransferStateKind.Failed, Message = "拖放传文件需要双方支持加密连接 (v5.0+)" }, PKT_DROP);
+                }
+                return IntPtr.Zero;
             }
             case WM_ACTIVATE:
             {
@@ -3032,15 +3582,28 @@ internal static class Program
             FillCol = Rgb(20, 28, 42), HoverFillCol = Rgb(30, 42, 62),
             BorderCol = Rgb(38, 53, 77), TextCol = Rgb(203, 213, 225), DotCol = 0, MonoFont = false
         });
-        string qLbl = tile.PreferredQuality == 1 ? "1920 ▾"
+        string qLbl = tile.PreferredQuality == 6 ? "原生 ▾"
+            : (tile.PreferredQuality == 5 ? "2560 ▾"
+            : (tile.PreferredQuality == 1 ? "1920 ▾"
             : (tile.PreferredQuality == 2 ? "1600 ▾"
-            : (tile.PreferredQuality == 3 ? "1280 ▾" : "画质 ▾"));
+            : (tile.PreferredQuality == 3 ? "1280 ▾" : "画质 ▾"))));
         list.Add(new TopBarButton
         {
             Id = IDM_TB_QUAL_MENU,
             Label = qLbl,
             FillCol = Rgb(20, 28, 42), HoverFillCol = Rgb(30, 42, 62),
             BorderCol = Rgb(38, 53, 77), TextCol = Rgb(203, 213, 225), DotCol = 0, MonoFont = false
+        });
+        bool audioOn = tile.IsEncrypted && _playRemoteSound;
+        list.Add(new TopBarButton
+        {
+            Id = IDM_TB_AUDIO_MENU,
+            Label = audioOn ? (_muteRemoteSpeaker ? "🔊 静音远端 ▾" : "🔊 声音开 ▾") : "🔇 声音 ▾",
+            FillCol = audioOn ? Rgb(13, 44, 36) : Rgb(20, 28, 42),
+            HoverFillCol = audioOn ? Rgb(18, 62, 50) : Rgb(30, 42, 62),
+            BorderCol = audioOn ? Rgb(16, 185, 129) : Rgb(38, 53, 77),
+            TextCol = audioOn ? Rgb(110, 231, 183) : Rgb(203, 213, 225),
+            DotCol = 0, MonoFont = false
         });
         list.Add(new TopBarButton
         {
@@ -3112,12 +3675,12 @@ internal static class Program
                         int id = tile.PopoutBtns[i].Id;
                         if (id == IDM_POP_DOCK) DockTileBackToWall(tile);
                         else if (id == IDM_POP_FULL) TogglePopoutFullscreen(tile);
-                        else if (id == IDM_TB_QUAL_MENU || id == IDM_TB_DISP_MENU)
+                        else if (id == IDM_TB_QUAL_MENU || id == IDM_TB_DISP_MENU || id == IDM_TB_AUDIO_MENU)
                         {
                             POINT pt = new POINT { X = r.Left, Y = r.Bottom + 4 };
                             ClientToScreen(hWnd, ref pt);
                             RefreshTileMenusFor(tile);
-                            IntPtr menu = (id == IDM_TB_QUAL_MENU) ? _hQualityMenu : _hDisplayMenu;
+                            IntPtr menu = (id == IDM_TB_QUAL_MENU) ? _hQualityMenu : ((id == IDM_TB_AUDIO_MENU) ? _hAudioMenu : _hDisplayMenu);
                             SetForegroundWindow(tile.PopoutHwnd);
                             TrackPopupMenu(menu, 0x0002, pt.X, pt.Y, 0, tile.PopoutHwnd, IntPtr.Zero);
                         }
@@ -3190,15 +3753,20 @@ internal static class Program
 
                         if (cx + 120 < maxLeftX)
                         {
+                            string secS = tile.IsEncrypted ? "🔒 " : "⚠明文 ";
                             string dispS = tile.DisplayCount > 1 ? string.Format(" · 屏{0}/{1}", tile.CurDisplayIdx + 1, tile.DisplayCount) : "";
-                            string stat = string.Format("{0}×{1} · {2}fps · {3:F0}ms{4} · {5}",
-                                tile.StreamW, tile.StreamH, tile.LastFps, tile.LastRttMs, dispS, tile.DxvaActive ? "DXVA" : "CPU");
+                            string stat = tile.Connected
+                                ? string.Format("{0}{1}×{2} · {3}fps · {4:F0}ms{5}", secS, tile.StreamW, tile.StreamH, tile.LastFps, tile.LastRttMs, dispS)
+                                : tile.StatusText;
                             int sw = Math.Min(maxLeftX - cx, MeasureTextWidth(memDc, _hFontMono, stat) + 22);
                             if (sw > 80)
                             {
-                                FillRoundPill(memDc, cx, 8, cx + sw, h - 8, 9, Rgb(12, 34, 48), Rgb(18, 120, 152), 1);
+                                uint sFill = tile.Connected ? (tile.IsEncrypted ? Rgb(12, 34, 48) : Rgb(48, 32, 12)) : Rgb(44, 30, 12);
+                                uint sBdr = tile.Connected ? (tile.IsEncrypted ? Rgb(18, 120, 152) : Rgb(217, 119, 6)) : Rgb(245, 158, 11);
+                                uint sTxt = tile.Connected ? (tile.IsEncrypted ? Rgb(125, 211, 252) : Rgb(253, 211, 77)) : Rgb(253, 211, 77);
+                                FillRoundPill(memDc, cx, 8, cx + sw, h - 8, 9, sFill, sBdr, 1);
                                 SelectObject(memDc, _hFontMono);
-                                SetTextColor(memDc, Rgb(125, 211, 252));
+                                SetTextColor(memDc, sTxt);
                                 RECT sr = new RECT { Left = cx + 8, Top = 8, Right = cx + sw - 8, Bottom = h - 8 };
                                 DrawText(memDc, stat, -1, ref sr, 0x00008025);
                             }
@@ -3214,6 +3782,180 @@ internal static class Program
                             SetTextColor(memDc, b.TextCol);
                             RECT tr = b.Rect;
                             DrawText(memDc, b.Label, -1, ref tr, 0x0025);
+                        }
+                        SelectObject(memDc, oldF);
+                        BitBlt(hdc, 0, 0, w, h, memDc, 0, 0, 0x00CC0020u);
+                    }
+                    finally { SelectObject(memDc, oldBmp); DeleteObject(memBmp); DeleteDC(memDc); }
+                }
+                EndPaint(hWnd, ref ps);
+                return IntPtr.Zero;
+            }
+        }
+        return DefWindowProc(hWnd, msg, wParam, lParam);
+    }
+
+    private static string FormatByteSize(long bytes)
+    {
+        if (bytes < 1024) return bytes + " B";
+        if (bytes < 1024 * 1024) return string.Format("{0:F1} KB", bytes / 1024.0);
+        if (bytes < 1024L * 1024 * 1024) return string.Format("{0:F1} MB", bytes / (1024.0 * 1024.0));
+        return string.Format("{0:F2} GB", bytes / (1024.0 * 1024.0 * 1024.0));
+    }
+
+    private static IntPtr XferBarWndProc(IntPtr hWnd, uint msg, IntPtr wParam, IntPtr lParam)
+    {
+        MacTileSession tile;
+        if (!_tileByXferBar.TryGetValue(hWnd, out tile)) return DefWindowProc(hWnd, msg, wParam, lParam);
+        switch (msg)
+        {
+            case WM_ERASEBKGND: return new IntPtr(1);
+            case WM_SETCURSOR: SetCursor(tile.XferHoverBtn >= 0 ? _hCurHand : _hCurArrow); return new IntPtr(1);
+            case WM_MOUSEMOVE:
+            {
+                if (!tile.XferTracking)
+                {
+                    TRACKMOUSEEVENT tme = new TRACKMOUSEEVENT { cbSize = (uint)Marshal.SizeOf(typeof(TRACKMOUSEEVENT)), dwFlags = 2, hwndTrack = hWnd };
+                    TrackMouseEvent(ref tme);
+                    tile.XferTracking = true;
+                }
+                int mx = (short)(lParam.ToInt64() & 0xFFFF);
+                int my = (short)((lParam.ToInt64() >> 16) & 0xFFFF);
+                int hit = -1;
+                for (int i = 0; i < tile.XferBtns.Length; i++)
+                {
+                    RECT r = tile.XferBtns[i].Rect;
+                    if (mx >= r.Left && mx <= r.Right && my >= r.Top && my <= r.Bottom) { hit = i; break; }
+                }
+                if (hit != tile.XferHoverBtn) { tile.XferHoverBtn = hit; InvalidateRect(hWnd, IntPtr.Zero, false); }
+                return IntPtr.Zero;
+            }
+            case WM_MOUSELEAVE:
+                tile.XferTracking = false;
+                if (tile.XferHoverBtn != -1) { tile.XferHoverBtn = -1; InvalidateRect(hWnd, IntPtr.Zero, false); }
+                return IntPtr.Zero;
+            case WM_LBUTTONDOWN:
+            {
+                int mx = (short)(lParam.ToInt64() & 0xFFFF);
+                int my = (short)((lParam.ToInt64() >> 16) & 0xFFFF);
+                for (int i = 0; i < tile.XferBtns.Length; i++)
+                {
+                    RECT r = tile.XferBtns[i].Rect;
+                    if (mx >= r.Left && mx <= r.Right && my >= r.Top && my <= r.Bottom)
+                    {
+                        int id = tile.XferBtns[i].Id;
+                        byte lane;
+                        FileTransferStatus st;
+                        lock (tile.XferUiLock) { lane = tile.ActiveTransferLane; st = tile.ActiveTransfer; }
+                        FileExchange ex = (lane == PKT_DROP) ? tile.Drops : tile.Copies;
+                        if (id == IDM_XFER_FETCH && ex != null) ex.Fetch();
+                        else if (id == IDM_XFER_CANCEL)
+                        {
+                            if (st != null && (st.Kind == FileTransferStateKind.Sending || st.Kind == FileTransferStateKind.Receiving || st.Kind == FileTransferStateKind.Waiting) && ex != null)
+                                ex.Cancel();
+                            else
+                                tile.ClearTransferUi();
+                        }
+                        return IntPtr.Zero;
+                    }
+                }
+                return IntPtr.Zero;
+            }
+            case WM_PAINT:
+            {
+                PAINTSTRUCT ps;
+                IntPtr hdc = BeginPaint(hWnd, out ps);
+                if (hdc != IntPtr.Zero)
+                {
+                    RECT cr; GetClientRect(hWnd, out cr);
+                    int w = Math.Max(1, cr.Right - cr.Left), h = Math.Max(1, cr.Bottom - cr.Top);
+                    IntPtr memDc = CreateCompatibleDC(hdc);
+                    IntPtr memBmp = CreateCompatibleBitmap(hdc, w, h);
+                    IntPtr oldBmp = SelectObject(memDc, memBmp);
+                    try
+                    {
+                        FileTransferStatus st;
+                        lock (tile.XferUiLock) { st = tile.ActiveTransfer; }
+                        bool isErr = st != null && st.Kind == FileTransferStateKind.Failed;
+                        bool isOk = st != null && st.Kind == FileTransferStateKind.Finished;
+                        uint bgCol = isErr ? Rgb(44, 16, 24) : (isOk ? Rgb(12, 36, 30) : Rgb(14, 26, 40));
+                        IntPtr bgBr = CreateSolidBrush(bgCol);
+                        FillRect(memDc, ref cr, bgBr);
+                        DeleteObject(bgBr);
+
+                        if (st != null && (st.Kind == FileTransferStateKind.Sending || st.Kind == FileTransferStateKind.Receiving))
+                        {
+                            int pw = (int)Math.Round(w * Math.Max(0.0, Math.Min(1.0, st.Progress)));
+                            if (pw > 0)
+                            {
+                                RECT pr = new RECT { Left = 0, Top = h - 3, Right = pw, Bottom = h };
+                                IntPtr pBr = CreateSolidBrush(Rgb(0, 210, 255));
+                                FillRect(memDc, ref pr, pBr);
+                                DeleteObject(pBr);
+                            }
+                        }
+
+                        var btns = new List<TopBarButton>();
+                        int rightX = w - 10;
+                        if (st != null)
+                        {
+                            string cancelLbl = (st.Kind == FileTransferStateKind.Finished || st.Kind == FileTransferStateKind.Failed) ? "×" : "取消";
+                            btns.Add(new TopBarButton
+                            {
+                                Id = IDM_XFER_CANCEL, Label = cancelLbl,
+                                FillCol = Rgb(24, 34, 50), HoverFillCol = Rgb(38, 52, 74),
+                                BorderCol = Rgb(54, 72, 98), TextCol = Rgb(203, 213, 225)
+                            });
+                            if (st.Kind == FileTransferStateKind.Waiting)
+                            {
+                                btns.Add(new TopBarButton
+                                {
+                                    Id = IDM_XFER_FETCH, Label = "立即获取",
+                                    FillCol = Rgb(0, 128, 176), HoverFillCol = Rgb(0, 165, 220),
+                                    BorderCol = Rgb(0, 216, 255), TextCol = Rgb(255, 255, 255)
+                                });
+                            }
+                        }
+                        TopBarButton[] arr = new TopBarButton[btns.Count];
+                        for (int i = 0; i < btns.Count; i++)
+                        {
+                            TopBarButton b = btns[i];
+                            int bw = MeasureTextWidth(memDc, _hFontSmall, b.Label) + 16;
+                            b.Rect = new RECT { Left = rightX - bw, Top = 4, Right = rightX, Bottom = h - 4 };
+                            rightX -= (bw + 6);
+                            arr[i] = b;
+                        }
+                        tile.XferBtns = arr;
+
+                        string text = "";
+                        if (st != null)
+                        {
+                            switch (st.Kind)
+                            {
+                                case FileTransferStateKind.Ready: text = string.Format("📦 已复制{0} ({1})，在对方粘贴时开始传送", st.Title, FormatByteSize(st.TotalBytes)); break;
+                                case FileTransferStateKind.Waiting: text = string.Format("📥 对方复制了{0} ({1})", st.Title, FormatByteSize(st.TotalBytes)); break;
+                                case FileTransferStateKind.Sending: text = string.Format("⬆ 正在发送{0} · {1:F0}%", st.Title, st.Progress * 100.0); break;
+                                case FileTransferStateKind.Receiving: text = string.Format("⬇ 正在接收{0} · {1:F0}%", st.Title, st.Progress * 100.0); break;
+                                case FileTransferStateKind.Finished: text = "✓ " + st.Message; break;
+                                case FileTransferStateKind.Failed: text = "⚠ " + st.Message; break;
+                            }
+                        }
+
+                        SetBkMode(memDc, 1);
+                        IntPtr oldF = SelectObject(memDc, _hFontSmall);
+                        SetTextColor(memDc, isErr ? Rgb(253, 164, 175) : (isOk ? Rgb(110, 231, 183) : Rgb(186, 230, 253)));
+                        RECT tr = new RECT { Left = 14, Top = 0, Right = Math.Max(40, rightX - 6), Bottom = h };
+                        DrawText(memDc, text, -1, ref tr, 0x00008024);
+
+                        for (int i = 0; i < arr.Length; i++)
+                        {
+                            TopBarButton b = arr[i];
+                            bool hov = (i == tile.XferHoverBtn);
+                            FillRoundPill(memDc, b.Rect.Left, b.Rect.Top, b.Rect.Right, b.Rect.Bottom, 8,
+                                hov ? b.HoverFillCol : b.FillCol, hov ? Rgb(56, 224, 255) : b.BorderCol, 1);
+                            SetTextColor(memDc, b.TextCol);
+                            RECT br = b.Rect;
+                            DrawText(memDc, b.Label, -1, ref br, 0x0025);
                         }
                         SelectObject(memDc, oldF);
                         BitBlt(hdc, 0, 0, w, h, memDc, 0, 0, 0x00CC0020u);
@@ -3581,10 +4323,22 @@ internal static class Program
                 int tid = wParam.ToInt32();
                 if (tid == 1)
                 {
+                    double nowSec = LanProto.SteadyTime();
                     foreach (MacTileSession t in _tiles)
                     {
                         t.LastFps = (int)Interlocked.Exchange(ref t.FrameCount, 0);
                         t.SendPing();
+                        t.UpdateAudio();
+                        bool expired = false;
+                        lock (t.XferUiLock)
+                        {
+                            if (t.ActiveTransfer != null && t.TransferHideAt > 0 && nowSec >= t.TransferHideAt)
+                            {
+                                t.ActiveTransfer = null; t.ActiveTransferLane = 0; t.TransferHideAt = 0;
+                                expired = true;
+                            }
+                        }
+                        if (expired && t.IsPoppedOut) LayoutPopoutWindow(t);
                     }
                     UpdateTileHeadersAndTitle();
                 }
@@ -3642,11 +4396,99 @@ internal static class Program
                 return IntPtr.Zero;
             }
 
+            case WM_APP_ASK_PLAIN:
+            {
+                MacTileSession pt; bool usedEnc;
+                lock (_plainAskLock) { pt = _askPlainTile; usedEnc = _askPlainUsedEnc; _askPlainTile = null; }
+                if (pt != null && !pt.Connected)
+                {
+                    string prompt = usedEnc
+                        ? ("【安全警告】\n\n「" + pt.Name + "」之前使用过端到端加密，但本次对方拒绝加密。\n这可能是对方重装了旧版，也可能是网络中存在拦截。\n\n是否确认这是一台未加密设备，并允许明文连接？")
+                        : ("「" + pt.Name + "」运行旧版 LanMac，不支持端到端加密（密码将明文传输，且不支持传文件和远端声音）。\n\n是否允许以明文方式连接此设备？");
+                    if (MessageBox(hWnd, prompt, AppTitle + " - 加密安全确认", 0x0134) == 6)
+                    {
+                        if (usedEnc) LinkMemory.Forget(pt.Key, pt.Name);
+                        LinkMemory.AllowPlain(pt.Key, pt.Name);
+                        if (EnsureOutboundAllowed(pt.Name)) pt.ConnectWithPin(pt.Pin, pt.UsedSavedPin);
+                    }
+                }
+                return IntPtr.Zero;
+            }
+
+            case WM_APP_TRANSFER_UI:
+            {
+                foreach (MacTileSession t in _tiles)
+                {
+                    if (t.IsPoppedOut) LayoutPopoutWindow(t);
+                }
+                return IntPtr.Zero;
+            }
+
+            case WM_APP_DELAYED_PASTE:
+            {
+                MacTileSession pt;
+                lock (_pasteLock) { pt = _pendingPasteTile; _pendingPasteTile = null; }
+                if (pt != null && pt.Connected && pt.IsPoppedOut)
+                {
+                    ushort modVk = (!pt.IsWindowsHost && _ctrlAsCmd) ? (ushort)0x5B : (ushort)0x11;
+                    bool modExt = (modVk == 0x5B);
+                    pt.SendKeyRaw(modVk, 0, true, modExt);
+                    pt.SendKeyRaw(0x56, 0, true, false);
+                    pt.SendKeyRaw(0x56, 0, false, false);
+                    if ((GetAsyncKeyState(0x11) & 0x8000) == 0) pt.SendKeyRaw(modVk, 0, false, modExt);
+                }
+                return IntPtr.Zero;
+            }
+
+            case WM_APP_APPLY_FILES:
+            {
+                while (true)
+                {
+                    PendingFileApply job = null;
+                    lock (_applyFilesLock) { if (_pendingFileApplies.Count > 0) job = _pendingFileApplies.Dequeue(); }
+                    if (job == null) break;
+                    try
+                    {
+                        uint seq = WinClipboardFiles.WriteFilesOrImage(hWnd, job.Purpose, job.Paths);
+                        job.Tile.LastClipSeq = seq;
+                        job.Tile.LastClipText = "";
+                        _lastRemoteClip = "";
+                    }
+                    catch (Exception ex) { job.Error = ex; }
+                    finally { job.Done.Set(); }
+                }
+                return IntPtr.Zero;
+            }
+
+            case WM_APP_UPDATE_INFO:
+            {
+                string msgTxt = Interlocked.Exchange(ref _pendingUpdateMsg, null);
+                if (_hTopBar != IntPtr.Zero) InvalidateRect(_hTopBar, IntPtr.Zero, false);
+                if (!string.IsNullOrEmpty(msgTxt))
+                {
+                    string tag = _latestUpdateTag;
+                    if (!string.IsNullOrEmpty(tag))
+                    {
+                        if (MessageBox(hWnd, msgTxt, AppTitle + " - 发现新版本", 0x0044) == 6)
+                        {
+                            try { Process.Start("https://github.com/jiagnhu/LanMac-Pro/releases/latest"); } catch { }
+                        }
+                    }
+                    else
+                    {
+                        MessageBox(hWnd, msgTxt, AppTitle + " - 检查更新", 0x0040);
+                    }
+                }
+                return IntPtr.Zero;
+            }
+
             case WM_APP_SET_CLIP:
                 if (_pendingClipText != null)
                 {
                     _lastRemoteClip = _pendingClipText;
                     SetWindowsClipboardText(hWnd, _pendingClipText);
+                    uint seq = GetClipboardSequenceNumber();
+                    if (_focusedPopoutTile != null) { _focusedPopoutTile.LastClipSeq = seq; _focusedPopoutTile.LastClipText = _pendingClipText; }
                 }
                 return IntPtr.Zero;
 
@@ -3717,7 +4559,8 @@ internal static class Program
     private static void ExitApplication(IntPtr hWnd)
     {
         DestroyFsBar(ref _wallFsBar);
-        WinHostEngine.Stop();
+        WinHostEngine.Stop(1);
+        WinHostSpeaker.RestoreAll();
         StopManagedEasyTier();
         KillTimer(hWnd, new IntPtr(1));
         KillTimer(hWnd, new IntPtr(2));
@@ -3785,7 +4628,26 @@ internal static class Program
         }
         else if (id == IDM_CTX_REMOVE && _selectedTile != null) RemoveTile(_selectedTile);
         else if (id == IDM_FULLSCREEN) ToggleFullscreen(hWnd);
+        else if (id == IDM_CHECK_UPDATE) StartUpdateCheckAsync(true);
+        else if (id == IDM_AUDIO_PLAY) TogglePlayRemoteSound();
+        else if (id == IDM_AUDIO_MUTE) ToggleMuteRemoteSpeaker();
         else HandleTileCommand(hWnd, id, _selectedTile);
+    }
+
+    private static void TogglePlayRemoteSound()
+    {
+        _playRemoteSound = !_playRemoteSound;
+        SaveSettings();
+        UpdateAllTileAudio();
+        RefreshWallMenu();
+    }
+
+    private static void ToggleMuteRemoteSpeaker()
+    {
+        _muteRemoteSpeaker = !_muteRemoteSpeaker;
+        SaveSettings();
+        UpdateAllTileAudio();
+        RefreshWallMenu();
     }
 
     private static void HandleTileCommand(IntPtr ownerHwnd, int id, MacTileSession t)
@@ -3793,13 +4655,17 @@ internal static class Program
         if (t == null) return;
         if (id == IDM_POP_DOCK) { DockTileBackToWall(t); return; }
         if (id == IDM_POP_FULL) { TogglePopoutFullscreen(t); return; }
+        if (id == IDM_AUDIO_PLAY) { TogglePlayRemoteSound(); return; }
+        if (id == IDM_AUDIO_MUTE) { ToggleMuteRemoteSpeaker(); return; }
         if (id == IDM_REFRESH_FRAME) { t.SendPacket(PKT_REQ_KEYFRAME, null); return; }
         if (!t.Connected) return;
 
-        if (id == IDM_QUAL_AUTO) { t.PreferredQuality = 0; if (t.IsPoppedOut) { t.SendSetConfig(0x01, 1); t.SendSetConfig(0x01, 0); } RefreshWallMenu(); }
-        else if (id == IDM_QUAL_1920) { t.PreferredQuality = 1; if (t.IsPoppedOut) t.SendSetConfig(0x01, 1); RefreshWallMenu(); }
-        else if (id == IDM_QUAL_1600) { t.PreferredQuality = 2; if (t.IsPoppedOut) t.SendSetConfig(0x01, 2); RefreshWallMenu(); }
-        else if (id == IDM_QUAL_1280) { t.PreferredQuality = 3; if (t.IsPoppedOut) t.SendSetConfig(0x01, 3); RefreshWallMenu(); }
+        if (id == IDM_QUAL_AUTO) { t.PreferredQuality = 0; if (t.IsPoppedOut) t.SendQuality(); RefreshWallMenu(); }
+        else if (id == IDM_QUAL_NATIVE) { t.PreferredQuality = 6; if (t.IsPoppedOut) t.SendQuality(); RefreshWallMenu(); }
+        else if (id == IDM_QUAL_2560) { t.PreferredQuality = 5; if (t.IsPoppedOut) t.SendQuality(); RefreshWallMenu(); }
+        else if (id == IDM_QUAL_1920) { t.PreferredQuality = 1; if (t.IsPoppedOut) t.SendQuality(); RefreshWallMenu(); }
+        else if (id == IDM_QUAL_1600) { t.PreferredQuality = 2; if (t.IsPoppedOut) t.SendQuality(); RefreshWallMenu(); }
+        else if (id == IDM_QUAL_1280) { t.PreferredQuality = 3; if (t.IsPoppedOut) t.SendQuality(); RefreshWallMenu(); }
         else if (id == IDM_DISP_NEXT) t.SendSetConfig(0x03, 0);
         else if (id == IDM_DISP_REFRESH) t.SendSetConfig(0x05, 0);
         else if (id == IDM_SPACE_PREV) t.SendSetConfig(0x04, 0);
@@ -3921,16 +4787,23 @@ internal static class Program
                         if (vk == 0x47) { DockTileBackToWall(tile); return IntPtr.Zero; } // Ctrl+Alt+G -> Dock THIS Big Screen back to Grid!
                         if (vk == 0x46) { tile.ReleaseModifiers(); TogglePopoutFullscreen(tile); return IntPtr.Zero; }
                         if (vk == 0x1B && tile.PopoutFullscreen) { tile.ReleaseModifiers(); TogglePopoutFullscreen(tile); return IntPtr.Zero; }
-                        if (vk == 0x30) { tile.ReleaseModifiers(); tile.PreferredQuality = 0; tile.SendSetConfig(0x01, 0); RefreshWallMenu(); return IntPtr.Zero; }
-                        if (vk == 0x31) { tile.ReleaseModifiers(); tile.PreferredQuality = 1; tile.SendSetConfig(0x01, 1); RefreshWallMenu(); return IntPtr.Zero; }
-                        if (vk == 0x32) { tile.ReleaseModifiers(); tile.PreferredQuality = 2; tile.SendSetConfig(0x01, 2); RefreshWallMenu(); return IntPtr.Zero; }
-                        if (vk == 0x33) { tile.ReleaseModifiers(); tile.PreferredQuality = 3; tile.SendSetConfig(0x01, 3); RefreshWallMenu(); return IntPtr.Zero; }
+                        if (vk == 0x30) { tile.ReleaseModifiers(); tile.PreferredQuality = 0; tile.SendQuality(); RefreshWallMenu(); return IntPtr.Zero; }
+                        if (vk == 0x31) { tile.ReleaseModifiers(); tile.PreferredQuality = 1; tile.SendQuality(); RefreshWallMenu(); return IntPtr.Zero; }
+                        if (vk == 0x32) { tile.ReleaseModifiers(); tile.PreferredQuality = 2; tile.SendQuality(); RefreshWallMenu(); return IntPtr.Zero; }
+                        if (vk == 0x33) { tile.ReleaseModifiers(); tile.PreferredQuality = 3; tile.SendQuality(); RefreshWallMenu(); return IntPtr.Zero; }
+                        if (vk == 0x35 && tile.HostSharp) { tile.ReleaseModifiers(); tile.PreferredQuality = 5; tile.SendQuality(); RefreshWallMenu(); return IntPtr.Zero; }
+                        if (vk == 0x36 && tile.HostSharp) { tile.ReleaseModifiers(); tile.PreferredQuality = 6; tile.SendQuality(); RefreshWallMenu(); return IntPtr.Zero; }
+                        if (vk == 0x53 && tile.IsEncrypted) { tile.ReleaseModifiers(); TogglePlayRemoteSound(); return IntPtr.Zero; }
+                        if (vk == 0x55 && tile.IsEncrypted) { tile.ReleaseModifiers(); ToggleMuteRemoteSpeaker(); return IntPtr.Zero; }
                         if (vk == 0x4D) { tile.ReleaseModifiers(); tile.SendSetConfig(0x03, 0); return IntPtr.Zero; }
                         if (vk == 0xDB) { tile.ReleaseModifiers(); tile.SendSetConfig(0x04, 0); return IntPtr.Zero; }
                         if (vk == 0xDD) { tile.ReleaseModifiers(); tile.SendSetConfig(0x04, 1); return IntPtr.Zero; }
                         if (vk == 0x52) { tile.ReleaseModifiers(); tile.SendPacket(PKT_REQ_KEYFRAME, null); return IntPtr.Zero; }
                         if (vk == 0x20) { tile.ReleaseModifiers(); tile.SendSetConfig(0x07, 2); return IntPtr.Zero; } // Ctrl+Alt+Space -> Switch Remote IME!
                     }
+                    // Hold Ctrl+V briefly if copied files/image are still arriving on remote machine
+                    if (ctrl && !alt && vk == 0x56 && tile.PasteWhenDelivered()) return IntPtr.Zero;
+                    if (vk != 0x10 && vk != 0x11 && vk != 0x12 && vk != 0x5B && vk != 0x5C) tile.ForgetPaste();
                     tile.SendKey(vk, scan, true, ext);
                 }
                 return IntPtr.Zero;
@@ -5062,12 +5935,42 @@ internal static class Program
         return true;
     }
 
+    private static void ApplyRemoteFilesOnUiThread(MacTileSession tile, string purpose, string[] paths)
+    {
+        if (_hWallWnd == IntPtr.Zero) throw new TransferException("窗口未就绪。");
+        var job = new PendingFileApply { Tile = tile, Purpose = purpose, Paths = paths };
+        lock (_applyFilesLock) { _pendingFileApplies.Enqueue(job); }
+        PostMessage(_hWallWnd, WM_APP_APPLY_FILES, IntPtr.Zero, IntPtr.Zero);
+        if (!job.Done.WaitOne(10000)) throw new TransferException("写入剪贴板超时。");
+        if (job.Error != null) throw job.Error;
+    }
+
     private static void SyncLocalClipboardToTile(MacTileSession tile)
     {
         if (tile == null || !tile.Connected) return;
-        string txt = GetWindowsClipboardText(_hWallWnd);
-        if (!string.IsNullOrEmpty(txt) && txt != _lastRemoteClip && txt.Length <= 131072)
+        uint seq = GetClipboardSequenceNumber();
+        if (!tile.ClipLost && tile.LastClipSeq == seq) return;
+        tile.ClipLost = false;
+        tile.LastClipSeq = seq;
+        tile.LastClipTime = LanProto.SteadyTime();
+
+        FileExchange cpy = tile.Copies;
+        if (cpy != null)
         {
+            string purpose; Func<string[]> factory;
+            if (WinClipboardFiles.TryReadFilesOrImage(_hWallWnd, out purpose, out factory))
+            {
+                tile.LastClipText = "";
+                cpy.Offer(purpose, factory);
+                return;
+            }
+            if (WinClipboardFiles.HasTextOnly()) cpy.Withdraw();
+        }
+        if (!WinClipboardFiles.HasTextOnly()) return;
+        string txt = GetWindowsClipboardText(_hWallWnd);
+        if (!string.IsNullOrEmpty(txt) && txt != tile.LastClipText && txt != _lastRemoteClip && txt.Length <= 131072)
+        {
+            tile.LastClipText = txt;
             _lastRemoteClip = txt;
             tile.SendPacket(PKT_CLIP_TEXT, Encoding.UTF8.GetBytes(txt));
         }
@@ -5076,12 +5979,72 @@ internal static class Program
     private static void ForceSyncLocalClipboardToTile(MacTileSession tile)
     {
         if (tile == null || !tile.Connected) return;
-        string txt = GetWindowsClipboardText(_hWallWnd);
-        if (!string.IsNullOrEmpty(txt) && txt.Length <= 131072)
+        tile.LastClipSeq = 0;
+        tile.LastClipText = "";
+        _lastRemoteClip = "";
+        SyncLocalClipboardToTile(tile);
+    }
+
+    private static int CompareVersions(string a, string b)
+    {
+        string[] pa = (a ?? "").TrimStart('v', 'V').Split('.');
+        string[] pb = (b ?? "").TrimStart('v', 'V').Split('.');
+        int n = Math.Max(pa.Length, pb.Length);
+        for (int i = 0; i < n; i++)
         {
-            _lastRemoteClip = txt;
-            tile.SendPacket(PKT_CLIP_TEXT, Encoding.UTF8.GetBytes(txt));
+            int va = 0, vb = 0;
+            if (i < pa.Length) int.TryParse(pa[i], out va);
+            if (i < pb.Length) int.TryParse(pb[i], out vb);
+            if (va != vb) return va.CompareTo(vb);
         }
+        return 0;
+    }
+
+    private static void StartUpdateCheckAsync(bool userInitiated)
+    {
+        if (_updateCheckBusy) return;
+        _updateCheckBusy = true;
+        ThreadPool.QueueUserWorkItem(_ =>
+        {
+            try
+            {
+                ServicePointManager.SecurityProtocol = (SecurityProtocolType)3072; // TLS 1.2
+                var req = (HttpWebRequest)WebRequest.Create("https://github.com/jiagnhu/LanMac-Pro/releases/latest");
+                req.Method = "HEAD";
+                req.AllowAutoRedirect = true;
+                req.Timeout = 10000;
+                req.UserAgent = "LanMacPro/" + LanProto.AppVersion;
+                string latestTag = null;
+                using (var resp = (HttpWebResponse)req.GetResponse())
+                {
+                    string finalUrl = resp.ResponseUri != null ? resp.ResponseUri.AbsoluteUri : "";
+                    int idx = finalUrl.LastIndexOf("/tag/", StringComparison.OrdinalIgnoreCase);
+                    if (idx >= 0) latestTag = finalUrl.Substring(idx + 5).Trim('/');
+                }
+                if (!string.IsNullOrEmpty(latestTag) && CompareVersions(latestTag, LanProto.AppVersion) > 0)
+                {
+                    _latestUpdateTag = latestTag;
+                    if (userInitiated)
+                        _pendingUpdateMsg = string.Format("发现新版本 {0}（当前版本 v{1}）。\n\n是否打开 GitHub 发布页下载更新？", latestTag, LanProto.AppVersion);
+                }
+                else
+                {
+                    _latestUpdateTag = null;
+                    if (userInitiated)
+                        _pendingUpdateMsg = string.Format("当前已是最新版本（v{0}）。", LanProto.AppVersion);
+                }
+                if (_hWallWnd != IntPtr.Zero) PostMessage(_hWallWnd, WM_APP_UPDATE_INFO, IntPtr.Zero, IntPtr.Zero);
+            }
+            catch
+            {
+                if (userInitiated)
+                {
+                    _pendingUpdateMsg = "检查更新失败：无法连接 GitHub，请稍后再试。";
+                    if (_hWallWnd != IntPtr.Zero) PostMessage(_hWallWnd, WM_APP_UPDATE_INFO, IntPtr.Zero, IntPtr.Zero);
+                }
+            }
+            finally { _updateCheckBusy = false; }
+        });
     }
 
     // DPAPI-encrypted per-device trusted PIN storage (keyed by Hostname AND IP so EasyTier DHCP IP changes never break!)
@@ -5245,6 +6208,8 @@ internal static class Program
                     _savedHostPin = (k.GetValue("HostPin") as string) ?? "";
                     object cc = k.GetValue("CtrlAsCmd"); if (cc is int) _ctrlAsCmd = ((int)cc) != 0;
                     object wm = k.GetValue("WanMode"); if (wm is int) _lastWanSetting = ((int)wm) != 0;
+                    object ps = k.GetValue("PlayRemoteSound"); if (ps is int) _playRemoteSound = ((int)ps) != 0;
+                    object ms = k.GetValue("MuteRemoteSpeaker"); if (ms is int) _muteRemoteSpeaker = ((int)ms) != 0;
                 }
             }
         }
@@ -5264,6 +6229,8 @@ internal static class Program
                     if (!string.IsNullOrEmpty(_savedHostPin)) k.SetValue("HostPin", _savedHostPin);
                     k.SetValue("CtrlAsCmd", _ctrlAsCmd ? 1 : 0, RegistryValueKind.DWord);
                     k.SetValue("WanMode", _lastWanSetting ? 1 : 0, RegistryValueKind.DWord);
+                    k.SetValue("PlayRemoteSound", _playRemoteSound ? 1 : 0, RegistryValueKind.DWord);
+                    k.SetValue("MuteRemoteSpeaker", _muteRemoteSpeaker ? 1 : 0, RegistryValueKind.DWord);
                 }
             }
         }
@@ -5572,6 +6539,10 @@ internal static class Program
     [DllImport("kernel32.dll")] static extern bool AssignProcessToJobObject(IntPtr hJob, IntPtr hProcess);
     [DllImport("kernel32.dll")] static extern bool CloseHandle(IntPtr hObject);
     [DllImport("shell32.dll", CharSet = CharSet.Unicode)] static extern uint ExtractIconEx(string lpszFile, int nIconIndex, out IntPtr phiconLarge, out IntPtr phiconSmall, uint nIcons);
+    [DllImport("shell32.dll")] static extern void DragAcceptFiles(IntPtr hWnd, bool fAccept);
+    [DllImport("shell32.dll")] static extern void DragFinish(IntPtr hDrop);
+    [DllImport("user32.dll")] static extern bool EnableMenuItem(IntPtr hMenu, int uIDEnableItem, uint uEnable);
+    [DllImport("user32.dll")] static extern uint GetClipboardSequenceNumber();
     [DllImport("user32.dll")] static extern bool DestroyIcon(IntPtr hIcon);
     [DllImport("user32.dll")] static extern IntPtr SetParent(IntPtr hWndChild, IntPtr hWndNewParent);
     [DllImport("user32.dll", CharSet = CharSet.Unicode)] static extern IntPtr FindWindow(string lpClassName, string lpWindowName);

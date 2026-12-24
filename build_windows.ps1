@@ -1,19 +1,24 @@
 <#
 .SYNOPSIS
-    Build LanMac Pro for Windows (pure .NET 4.x csc.exe, zero Visual Studio required).
+    Build LanMac Pro v5.0.2 for Windows (pure .NET 4.x csc.exe, zero Visual Studio required).
 .PARAMETER BundleEasyTier
     Download official EasyTier v2.6.4 (if not cached in .\easytier\) and embed all 5 runtime files
-    inside one single standalone dist\LanMacPro.exe (~13.4 MB).
+    inside one single standalone dist\LanMacPro.exe (~13.5 MB).
+.PARAMETER SkipOpus
+    Skip embedding pure-C# Concentus 1.1.7 Opus codec (~125 KB gzipped). Decoding still works via
+    Windows 10/11 built-in Microsoft Opus Audio Decoder MFT, while host Opus encoding requires Concentus.
 .PARAMETER MeshConfig
     Optional path to a local mesh.conf file to embed as a build-time resource (defaults to .\mesh.conf if present).
 #>
 param(
     [switch]$BundleEasyTier,
+    [switch]$SkipOpus,
     [string]$MeshConfig = ".\mesh.conf",
     [string]$EasyTierVersion = "v2.6.4"
 )
 
 $ErrorActionPreference = 'Stop'
+[Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
 $root = Split-Path -Parent $MyInvocation.MyCommand.Path
 Set-Location $root
 
@@ -23,8 +28,44 @@ if (-not (Test-Path $csc)) { throw "Cannot find .NET Framework 64-bit csc.exe at
 New-Item -ItemType Directory -Force -Path "$root\dist" | Out-Null
 $cscArgs = @(
     '/nologo', '/optimize+', '/warn:4', '/target:winexe', '/platform:x64',
+    '/r:System.Drawing.dll',
     "/win32icon:$root\assets\LanMac.ico"
 )
+
+# Embed pure-managed Concentus 1.1.7 Opus codec (RFC 6716 48kHz stereo encode/decode, loaded 100% in memory)
+if (-not $SkipOpus) {
+    $depsDir = Join-Path $root 'deps'
+    $concDll = Join-Path $depsDir 'Concentus.dll'
+    $expectedSha = 'B536A1E869D447147333864451C51CEAB4804957857DD97914751FBA32EBE0CC'
+    if (-not (Test-Path $concDll)) {
+        New-Item -ItemType Directory -Force -Path $depsDir | Out-Null
+        $nupkgUrl = 'https://api.nuget.org/v3-flatcontainer/concentus/1.1.7/concentus.1.1.7.nupkg'
+        $nupkgZip = Join-Path $root 'dist\concentus_117.zip'
+        $tmpC = Join-Path $root 'dist\_conc_tmp'
+        Write-Host "Downloading Concentus 1.1.7 (BSD-3-Clause pure C# Opus codec)..."
+        Invoke-WebRequest -Uri $nupkgUrl -OutFile $nupkgZip -UseBasicParsing
+        if (Test-Path $tmpC) { Remove-Item -Recurse -Force $tmpC }
+        Expand-Archive -Path $nupkgZip -DestinationPath $tmpC -Force
+        $found = Get-ChildItem -Path $tmpC -Recurse -Filter 'Concentus.dll' | Where-Object { $_.FullName -match 'portable-net45' } | Select-Object -First 1
+        if (-not $found) { throw "Concentus.dll (net45) not found in package" }
+        Copy-Item -Force $found.FullName $concDll
+        Remove-Item -Recurse -Force $tmpC, $nupkgZip
+    }
+    $actualSha = (Get-FileHash $concDll -Algorithm SHA256).Hash
+    if ($actualSha -ne $expectedSha) {
+        throw "Concentus.dll SHA-256 mismatch! Expected $expectedSha, got $actualSha"
+    }
+    $concGz = Join-Path $root 'dist\concentus_bundle.gz'
+    $fs = [System.IO.File]::Create($concGz)
+    try {
+        $gz = New-Object System.IO.Compression.GZipStream($fs, [System.IO.Compression.CompressionLevel]::Optimal)
+        try {
+            $raw = [System.IO.File]::ReadAllBytes($concDll)
+            $gz.Write($raw, 0, $raw.Length)
+        } finally { $gz.Dispose() }
+    } finally { $fs.Dispose() }
+    $cscArgs += "/resource:$concGz,LanMac.concentus"
+}
 
 if ($BundleEasyTier) {
     $etDir = Join-Path $root 'easytier'
@@ -77,10 +118,13 @@ $outExe = Join-Path $root 'dist\LanMacPro.exe'
 $cscArgs += @(
     "/out:$outExe",
     "$root\src\windows\LanMacClient.cs",
-    "$root\src\windows\WinHostEngine.cs"
+    "$root\src\windows\WinHostEngine.cs",
+    "$root\src\windows\SecureLink.cs",
+    "$root\src\windows\FileExchange.cs",
+    "$root\src\windows\RemoteAudio.cs"
 )
 
-Write-Host "Compiling LanMacPro.exe..."
+Write-Host "Compiling LanMacPro.exe (v5.0.2)..."
 & $csc @cscArgs
 if ($LASTEXITCODE -ne 0) { throw "Compilation failed with exit code $LASTEXITCODE" }
 Write-Host ("SUCCESS! Built {0} ({1:N2} MB)" -f $outExe, ((Get-Item $outExe).Length / 1MB))

@@ -133,6 +133,20 @@ internal static class LinkTests
         Check(p.Wait(LinkEnd.Final, 70, 70) == null, "ended on purpose");
         p = new ReconnectPolicy(); p.Connected(10);
         Check(p.Wait(LinkEnd.Lost, 30000, 20) == null, "slept all night");
+        p = new ReconnectPolicy(); p.Resume();
+        Check(p.Wait(LinkEnd.Lost, 5, null) == 0.5 && p.Wait(LinkEnd.Lost, 9, null) == 1 && p.Wait(LinkEnd.Final, 10, null) == null, "goes on after an update of this app");
+
+        List<ResumedScreen> screens = new List<ResumedScreen> {
+            new ResumedScreen { Key = "10.126.126.3", Name = "书房, Mac;", Pin = "k7m4p9x2", Route = "relay 90ms", Wan = true, Relay = true, Big = true, Quality = 3 },
+            new ResumedScreen { Key = "192.168.1.5:38901", Name = "PC" } };
+        string note = ResumedScreen.Write(screens, 100.9);
+        List<ResumedScreen> got = ResumedScreen.Read(note, 130);
+        Check(got.Count == 2 && got[0].Key == screens[0].Key && got[0].Name == screens[0].Name && got[0].Pin == screens[0].Pin && got[0].Route == screens[0].Route && got[0].Wan && got[0].Relay && got[0].Big && got[0].Quality == 3, "the new version knows the first screen");
+        Check(got[1].Key == screens[1].Key && got[1].Pin == "" && !got[1].Wan && !got[1].Relay && !got[1].Big && got[1].Quality == 0, "and the second");
+        Check(ResumedScreen.Read(note, 701).Count == 0 && ResumedScreen.Read(note, 50).Count == 0 && ResumedScreen.Read(null, 1).Count == 0 && ResumedScreen.Read(note + ";x", 130).Count == 0, "not later, and nothing that is damaged");
+        Check(ResumedScreen.Write(new List<ResumedScreen>(), 1) == null, "nothing to go on with");
+        Environment.SetEnvironmentVariable(ResumedScreen.Variable, ResumedScreen.Write(screens, LanProto.SteadyTime()));
+        Check(ResumedScreen.Take().Count == 2 && ResumedScreen.Take().Count == 0 && Environment.GetEnvironmentVariable(ResumedScreen.Variable) == null, "once");
     }
 
     // Packets that were tampered with.

@@ -249,6 +249,7 @@ internal static partial class Program
     private static string _stagedUpdateExe = null;
     private static string _pendingSwapScript = null;
     private static volatile bool _updatingRestart = false;
+    private static string _resumeNote; // ResumedScreen, for the new version
     private static readonly object _plainAskLock = new object();
     private static MacTileSession _askPlainTile = null;
     private static bool _askPlainUsedEnc = false;
@@ -335,6 +336,7 @@ internal static partial class Program
     [STAThread]
     private static void Main(string[] args)
     {
+        List<ResumedScreen> resumed = ResumedScreen.Take();
         _launchArgs = Array.FindAll(args ?? new string[0], a => a != "--login"); // An update opens the window again.
         // Per-Monitor DPI v2 (Windows 10 1703+) for pixel-exact coordinates on mixed-DPI multi-monitor setups!
         try { if (!SetProcessDpiAwarenessContext(new IntPtr(-4))) SetProcessDPIAware(); }
@@ -484,6 +486,10 @@ internal static partial class Program
         RefreshWallMenu();
         UpdateWallTitle();
 
+        if (resumed.Exists(s => s.Relay)) _relayOnly = true; // The tunnel can start that way at once.
+        if (!_wanHubMode && resumed.Exists(s => s.Key.StartsWith("10.126.126.") || s.Key.StartsWith("10.0.0."))) StartManagedEasyTierAsync();
+        foreach (ResumedScreen s in resumed) Resume(s);
+
         if (_wanHubMode)
         {
             StartManagedEasyTierAsync();
@@ -496,7 +502,7 @@ internal static partial class Program
             MacTileSession t = AddOrGetTile(directIp, directIp, _defaultPin, wan, wan ? "公网" : "局域网", true, true);
             if (t != null) PopOutTile(t);
         }
-        else
+        else if (resumed.Count == 0)
         {
             // Explicit --lan mode: show surveillance wall + quick Add-Mac dialog
             ShowAddMacDialog();
@@ -589,6 +595,7 @@ internal static partial class Program
         if (_singleInstanceMutex != null) { try { _singleInstanceMutex.ReleaseMutex(); _singleInstanceMutex.Close(); } catch { } }
         if (_updatingRestart && !string.IsNullOrEmpty(_pendingSwapScript))
         {
+            Environment.SetEnvironmentVariable(ResumedScreen.Variable, _resumeNote);
             try { WinUpdater.StartSwapScript(_pendingSwapScript); }
             catch (Exception ex) { MessageBox(IntPtr.Zero, "启动自动更新替换程序失败：\n\n" + ex.Message, AppTitle, 0x10); }
         }
@@ -779,7 +786,8 @@ internal static partial class Program
             return Alive && Interlocked.Read(ref _sessionGen) == gen;
         }
 
-        public void ConnectWithPin(string pin, bool usedSavedPin)
+        // resuming: goes on with a connection from before an update, and is as patient as when one breaks.
+        public void ConnectWithPin(string pin, bool usedSavedPin, bool resuming = false)
         {
             if (!ConfirmRoute(this)) return;
             Stop(300);
@@ -788,7 +796,7 @@ internal static partial class Program
             UsedSavedPin = usedSavedPin;
             Alive = true;
             Connecting = true;
-            Reconnecting = false;
+            Reconnecting = resuming;
             Connected = false;
             IsEncrypted = false;
             HostSharp = false;
@@ -798,9 +806,9 @@ internal static partial class Program
             RemotePrivacyActive = false;
             NeedGpuReset = false;
             lock (_sendQLock) { _sendQ.Clear(); _sendTail = null; _countedPending = 0; }
-            StatusText = usedSavedPin ? "正在使用记住的密码连接..." : "正在验证密码并连接...";
+            StatusText = resuming ? "更新完成，正在自动重连..." : usedSavedPin ? "正在使用记住的密码连接..." : "正在验证密码并连接...";
             NotifyWallChanged();
-            _thread = new Thread(() => SessionLoop(gen)) { IsBackground = true, Name = "Tile-" + Key };
+            _thread = new Thread(() => SessionLoop(gen, resuming)) { IsBackground = true, Name = "Tile-" + Key };
             _thread.Start();
         }
 
@@ -1210,10 +1218,11 @@ internal static partial class Program
 
         // ReconnectPolicy loop: auto-reconnects smoothly after encrypted v5.0+ connections drop,
         // while keeping single-shot fail-fast behavior for wrong PINs, mutual blocks, or legacy hosts.
-        private void SessionLoop(long gen)
+        private void SessionLoop(long gen, bool resuming)
         {
             if (!PrepareRoute(gen)) return;
             var policy = new ReconnectPolicy();
+            if (resuming) policy.Resume();
             byte[] viewerId = new byte[8];
             using (var rng = new System.Security.Cryptography.RNGCryptoServiceProvider()) rng.GetBytes(viewerId);
             uint attempt = 0;
@@ -2903,6 +2912,26 @@ internal static partial class Program
         return tile;
     }
 
+    // Hosts before 5.1 cannot tell a viewer that comes back by itself from a new one.
+    private static string NoteConnections()
+    {
+        List<ResumedScreen> screens = new List<ResumedScreen>();
+        foreach (MacTileSession t in _tiles)
+            if ((t.Connected && t.IsEncrypted) || t.Reconnecting)
+                screens.Add(new ResumedScreen { Key = t.Key, Name = t.Name, Pin = t.Pin, Route = t.RouteInfo, Wan = t.WanMode, Relay = t.RelayOnly, Big = t.IsPoppedOut, Quality = t.PreferredQuality });
+        return ResumedScreen.Write(screens, LanProto.SteadyTime());
+    }
+    private static void Resume(ResumedScreen s)
+    {
+        MacTileSession t = AddOrGetTile(s.Key, s.Name, s.Pin, s.Wan, s.Route, s.Big, false);
+        if (t == null) return;
+        t.IsWanAutoDiscovered = false;
+        t.RelayOnly = s.Relay;
+        t.PreferredQuality = s.Quality;
+        t.ConnectWithPin(s.Pin, false, true);
+        if (s.Big) PopOutTile(t);
+    }
+
     private static void NotifyChainChanged()
     {
         if (_hWallWnd != IntPtr.Zero) PostMessage(_hWallWnd, WM_APP_HOST_STATE, IntPtr.Zero, IntPtr.Zero);
@@ -4582,6 +4611,7 @@ internal static partial class Program
                     _winUpdater.ExportEmbeddedMeshIfNeeded();
                     _pendingSwapScript = _winUpdater.PrepareSwapScript(Process.GetCurrentProcess().Id, staged, _launchArgs, 8);
                     _updatingRestart = true;
+                    _resumeNote = NoteConnections();
                     ExitApplication(hWnd, 2); // Send PKT_BYE(2=restarting) so remote viewers auto-reconnect!
                 }
                 catch (Exception ex)

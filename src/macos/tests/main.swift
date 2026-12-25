@@ -400,6 +400,23 @@ policy = ReconnectPolicy(); policy.connected(at: 0)
 _ = policy.wait(after: .lost, at: 20); _ = policy.wait(after: .lost, at: 30); policy.connected(at: 40)
 check(policy.wait(after: .restarting, at: 900) == 0.5, "a connection that lasted starts from the beginning")
 
+policy = ReconnectPolicy(resuming: true)
+check(policy.wait(after: .lost, at: 5, heard: 1) == 0.5 && policy.wait(after: .lost, at: 9, heard: 1) == 1, "after an update of this app, a first attempt that fails is not the end")
+check(policy.wait(after: .final, at: 10) == nil, "but a wrong PIN is")
+
+// What this app was connected to before the update
+let note = NSPasteboard.Name("LanMac test \(UUID().uuidString)")
+let screens = [ResumedScreen(key: "10.126.126.3", name: "书房 Mac", knownName: "mac", pin: "k7m4p9x2", route: "公网中继", wan: true, relay: true, big: true, quality: 3),
+               ResumedScreen(key: "192.168.1.5:38901", name: "PC", knownName: "PC", pin: "", route: "局域网", wan: false, relay: false, big: false, quality: 0)]
+check(ResumedScreen.take(from: note).isEmpty, "nothing after an ordinary start")
+ResumedScreen.leave(screens, at: 100, on: note)
+check(ResumedScreen.take(at: 130, from: note) == screens && ResumedScreen.take(at: 130, from: note).isEmpty, "found by the new version, once")
+ResumedScreen.leave(screens, at: 100, on: note)
+check(ResumedScreen.take(at: 701, from: note).isEmpty && ResumedScreen.take(at: 130, from: note).isEmpty, "not ten minutes later")
+ResumedScreen.leave(screens, at: 100, on: note); ResumedScreen.leave([], at: 110, on: note)
+check(ResumedScreen.take(at: 130, from: note).isEmpty, "the latest one counts")
+NSPasteboard(name: note).releaseGlobally()
+
 // Switching the input source of this Mac, with nothing real behind it
 var source = "ABC", passedOn = 0, chosen = false, selectable = true, moment = 0.0
 let sources = InputSourceKeys(current: { source }, select: { if selectable { source = $0 }; return selectable }, clock: { moment }, byMouse: { chosen }, act: { passedOn += 1 })

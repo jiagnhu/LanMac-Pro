@@ -33,13 +33,16 @@ jobs:
       - name: Start the app
         run: |
           Add-Type -AssemblyName System.Windows.Forms, System.Drawing
-          function Start-Once($exe, $name) {
-            $app = Start-Process $exe '--lan' -PassThru
-            Start-Sleep 12
+          function Save-Screen($name) {
             $area = [Windows.Forms.Screen]::PrimaryScreen.Bounds
             $picture = New-Object Drawing.Bitmap $area.Width, $area.Height
             [Drawing.Graphics]::FromImage($picture).CopyFromScreen($area.Location, [Drawing.Point]::Empty, $area.Size)
             $picture.Save("$PWD\dist\$name.png")
+          }
+          function Start-Once($exe, $name) {
+            $app = Start-Process $exe '--lan' -PassThru
+            Start-Sleep 12
+            Save-Screen $name
             $app.Refresh()
             if ($app.HasExited) { throw "$name ended with exit code $($app.ExitCode)" }
             Write-Host "$name shows '$($app.MainWindowTitle)', responding: $($app.Responding)"
@@ -60,6 +63,38 @@ jobs:
           .\build_windows.ps1 -MeshConfig ''
           if (-not (Start-Once "$PWD\dist\LanMacPro.exe" 'without-graphics-card')) { throw "The app does not wait for connections" }
           "Waiting for connections on port 38900"
+
+          # An update, from the moment the old version quits. The new one takes its place and
+          # connects to the screen that the old one was connected to.
+          $folder = "$env:RUNNER_TEMP\update"
+          New-Item -ItemType Directory $folder | Out-Null
+          $target = "$folder\LanMacPro.exe"
+          $staged = "$folder\staged.exe"
+          [IO.File]::WriteAllText($target, 'the old version')
+          Copy-Item dist\LanMacPro.exe $staged
+          $size = (Get-Item $staged).Length
+          $code = [Reflection.Assembly]::Load([IO.File]::ReadAllBytes("$PWD\dist\LanMacPro.exe"))
+          $type = $code.GetType('WinUpdater')
+          $updater = [Activator]::CreateInstance($type, [object[]]@($target, $null, "$folder\data", $null, $false))
+          $script = $type.GetMethod('PrepareSwapScript').Invoke($updater, [object[]]@([int]999999, $staged, [string[]]@('--lan'), [int]8))
+          $pack = { param($s) [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes($s)) }
+          $screen = @((& $pack '127.0.0.1:39999'), (& $pack 'Test screen'), (& $pack 'k7m4p9x2'), (& $pack 'LAN'), '0', '0', '1', '0') -join ','
+          $remote = New-Object Net.Sockets.TcpListener ([Net.IPAddress]::Loopback), 39999
+          $remote.Start()
+          $env:LANMAC_RESUME = "$([Math]::Floor([Environment]::TickCount / 1000));$screen"
+          $type.GetMethod('StartSwapScript').Invoke($null, [object[]]@([string]$script)) | Out-Null
+          $env:LANMAC_RESUME = $null
+          for ($i = 0; $i -lt 80 -and -not $remote.Pending(); $i++) { Start-Sleep -Milliseconds 500 }
+          $back = $remote.Pending()
+          Start-Sleep 12
+          Save-Screen 'after-update'
+          Get-Content "$folder\data\Update\last_update.log"
+          $new = Get-Process LanMacPro -ErrorAction SilentlyContinue | Where-Object { $_.Path -eq $target }
+          if (-not $new -or (Get-Item $target).Length -ne $size) { throw "The new version does not run" }
+          "The new version shows '$($new.MainWindowTitle)', responding: $($new.Responding)"
+          $new | Stop-Process -Force
+          if (-not $back) { throw "The new version does not connect again" }
+          "Connected again after the update"
       - uses: actions/upload-artifact@v4
         if: always()
         with:

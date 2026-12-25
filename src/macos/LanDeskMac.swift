@@ -2544,7 +2544,8 @@ final class RemoteTileSession {
         self.isWanAutoDiscovered = isWanAutoDiscovered; self.controller = controller
     }
 
-    func connectWithPin(_ newPin: String, usedSavedPin: Bool = false) {
+    // resuming: goes on with a connection from before an update, and is as patient as when one breaks.
+    func connectWithPin(_ newPin: String, usedSavedPin: Bool = false, resuming: Bool = false) {
         stop()
         sendLock.lock()
         sessionGen &+= 1
@@ -2565,12 +2566,12 @@ final class RemoteTileSession {
         self.usedSavedPin = usedSavedPin
         self.alive = true
         self.connecting = true
-        self.reconnecting = false
+        self.reconnecting = resuming
         self.connected = false
-        self.statusText = usedSavedPin ? "正在使用记住的密码连接..." : "正在验证密码并连接..."
+        self.statusText = resuming ? "更新完成，正在自动重连..." : usedSavedPin ? "正在使用记住的密码连接..." : "正在验证密码并连接..."
         controller?.setOutboundActive(key: key, active: true)
         notifyUI()
-        DispatchQueue.global(qos: .userInteractive).async { [weak self] in self?.sessionLoop(gen: myGen) }
+        DispatchQueue.global(qos: .userInteractive).async { [weak self] in self?.sessionLoop(gen: myGen, resuming: resuming) }
     }
 
     // The tunnel restarts before the actual connection. Keep the tile busy.
@@ -2837,8 +2838,9 @@ final class RemoteTileSession {
     }
 
     // One connection after another, until it ends for good.
-    private func sessionLoop(gen: UInt64) {
-        var policy = ReconnectPolicy()
+    private func sessionLoop(gen: UInt64, resuming: Bool) {
+        var policy = ReconnectPolicy(resuming: resuming)
+        if resuming { heard = steadyTime() }
         let viewer = Data((0..<8).map { _ in UInt8.random(in: 0...255) })
         var attempt: UInt32 = 0
         while true {
@@ -4446,6 +4448,14 @@ final class UnifiedAppController: NSObject, NSApplicationDelegate, NSWindowDeleg
         hostServer.start(pin: initialHostPin)
         refreshTileUI()
 
+        let resumed = ResumedScreen.take()
+        if resumed.contains(where: { $0.relay }) { // The tunnel can start that way at once.
+            relayRouteActive = true
+            etLock.lock(); etRelayOnly = true; etLock.unlock()
+        }
+        if !wanHubMode && resumed.contains(where: { isMeshAddress($0.key) }) { startManagedEasyTierAsync() }
+        resumed.forEach(resume)
+
         if wanHubMode {
             startManagedEasyTierAsync()
             wanTimer = Timer.scheduledTimer(withTimeInterval: 3.0, repeats: true) { [weak self] _ in
@@ -4458,7 +4468,7 @@ final class UnifiedAppController: NSObject, NSApplicationDelegate, NSWindowDeleg
             let wan = isMeshAddress(ip) || ip == "127.0.0.1"
             if isMeshAddress(ip) { startManagedEasyTierAsync() }
             if let t = addOrGetTile(ip: ip, name: ip, pin: defaultPin, wanMode: wan, routeInfo: wan ? "公网" : "局域网", startZoomed: true, autoConnect: true) { popOutTile(t) }
-        } else {
+        } else if resumed.isEmpty {
             showAddHostSheet()
         }
 
@@ -4503,6 +4513,10 @@ final class UnifiedAppController: NSObject, NSApplicationDelegate, NSWindowDeleg
     private func restart(from app: URL, previous: URL? = nil) {
         do {
             try AppInstaller.relaunch(app, arguments: rawArgs, previous: previous)
+            // Hosts before 5.0 cannot tell a viewer that comes back by itself from a new one.
+            ResumedScreen.leave(tiles.filter { ($0.connected || $0.reconnecting) && $0.isEncrypted }.map {
+                ResumedScreen(key: $0.key, name: $0.name, knownName: $0.knownName, pin: $0.pin, route: $0.routeInfo, wan: $0.wanMode, relay: $0.relayOnly, big: $0.isPoppedOut, quality: $0.preferredQuality)
+            })
             relaunching = true
             menuForceQuit()
             exit(0) // Older systems refuse to quit while an alert is open.
@@ -4637,7 +4651,7 @@ final class UnifiedAppController: NSObject, NSApplicationDelegate, NSWindowDeleg
         let alert = NSAlert()
         alert.messageText = "更新到 LanMac Pro \(release.version)？"
         var text = "当前版本是 \(updater.current?.description ?? "未知")。需要下载约 \(max(1, release.size / 1_000_000)) MB，装好后会自动重新打开。"
-        if hostServer.isBeingControlled || hasActiveOutbound() { text += "\n\n正在进行的远程连接会断开，重新打开后可以再次连接。" }
+        if hostServer.isBeingControlled || hasActiveOutbound() { text += "\n\n正在进行的远程连接会中断片刻，重新打开后自动恢复。对方是 5.0 之前的版本时，需要手动重新连接。" }
         let notes = release.notes.trimmingCharacters(in: .whitespacesAndNewlines)
         if !notes.isEmpty { text += "\n\n更新内容：\n" + notes.prefix(600) }
         alert.informativeText = text
@@ -4870,7 +4884,7 @@ final class UnifiedAppController: NSObject, NSApplicationDelegate, NSWindowDeleg
     }
 
     @discardableResult
-    func addOrGetTile(ip: String, name: String, pin: String, wanMode: Bool, routeInfo: String, startZoomed: Bool, autoConnect: Bool, relayOnly: Bool = false) -> RemoteTileSession? {
+    func addOrGetTile(ip: String, name: String, pin: String, wanMode: Bool, routeInfo: String, startZoomed: Bool, autoConnect: Bool, relayOnly: Bool = false, resuming: Bool = false) -> RemoteTileSession? {
         if let existing = tiles.first(where: { $0.key == ip }) {
             if !name.isEmpty && existing.name == existing.host { existing.name = oneLine(name); existing.knownName = existing.name }
             if !routeInfo.isEmpty { existing.routeInfo = routeInfo }
@@ -4891,10 +4905,17 @@ final class UnifiedAppController: NSObject, NSApplicationDelegate, NSWindowDeleg
         layoutWall()
         if autoConnect {
             setRelay(relayOnly, for: session)
-            startConnection(session, pin: pin)
+            if resuming { session.connectWithPin(pin, resuming: true) } else { startConnection(session, pin: pin) }
         }
         refreshTileUI()
         return session
+    }
+
+    private func resume(_ screen: ResumedScreen) {
+        guard let tile = addOrGetTile(ip: screen.key, name: screen.name, pin: screen.pin, wanMode: screen.wan, routeInfo: screen.route, startZoomed: screen.big, autoConnect: true, relayOnly: screen.relay, resuming: true) else { return }
+        tile.knownName = screen.knownName
+        tile.preferredQuality = screen.quality
+        if screen.big { popOutTile(tile) }
     }
 
     // Trusted per-device saved PIN storage (keyed by hostname AND IP so EasyTier DHCP IP changes never lose passwords!)

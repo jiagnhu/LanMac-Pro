@@ -16,7 +16,7 @@ using Microsoft.Win32;
 //   - Framing: PKT_SEALED (0x50) carrying AES-256-GCM(nonce=0x00000000||BE64(seq), plaintext=[type||payload]) || tag16
 internal static class LanProto
 {
-    public const string AppVersion = "5.2.2";
+    public const string AppVersion = "5.2.3";
 
     public const byte PKT_HELLO_REQ      = 0x01;
     public const byte PKT_HELLO_OK       = 0x02;
@@ -891,6 +891,9 @@ internal sealed class ReconnectPolicy
     private int _tries = 0;
     private bool _worked = false;
 
+    // After an update of this app. The connection worked until then.
+    public void Resume() { _worked = true; }
+
     public void Connected(double now)
     {
         _worked = true;
@@ -1028,4 +1031,53 @@ public sealed class ControlChain
         return others.Length / 8 >= Limit;
     }
     public void SetAbove(byte[] others) { lock (_lock) _above = others; }
+}
+
+// A screen that this app was connected to when it restarted for an update.
+internal sealed class ResumedScreen
+{
+    public string Key = "", Name = "", Pin = "", Route = "";
+    public bool Wan, Relay, Big;
+    public int Quality;
+
+    // Passed on through the environment of the programs that restart this app. The PINs may
+    // be ones that the user did not want to be remembered, so they never reach the disk.
+    public const string Variable = "LANMAC_RESUME";
+
+    private static string Pack(string s) { return Convert.ToBase64String(Encoding.UTF8.GetBytes(s ?? "")); }
+    private static string Unpack(string s) { return Encoding.UTF8.GetString(Convert.FromBase64String(s)); }
+
+    public static string Write(List<ResumedScreen> screens, double now)
+    {
+        if (screens.Count == 0) return null;
+        StringBuilder all = new StringBuilder(((long)now).ToString());
+        foreach (ResumedScreen s in screens)
+            all.Append(';').Append(string.Join(",", new string[] { Pack(s.Key), Pack(s.Name), Pack(s.Pin), Pack(s.Route), s.Wan ? "1" : "0", s.Relay ? "1" : "0", s.Big ? "1" : "0", s.Quality.ToString() }));
+        return all.ToString();
+    }
+    // Nothing if the restart was long ago.
+    public static List<ResumedScreen> Read(string text, double now)
+    {
+        List<ResumedScreen> screens = new List<ResumedScreen>();
+        try
+        {
+            string[] parts = (text ?? "").Split(';');
+            long time;
+            if (!long.TryParse(parts[0], out time) || now < time || now - time >= ReconnectPolicy.LimitSec) return screens;
+            for (int i = 1; i < parts.Length; i++)
+            {
+                string[] f = parts[i].Split(',');
+                screens.Add(new ResumedScreen { Key = Unpack(f[0]), Name = Unpack(f[1]), Pin = Unpack(f[2]), Route = Unpack(f[3]), Wan = f[4] == "1", Relay = f[5] == "1", Big = f[6] == "1", Quality = int.Parse(f[7]) });
+            }
+        }
+        catch (Exception) { screens.Clear(); }
+        return screens;
+    }
+    // Only once. Programs started from here must not see it.
+    public static List<ResumedScreen> Take()
+    {
+        string text = Environment.GetEnvironmentVariable(Variable);
+        Environment.SetEnvironmentVariable(Variable, null);
+        return Read(text, LanProto.SteadyTime());
+    }
 }

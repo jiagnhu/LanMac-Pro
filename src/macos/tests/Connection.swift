@@ -298,6 +298,24 @@ private func run() throws {
     }
     wait("back after many restarts", 20) { one.connected }
     pass("back after the host restarted, also many times in a row")
+    // This app was updated, and starts before the host can be reached.
+    server.stop()
+    wait("told to stay away", 3) { !one.connected && !one.connecting }
+    main { one.connectWithPin(pin, resuming: true) }
+    sleep(2)
+    check(one.connecting && one.reconnecting, "it does not give up: \(one.statusText)")
+    server.start(pin: pin)
+    wait("back after the update", 12) { one.connected && one.isEncrypted }
+    let other = viewer("other")
+    main { other.connectWithPin(pin, resuming: true) }
+    wait("stays away", 8) { !other.connecting }
+    check(!other.connected && one.connected && other.statusText.contains(hostTakenReason), "it does not throw out anyone: \(other.statusText)")
+    main { one.connectWithPin("wrong123", resuming: true) }
+    wait("a wrong PIN ends it", 8) { !one.connecting }
+    check(!one.connected && main { controller.pinQuestions == 0 }, "without a question")
+    main { one.connectWithPin(pin) }
+    wait("connected once more") { one.connected }
+    pass("connects again after an update of this app")
     picture(one)
 
     return

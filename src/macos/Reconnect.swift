@@ -1,4 +1,4 @@
-import Foundation
+import AppKit
 
 // How a connection to a remote screen ended.
 enum LinkEnd: Equatable {
@@ -24,6 +24,9 @@ struct ReconnectPolicy {
     private var tries = 0
     private var worked = false
 
+    // After an update of this app. The connection worked until then.
+    init(resuming: Bool = false) { worked = resuming }
+
     mutating func connected(at now: TimeInterval) { worked = true; began = now }
 
     // Seconds to wait before the next attempt, or nil to give up. The trouble started when
@@ -40,5 +43,31 @@ struct ReconnectPolicy {
         defer { tries += 1 }
         if end == .rerouting && tries == 0 { return 0 }
         return Self.waits[min(tries, Self.waits.count - 1)]
+    }
+}
+
+// A screen that this app was connected to when it restarted for an update.
+struct ResumedScreen: Codable, Equatable {
+    var key: String, name: String, knownName: String, pin: String, route: String
+    var wan: Bool, relay: Bool, big: Bool, quality: UInt8
+
+    private struct Note: Codable { var time: TimeInterval, screens: [ResumedScreen] }
+    static let board = NSPasteboard.Name("com.lanmac.pro.resume")
+
+    // The PINs may be ones that the user did not want to be remembered. A clipboard of our
+    // own keeps them in memory until the new version takes them, and never on the disk.
+    static func leave(_ screens: [ResumedScreen], at now: TimeInterval = steadyTime(), on name: NSPasteboard.Name = board) {
+        let board = NSPasteboard(name: name)
+        board.clearContents()
+        guard !screens.isEmpty, let note = try? JSONEncoder().encode(Note(time: now, screens: screens)) else { return }
+        board.setData(note, forType: .string)
+    }
+    // Only once, and not if the restart was long ago.
+    static func take(at now: TimeInterval = steadyTime(), from name: NSPasteboard.Name = board) -> [ResumedScreen] {
+        let board = NSPasteboard(name: name)
+        guard let data = board.data(forType: .string) else { return [] }
+        board.clearContents()
+        guard let note = try? JSONDecoder().decode(Note.self, from: data), now >= note.time, now - note.time < ReconnectPolicy.limit else { return [] }
+        return note.screens
     }
 }

@@ -3205,7 +3205,7 @@ internal static partial class Program
     {
         if (tile == null || !tile.IsPoppedOut || tile.PopoutHwnd == IntPtr.Zero) return;
         string osTag = tile.IsWindowsHost ? "[WIN] " : "[MAC] ";
-        string secTag = (tile.IsEncrypted ? "🔒" : "⚠明文") + (tile.RemotePrivacyActive ? " 🛡隐私屏 " : " ");
+        string secTag = !tile.Connected ? "" : (tile.IsEncrypted ? "🔒" : "⚠明文") + (tile.RemotePrivacyActive ? " 🛡隐私屏 " : " ");
         string dispTag = tile.DisplayCount > 1 ? string.Format(" [屏{0}/{1}]", tile.CurDisplayIdx + 1, tile.DisplayCount) : "";
         string qTag = tile.QualityMode == 0 ? "自动" : (tile.QualityMode == 4 ? "缩略" : "手动");
         string mode = (tile.DxvaActive ? "DXVA硬解" : "软解") + (tile.WanMode ? "|公网" : "");

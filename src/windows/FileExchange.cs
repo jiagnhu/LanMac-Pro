@@ -91,6 +91,38 @@ internal sealed class FileOffer
         "LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9"
     };
 
+    // Macs allow names that are impossible here, or that differ only in case. Those are
+    // changed instead of refusing everything. IsSafe still has the last word.
+    public void UseLocalNames()
+    {
+        var folders = new Dictionary<string, string>(StringComparer.Ordinal); // as offered, and here
+        var used = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        foreach (Item item in Items)
+        {
+            int last = item.Path.LastIndexOf('/');
+            string parent = "", offered = item.Path, name = offered.Substring(last + 1);
+            if (name == "" || name == "." || name == "..") return;
+            if (last >= 0)
+            {
+                if (!folders.TryGetValue(offered.Substring(0, last), out parent)) return;
+                parent += "/";
+            }
+            string first = LocalName(name), place = parent + first;
+            for (int n = 2; !used.Add(place); n++) place = parent + Path.GetFileNameWithoutExtension(first) + " " + n + Path.GetExtension(first);
+            if (item.Folder) folders[offered] = place;
+            item.Path = place;
+        }
+    }
+    public static string LocalName(string name)
+    {
+        StringBuilder s = new StringBuilder();
+        foreach (char c in name) s.Append(c < 32 || "<>:\"/\\|?*".IndexOf(c) >= 0 ? '_' : c);
+        try { s = new StringBuilder(s.ToString().Normalize()); } catch (ArgumentException) { }
+        string clean = s.ToString().TrimEnd('.', ' ');
+        if (clean.Length == 0) return "_";
+        return ReservedWinNames.Contains(clean.Split('.')[0].TrimEnd(' ')) ? "_" + clean : clean;
+    }
+
     public static string[] SplitSafeParts(string path)
     {
         if (string.IsNullOrEmpty(path) || Encoding.UTF8.GetByteCount(path) > 2048) return null;
@@ -973,6 +1005,7 @@ internal sealed class FileExchange
             case KindOffer:
                 DropIncoming();
                 FileOffer offer = FileOffer.FromJsonBytes(body);
+                if (offer != null) offer.UseLocalNames();
                 if (offer == null || !offer.IsSafe)
                 {
                     PostPacket(KindRefuse, id, Encoding.UTF8.GetBytes("对方不接受这些文件。"));
@@ -1177,6 +1210,19 @@ internal static class WinClipboardFiles
             Thread.Sleep(10);
         }
         return false;
+    }
+
+    // False while another program has it open. What was copied should then be read later.
+    public static bool IsFree(IntPtr owner) { if (!OpenRetry(owner)) return false; CloseClipboard(); return true; }
+
+    // Writing needs a window, and the threads of the host have none. It gets no messages from
+    // others and is only there while something is written.
+    public sealed class Owner : IDisposable
+    {
+        public readonly IntPtr Window = CreateWindowEx(0, "Static", "", 0, 0, 0, 0, 0, new IntPtr(-3), IntPtr.Zero, IntPtr.Zero, IntPtr.Zero);
+        public void Dispose() { if (Window != IntPtr.Zero) DestroyWindow(Window); }
+        [DllImport("user32.dll", CharSet = CharSet.Unicode)] private static extern IntPtr CreateWindowEx(int extra, string type, string title, uint style, int x, int y, int width, int height, IntPtr parent, IntPtr menu, IntPtr instance, IntPtr parameter);
+        [DllImport("user32.dll")] private static extern bool DestroyWindow(IntPtr window);
     }
 
     public static bool HasTextOnly()

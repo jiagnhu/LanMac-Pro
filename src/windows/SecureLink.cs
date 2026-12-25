@@ -16,7 +16,7 @@ using Microsoft.Win32;
 //   - Framing: PKT_SEALED (0x50) carrying AES-256-GCM(nonce=0x00000000||BE64(seq), plaintext=[type||payload]) || tag16
 internal static class LanProto
 {
-    public const string AppVersion = "5.1.0";
+    public const string AppVersion = "5.2.0";
 
     public const byte PKT_HELLO_REQ      = 0x01;
     public const byte PKT_HELLO_OK       = 0x02;
@@ -40,6 +40,7 @@ internal static class LanProto
     public const byte PKT_FILE           = 0x32;
     public const byte PKT_AUDIO          = 0x33;
     public const byte PKT_DROP           = 0x34;
+    public const byte PKT_GESTURE        = 0x26; // see TrackpadGestures.swift
     public const byte PKT_PING           = 0x40;
     public const byte PKT_PONG           = 0x41;
     public const byte PKT_BYE            = 0x42;
@@ -925,6 +926,8 @@ internal struct HostControlStatus
     public bool Main;
     public ushort Clicks;
     public bool Sharp;
+    public bool Gestures; // understands PKT_GESTURE and every desktop action
+    public bool Rec709;   // a Windows host whose colours are BT.709, as from a Mac
 
     public bool InputAllowed { get { return CanPost; } }
 
@@ -936,6 +939,8 @@ internal struct HostControlStatus
         if (Virtual) flags |= 4;
         if (Main) flags |= 8;
         if (Sharp) flags |= 16;
+        if (Gestures) flags |= 32;
+        if (Rec709) flags |= 64;
         return new byte[] { 1, flags, (byte)(Clicks >> 8), (byte)(Clicks & 0xFF) };
     }
 
@@ -949,6 +954,8 @@ internal struct HostControlStatus
         status.Virtual = (f & 4) != 0;
         status.Main = (f & 8) != 0;
         status.Sharp = (f & 16) != 0;
+        status.Gestures = (f & 32) != 0;
+        status.Rec709 = (f & 64) != 0;
         status.Clicks = (ushort)((payload[2] << 8) | payload[3]);
         return true;
     }

@@ -9,7 +9,7 @@ modules="$dir/modules"
 # Drop the server and GUI entry point, restrict the capture filter to the test
 # window and disable the clipboard timer's data source and cursor wake event.
 sed -e '/^final class MacHostServer/,$d' \
-    -e 's/let filter = SCContentFilter(display: display, excludingWindows: \[\])/let filter = try await testFilter(display)/' \
+    -e 's/SCContentFilter(display: \([a-z]*\), excludingWindows: [^)]*)/try await testFilter(\1)/' \
     -e 's/CGDisplayCopyDisplayMode(id)?.pixelWidth ?? .*$/3840/' \
     -e 's/let cc = NSPasteboard.general.changeCount/let cc = -1/' \
     -e '/^        injector.wakeDisplayNudge()/d' LanDeskMac.swift > "$dir/main.swift"
@@ -19,5 +19,5 @@ grep -q 'try await testFilter(display)' "$dir/main.swift"
 # The virtual display has 1920 pixels. Pretend to more to reach the larger levels.
 grep -A1 'func nativePixelWidth' "$dir/main.swift" | grep -q '^    3840$'
 clang -fobjc-arc -fmodules -fmodules-cache-path="$modules" -c VirtualDisplay.m -o "$dir/bridge.o"
-swiftc -module-cache-path "$modules" -import-objc-header VirtualDisplay.h "$dir/main.swift" CapturePolicy.swift FileExchange.swift RemoteAudio.swift SecureLink.swift "$dir/bridge.o" -framework AppKit -framework CoreGraphics -o "$dir/stream-probe"
+swiftc -module-cache-path "$modules" -import-objc-header VirtualDisplay.h "$dir/main.swift" CapturePolicy.swift FileExchange.swift RemoteAudio.swift SecureLink.swift TrackpadGestures.swift "$dir/bridge.o" -framework AppKit -framework CoreGraphics -o "$dir/stream-probe"
 "$dir/stream-probe"

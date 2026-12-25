@@ -4,6 +4,7 @@ let hostBoard = NSPasteboard(name: .init("lanmac.test.host.\(getpid())")), viewe
 let testFolder = URL(fileURLWithPath: ProcessInfo.processInfo.environment["LANMAC_TEST_DIR"]!)
 let testStore = UserDefaults(suiteName: "lanmac.test.\(getpid())")!
 var testSound: UInt8 = 0, soundPackets = 0
+var testGestures: [TrackpadGesture] = [] // instead of moving anything on this Mac
 private var shown: (display: CGDirectDisplayID, window: NSWindow, timer: Timer)?
 private let began = ProcessInfo.processInfo.systemUptime
 
@@ -52,7 +53,7 @@ private func testFilter(_ display: SCDisplay) async throws -> SCContentFilter {
 // What the session needs from the app around it
 final class VideoViewStub { func forgetModifiers() {} }
 final class TileContainerView { let videoView = VideoViewStub() }
-final class PopoutBigScreenController { func showTransfer(_ state: FileExchange.Status, lane: UInt8) { transfers.append((lane, state)) } }
+final class PopoutBigScreenController { func showTransfer(_ state: FileExchange.Status, lane: UInt8) { transfers.append((lane, state)) }; func updateTelemetry() {} }
 final class UnifiedAppController {
     let hostServer = MacHostServer() // never started
     weak var focusedPopoutTile: RemoteTileSession?
@@ -157,6 +158,12 @@ private func run() throws {
     picture(one)
     wait("status and copies") { main { one.copies != nil && one.hostControl != nil } }
     pass("encrypted connection shows the picture, \(one.streamW)x\(one.streamH)")
+    check(main { one.hostControl?.gestures == true }, "the host offers gestures")
+    let pinch: [TrackpadGesture] = [.init(kind: .magnify, phase: .began, x: 0.01), .init(kind: .magnify, phase: .changed, x: 0.25), .init(kind: .magnify, phase: .ended)]
+    main { pinch.forEach(one.sendGesture) }
+    wait("a pinch does not arrive") { testGestures.last?.phase == .ended }
+    check(testGestures == pinch, "a pinch arrives whole and in order")
+    pass("a trackpad gesture reaches the host")
 
     if part == "sound" || part == "1" { // sound and files
     if ProcessInfo.processInfo.environment["LANMAC_TEST_TONE"] == "1" {

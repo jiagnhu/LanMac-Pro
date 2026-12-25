@@ -17,6 +17,7 @@ Ultra-lightweight, native **Windows ↔ macOS** all-in-one multi-device surveill
   - **macOS**：一键打包生成桌面原生 `LanMac Pro.app`（带 `AppIcon.icns` 与内置 EasyTier 生命周期管理）。
 - **局域网 + 公网穿透（兼容增强模式 VPN）**：局域网支持多网卡定向广播自动发现；可选配置私有 EasyTier 加密组网（AES-256-GCM + `no_tun` + `use_smoltcp` + 本地 SOCKS5 网关），在增强模式 VPN 环境下依然毫秒级直连。
 - **全平台 v5.1 完整互联（Win ↔ Mac / Win ↔ Win / Mac ↔ Mac）**：全程端到端加密（X25519 + AES-256-GCM + 60 万次 PBKDF2-SHA256 双向 PIN 证明，密码永不明文传输），防降级记忆，断线自动重连，剪贴板文字/图片/文件双向同步，拖放文件进大窗直达对方「下载」，48 kHz Opus 远端声音同步与被控端扬声器防崩溃自动静音，**双端隐私保护屏保**（物理屏幕覆盖暗色幕布防偷窥且拦截本机键鼠篡改，远端画面不受影响，支持本机 `Ctrl+Alt+Esc` / `⌃⌥Esc` 紧急解除与断连自动撤销），**Windows & macOS 双端应用内自动更新与启动异常自动回滚**，支持 `2560 2K` 与 `原生 4K` 高清画质。
+- **触控板手势（5.2 起）**：在远端大窗里捏合缩放、三指轻扫切换桌面、打开调度中心等，按被控端系统对应执行；还可查看实时性能、改走公网中继、登录 Windows 时自动打开。
 - **防死机与安全机制**：
   - 每台设备首次运行自动生成独立 8 位安全密码（PIN），可记住对方密码（Windows 用 DPAPI 加密保存，macOS 存在当前账户的偏好设置里），修改密码立即踢掉旧会话。
   - 4 层防双向互控死机保护（互控拦截 + 非阻塞发送队列 + 合成输入回环熔断 + 断连自动释放修饰键/鼠标按键）。
@@ -36,13 +37,17 @@ LanMac-Pro/
 │   │   ├── FileExchange.cs        # 剪贴板图片/文件（CF_HDROP/PNG/DIB）双向同步与拖放传文件
 │   │   ├── RemoteAudio.cs         # 48 kHz Opus 远端声音编解码、WASAPI Loopback 采集与被控端防崩溃静音
 │   │   ├── PrivacyShield.cs       # Windows 10 2004+ 捕获排除隐私保护屏保与物理输入拦截
-│   │   └── WinUpdater.cs          # Windows 应用内自动更新（SHA-256/版本校验、私有组网保留、崩溃自动回滚）
+│   │   ├── WinUpdater.cs          # Windows 应用内自动更新（SHA-256/版本校验、私有组网保留、崩溃自动回滚）
+│   │   ├── Features.cs            # 触控板手势、实时性能、公网中继与登录时自动打开
+│   │   ├── VideoMetrics.cs        # 视频耗时统计
+│   │   └── tests/                 # 编译检查，以及与 macOS 代码的互通测试（需要 Docker）
 │   └── macos/
 │       ├── LanDeskMac.swift       # macOS 原生 AppKit/ScreenCaptureKit/VideoToolbox 二合一程序
 │       ├── SecureLink.swift       # 加密握手与数据包保护
 │       ├── FileExchange.swift     # 剪贴板图片、文件与拖放传送
 │       ├── RemoteAudio.swift      # 远端声音采集与播放
 │       ├── Reconnect.swift        # 断线重连策略
+│       ├── TrackpadGestures.swift # 触控板手势的转发与还原
 │       ├── AppInstall.swift       # 安装到「应用程序」、应用内更新、登录时自动打开
 │       ├── build_mac_app.command  # 一键编译并安装到 /Applications/LanMac Pro.app
 │       ├── release_mac.sh         # 签名打包并发布到 GitHub Releases（供 App 内更新）
@@ -109,6 +114,8 @@ chmod +x src/macos/build_mac_app.command src/macos/start_mac_lan.command
 | 开启/关闭远端隐私保护屏保 | `Ctrl+Alt+P`（本机紧急解除 `Ctrl+Alt+Esc`） | `⌃⌥P`（本机紧急解除 `⌃⌥Esc`） |
 | 切换远端下一块物理显示器 | `Ctrl+Alt+M` | `⌃⌥M` |
 | 切换远端虚拟桌面（上/下） | `Ctrl+Alt+[` / `Ctrl+Alt+]` | `⌃⌥[` / `⌃⌥]` |
+| 远端调度中心 / 任务视图 | `Ctrl+Alt+↑` | `⌃⌥↑` |
+| 远端 App Exposé（Windows 为显示桌面） | `Ctrl+Alt+↓` | 三指向下轻扫 |
 | 切换远端输入法 | `Ctrl+Alt+Space` | `⌃⌥Space` |
 | 强制刷新关键帧 | `Ctrl+Alt+R` | `⌃⌥R` |
 | 一键复制本机密码 (PIN) | 右键顶栏 `PIN` 胶囊 | 点击顶栏 `PIN` → 复制密码 |
@@ -119,6 +126,6 @@ chmod +x src/macos/build_mac_app.command src/macos/start_mac_lan.command
 
 LanMac Pro 自己的代码使用 MIT License，见 [LICENSE](LICENSE)。
 
-安装包内置 [EasyTier](https://github.com/EasyTier/EasyTier) v2.6.4 的官方程序，未经修改，作为独立程序运行。它按 [LGPL-3.0](licenses/LGPL-3.0.txt) 发布，版权归其作者所有。许可说明和源代码地址见 [licenses/EasyTier.txt](licenses/EasyTier.txt)，在 macOS 的菜单「LanMac Pro → 开源许可…」里也能打开。
+安装包内置 [EasyTier](https://github.com/EasyTier/EasyTier) v2.6.4 的官方程序，未经修改，作为独立程序运行。它按 [LGPL-3.0](licenses/LGPL-3.0.txt) 发布，版权归其作者所有。许可说明和源代码地址见 [licenses/EasyTier.txt](licenses/EasyTier.txt)，在 macOS 的菜单「LanMac Pro → 开源许可…」和 Windows 的「布局/设备 → 开源软件许可」里也能打开。
 
 Windows 端另可选内置纯 C# Opus 编解码库 [Concentus](https://github.com/lostromb/concentus)（BSD-3-Clause / Opus License，见 [licenses/Concentus.txt](licenses/Concentus.txt)），完全内存加载、无额外 DLL 释放。

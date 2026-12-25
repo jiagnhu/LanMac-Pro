@@ -29,6 +29,7 @@ New-Item -ItemType Directory -Force -Path "$root\dist" | Out-Null
 $cscArgs = @(
     '/nologo', '/optimize+', '/warn:4', '/target:winexe', '/platform:x64',
     '/r:System.Drawing.dll',
+    '/r:System.Runtime.Serialization.dll',
     '/r:System.IO.Compression.dll',
     '/r:System.IO.Compression.FileSystem.dll',
     "/win32icon:$root\assets\LanMac.ico"
@@ -108,6 +109,12 @@ if ($BundleEasyTier) {
         } finally { $gz.Dispose() }
     } finally { $fs.Dispose() }
     $cscArgs += "/resource:$bundlePath,LanMac.easytier"
+
+    # Shown by the menu item for licenses
+    $licensePath = Join-Path $root 'dist\licenses.txt'
+    $texts = @('EasyTier.txt', 'LGPL-3.0.txt', 'GPL-3.0.txt', 'Concentus.txt') | ForEach-Object { [System.IO.File]::ReadAllText((Join-Path $root "licenses\$_"), [System.Text.Encoding]::UTF8) }
+    [System.IO.File]::WriteAllText($licensePath, (($texts -join "`n`n----------------------------------------`n`n") -replace "`r?`n", "`r`n"), (New-Object System.Text.UTF8Encoding($true)))
+    $cscArgs += "/resource:$licensePath,LanMac.license"
 }
 
 if (-not [string]::IsNullOrWhiteSpace($MeshConfig) -and (Test-Path $MeshConfig)) {
@@ -116,7 +123,7 @@ if (-not [string]::IsNullOrWhiteSpace($MeshConfig) -and (Test-Path $MeshConfig))
     $cscArgs += "/resource:$resolvedMesh,LanMac.mesh"
 }
 
-$appVer = '5.1.0'
+$appVer = '5.2.0'
 $secText = Get-Content -Raw -Path "$root\src\windows\SecureLink.cs"
 if ($secText -match 'AppVersion\s*=\s*"([^"]+)"') { $appVer = $Matches[1] }
 
@@ -129,7 +136,9 @@ $cscArgs += @(
     "$root\src\windows\FileExchange.cs",
     "$root\src\windows\RemoteAudio.cs",
     "$root\src\windows\PrivacyShield.cs",
-    "$root\src\windows\WinUpdater.cs"
+    "$root\src\windows\WinUpdater.cs",
+    "$root\src\windows\Features.cs",
+    "$root\src\windows\VideoMetrics.cs"
 )
 
 Write-Host "Compiling LanMacPro.exe (v$appVer)..."

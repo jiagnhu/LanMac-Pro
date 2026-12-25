@@ -26,7 +26,7 @@ using Microsoft.Win32;
 //   - Zoom Focus Mode: Double-click any Mac -> instant 1920 @ 60fps DXVA hardware control,
 //                      background Macs auto-pause video (0 bps, 0% GPU) while staying connected!
 //   - Zero WinForms/WPF/Electron overhead, zero third-party DLLs, strict localhost SOCKS5 gateway.
-internal static class Program
+internal static partial class Program
 {
     private const string AppTitle = "LanMac 全平台监控控台";
     private const string RegPath = @"Software\LanMac";
@@ -334,7 +334,7 @@ internal static class Program
     [STAThread]
     private static void Main(string[] args)
     {
-        _launchArgs = args ?? new string[0];
+        _launchArgs = Array.FindAll(args ?? new string[0], a => a != "--login"); // An update opens the window again.
         // Per-Monitor DPI v2 (Windows 10 1703+) for pixel-exact coordinates on mixed-DPI multi-monitor setups!
         try { if (!SetProcessDpiAwarenessContext(new IntPtr(-4))) SetProcessDPIAware(); }
         catch { try { SetProcessDPIAware(); } catch { } }
@@ -352,6 +352,7 @@ internal static class Program
                 if (a == "--wan-hub") _wanHubMode = true;
                 else if (a == "--lan") explicitLan = true;
                 else if (a == "--multi") allowMulti = true;
+                else if (a == "--login") _atLogin = true;
                 else posArgs.Add(a);
             }
             if (posArgs.Count >= 1)
@@ -667,7 +668,7 @@ internal static class Program
     #endregion
 
     #region Per-Mac Tile Session (Independent Network + DXVA Decoder + SwapChain)
-    private sealed class MacTileSession
+    private sealed partial class MacTileSession
     {
         public string Key;          // Unique IP
         public string Host;
@@ -784,6 +785,7 @@ internal static class Program
 
         public void ConnectWithPin(string pin, bool usedSavedPin)
         {
+            if (!ConfirmRoute(this)) return;
             Stop(300);
             long gen = Interlocked.Increment(ref _sessionGen);
             Pin = pin ?? "";
@@ -794,6 +796,7 @@ internal static class Program
             Connected = false;
             IsEncrypted = false;
             HostSharp = false;
+            ForgetHost();
             HostInputBlocked = false;
             RemotePrivacySupported = false;
             RemotePrivacyActive = false;
@@ -1139,6 +1142,8 @@ internal static class Program
 
         public void ReleaseModifiers()
         {
+            EndPinch();
+            WinHeld = false;
             if (!Connected) return;
             SendKeyRaw(0x10, 0, false, false);
             SendKeyRaw(0x11, 0, false, false);
@@ -1181,6 +1186,7 @@ internal static class Program
         private TcpClient OpenSocket()
         {
             TcpClient tcp = new TcpClient();
+            WinHostEngine.KeepToItself(tcp.Client);
             tcp.NoDelay = true;
             tcp.ReceiveBufferSize = 1024 * 1024;
             tcp.SendBufferSize = 128 * 1024;
@@ -1204,6 +1210,7 @@ internal static class Program
         // while keeping single-shot fail-fast behavior for wrong PINs, mutual blocks, or legacy hosts.
         private void SessionLoop(long gen)
         {
+            if (!PrepareRoute(gen)) return;
             var policy = new ReconnectPolicy();
             byte[] viewerId = new byte[8];
             using (var rng = new System.Security.Cryptography.RNGCryptoServiceProvider()) rng.GetBytes(viewerId);
@@ -1432,6 +1439,7 @@ internal static class Program
                     Drops = drops;
                     IsEncrypted = link.IsEncrypted;
                     HostSharp = false;
+                    ForgetHost();
                     HostInputBlocked = false;
                     RemotePrivacySupported = false;
                     RemotePrivacyActive = false;
@@ -1506,7 +1514,11 @@ internal static class Program
                     {
                         if (payload.Length > 1)
                         {
+                            Interlocked.Increment(ref Incoming);
+                            _displayTicks = 0;
+                            long began = Stopwatch.GetTimestamp();
                             DecodeAndRender(payload, 1, payload.Length - 1);
+                            DecodeTimes.Add(Stopwatch.GetTimestamp() - began - _displayTicks);
                             _decodedSeq++;
                             ack[0] = (byte)(_decodedSeq >> 24);
                             ack[1] = (byte)(_decodedSeq >> 16);
@@ -1545,6 +1557,8 @@ internal static class Program
                             bool learnedSharp = hcs.Sharp && !HostSharp;
                             HostSharp = hcs.Sharp;
                             HostInputBlocked = !hcs.InputAllowed;
+                            HostGestures = hcs.Gestures;
+                            HostRec709 = hcs.Rec709;
                             if (!hcs.Sharp && PreferredQuality > 4) PreferredQuality = 1;
                             if (learnedSharp && PreferredQuality > 4 && IsPoppedOut && !IsPaused) SendQuality();
                             NotifyWallChanged();
@@ -1556,6 +1570,8 @@ internal static class Program
                         Match m = Regex.Match(mj, "\"targetKbps\"\\s*:\\s*(\\d+)");
                         int kb;
                         if (m.Success && int.TryParse(m.Groups[1].Value, out kb)) LatestTargetKbps = kb;
+                        Metrics = HostMetrics.Parse(payload, payload.Length);
+                        MetricsTime = LanProto.SteadyTime();
                     }
                     else if (pktType == PKT_PRIVACY_STATE)
                     {
@@ -1761,6 +1777,8 @@ internal static class Program
                     {
                         if (_h264Dec.SetOutputType(0, outType, 0) >= 0)
                         {
+                            Guid kMatrix = MF_MT_YUV_MATRIX;
+                            if (outType.GetUINT32(ref kMatrix, out _matrix) < 0) _matrix = 0;
                             ulong sz;
                             if (outType.GetUINT64(ref kSz, out sz) == 0)
                             {
@@ -1909,7 +1927,11 @@ internal static class Program
                 }
                 if (outBuf.pSample != IntPtr.Zero)
                 {
+                    long began = Stopwatch.GetTimestamp();
                     RenderSample(outBuf.pSample);
+                    long spent = Stopwatch.GetTimestamp() - began;
+                    _displayTicks += spent;
+                    DisplayTimes.Add(spent);
                     Marshal.Release(outBuf.pSample);
                     Interlocked.Increment(ref FrameCount);
                 }
@@ -1950,6 +1972,7 @@ internal static class Program
                                 GpuShared.VidCtx.VideoProcessorSetStreamDestRect(_pVp, 0, true, ref dstR);
                                 GpuShared.VidCtx.VideoProcessorSetOutputTargetRect(_pVp, true, ref outR);
                                 GpuShared.VidCtx.VideoProcessorSetStreamAutoProcessingMode(_pVp, 0, false);
+                                SetColors();
 
                                 var st = new D3D11_VIDEO_PROCESSOR_STREAM { Enable = 1, OutputIndex = 0, InputFrameOrField = 0, pInputSurface = pInView };
                                 int hrBlt = GpuShared.VidCtx.VideoProcessorBlt(_pVp, _pOutView, 0, 1, ref st);
@@ -2141,7 +2164,7 @@ internal static class Program
         SetTimer(_hWallWnd, new IntPtr(1), 1000, IntPtr.Zero); // 1Hz stats + ping across connected tiles
         LayoutWall();
         UpdateWallTitle();
-        ShowWindow(_hWallWnd, 5);
+        ShowWindow(_hWallWnd, _atLogin ? 7 : 5); // 7: minimized, without taking the keyboard
     }
 
     private static void BuildWallMenu(IntPtr hWnd)
@@ -2160,6 +2183,7 @@ internal static class Program
         AppendMenu(_hGridMenu, 0x0000, new IntPtr(IDM_TOGGLE_HOST), "允许其他设备控制本机（需输入本机密码）");
         AppendMenu(_hGridMenu, 0x0000, new IntPtr(IDM_EDIT_HOST_PIN), "🔑 查看 / 复制 / 修改本机密码...");
         AppendMenu(_hGridMenu, 0x0800, IntPtr.Zero, null);
+        AppendGlobalItems(_hGridMenu);
         AppendMenu(_hGridMenu, 0x0000, new IntPtr(IDM_CHECK_UPDATE), "🔄 检查自动更新...");
         AppendMenu(_hGridMenu, 0x0000, new IntPtr(IDM_EXIT_ALL), "退出 LanMac");
 
@@ -2226,8 +2250,12 @@ internal static class Program
         AppendMenu(_hDisplayMenu, 0x0800, IntPtr.Zero, null);
         AppendMenu(_hDisplayMenu, 0x0000, new IntPtr(IDM_SPACE_PREV), "← 上一个虚拟桌面\tCtrl+Alt+[");
         AppendMenu(_hDisplayMenu, 0x0000, new IntPtr(IDM_SPACE_NEXT), "→ 下一个虚拟桌面\tCtrl+Alt+]");
-        AppendMenu(_hDisplayMenu, 0x0000, new IntPtr(IDM_SPACE_MC), "↑ 调度中心 / 任务视图");
+        AppendMenu(_hDisplayMenu, 0x0000, new IntPtr(IDM_SPACE_MC), "↑ 调度中心 / 任务视图\tCtrl+Alt+↑");
+        AppendMenu(_hDisplayMenu, 0x0000, new IntPtr(IDM_SPACE_EXPOSE), "↓ App Exposé / 显示桌面\tCtrl+Alt+↓");
+        AppendMenu(_hDisplayMenu, 0x0000, new IntPtr(IDM_SPACE_DESKTOP), "显示远端桌面");
+        AppendMenu(_hDisplayMenu, 0x0000, new IntPtr(IDM_SPACE_APPS), "打开远端「应用程序」/ 开始菜单");
         AppendMenu(_hDisplayMenu, 0x0800, IntPtr.Zero, null);
+        AppendRemoteItems(_hDisplayMenu, t);
         bool privOn = (t != null && t.RemotePrivacyActive);
         AppendMenu(_hDisplayMenu, (uint)(privOn ? 0x0008 : 0x0000), new IntPtr(IDM_PRIVACY_TOGGLE), "🛡 开启/关闭远端隐私保护屏保\tCtrl+Alt+P");
         AppendMenu(_hDisplayMenu, 0x0000, new IntPtr(IDM_ACT_IME), "🌐 切换远端输入法\tCtrl+Alt+Space");
@@ -2242,6 +2270,7 @@ internal static class Program
         CheckMenuItem(_hGridMenu, IDM_GRID_AUTO, (uint)(_gridLayoutMode == 0 ? 0x0008 : 0x0000));
         CheckMenuItem(_hGridMenu, IDM_GRID_2X2, (uint)(_gridLayoutMode == 1 ? 0x0008 : 0x0000));
         CheckMenuItem(_hGridMenu, IDM_GRID_3X3, (uint)(_gridLayoutMode == 2 ? 0x0008 : 0x0000));
+        CheckMenuItem(_hGridMenu, IDM_LOGIN, (uint)(LoginItem.IsOn ? 0x0008 : 0x0000));
         CheckMenuItem(_hGridMenu, IDM_TOGGLE_HOST, (uint)(_hostAllowed && WinHostEngine.IsEnabled ? 0x0008 : 0x0000));
 
         RefreshTileMenusFor(_selectedTile);
@@ -3828,11 +3857,11 @@ internal static class Program
                         int availName = maxLeftX - cx;
                         if (availName > 24)
                         {
-                            int nameW = Math.Min(availName, MeasureTextWidth(memDc, _hFontBold, tile.Name) + 12);
+                            int nameW = Math.Min(availName, MeasureTextWidth(memDc, _hFontBold, tile.DisplayName) + 12);
                             SelectObject(memDc, _hFontBold);
                             SetTextColor(memDc, Rgb(240, 246, 255));
                             RECT nameR = new RECT { Left = cx, Top = 0, Right = cx + nameW, Bottom = h };
-                            DrawText(memDc, tile.Name, -1, ref nameR, 0x00008024);
+                            DrawText(memDc, tile.DisplayName, -1, ref nameR, 0x00008024);
                             cx += nameW + 6;
                         }
 
@@ -4412,6 +4441,7 @@ internal static class Program
                     foreach (MacTileSession t in _tiles)
                     {
                         t.LastFps = (int)Interlocked.Exchange(ref t.FrameCount, 0);
+                        t.Tick();
                         t.SendPing();
                         t.UpdateAudio();
                         bool expired = false;
@@ -4426,6 +4456,7 @@ internal static class Program
                         if (expired && t.IsPoppedOut) LayoutPopoutWindow(t);
                     }
                     UpdateTileHeadersAndTitle();
+                    UpdatePerformance();
                 }
                 else if (tid == 2 && _wanHubMode && !_wallMinimized)
                 {
@@ -4771,7 +4802,7 @@ internal static class Program
 
     private static void HandleTileCommand(IntPtr ownerHwnd, int id, MacTileSession t)
     {
-        if (t == null) return;
+        if (HandleFeatureCommand(ownerHwnd, id, t) || t == null) return;
         if (id == IDM_POP_DOCK) { DockTileBackToWall(t); return; }
         if (id == IDM_POP_FULL) { TogglePopoutFullscreen(t); return; }
         if (id == IDM_AUDIO_PLAY) { TogglePlayRemoteSound(); return; }
@@ -4790,7 +4821,10 @@ internal static class Program
         else if (id == IDM_DISP_REFRESH) t.SendSetConfig(0x05, 0);
         else if (id == IDM_SPACE_PREV) t.SendSetConfig(0x04, 0);
         else if (id == IDM_SPACE_NEXT) t.SendSetConfig(0x04, 1);
-        else if (id == IDM_SPACE_MC) t.SendSetConfig(0x04, 2);
+        else if (id == IDM_SPACE_MC) t.SendDesktopAction(2);
+        else if (id == IDM_SPACE_EXPOSE) t.SendDesktopAction(3);
+        else if (id == IDM_SPACE_DESKTOP) t.SendDesktopAction(4);
+        else if (id == IDM_SPACE_APPS) t.SendDesktopAction(5);
         else if (id == IDM_ACT_IME) t.SendSetConfig(0x07, 2);
         else if (id == IDM_ACT_CLIP) ForceSyncLocalClipboardToTile(t);
         else if (id == IDM_ACT_TASKMGR) t.SendSetConfig(0x07, 1);
@@ -4883,7 +4917,23 @@ internal static class Program
                 return IntPtr.Zero;
 
             case WM_MOUSEWHEEL:
-                if (tile.IsPoppedOut && !IsInjectedOrControlled()) tile.SendWheel((short)((wParam.ToInt64() >> 16) & 0xFFFF), 0);
+                if (tile.IsPoppedOut && !IsInjectedOrControlled())
+                {
+                    short delta = unchecked((short)((wParam.ToInt64() >> 16) & 0xFFFF));
+                    // Windows reports a pinch as Ctrl and the wheel, although nobody holds the key.
+                    if ((wParam.ToInt64() & 0x0008) != 0 && !IsKeyHeld(0x11))
+                    {
+                        tile.SendPinch(delta);
+                        SetTimer(hWnd, new IntPtr(PINCH_TIMER), 200, IntPtr.Zero); // It does not say when it is over.
+                    }
+                    else tile.SendWheel(delta, 0);
+                }
+                return IntPtr.Zero;
+
+            case WM_TIMER:
+                if (wParam.ToInt64() != PINCH_TIMER) break;
+                KillTimer(hWnd, wParam);
+                tile.EndPinch();
                 return IntPtr.Zero;
 
             case WM_MOUSEHWHEEL:
@@ -4900,10 +4950,15 @@ internal static class Program
                     if (vk == 0xE5) vk = (ushort)MapVirtualKey(scan, 1);
                     if (vk == 0) return IntPtr.Zero;
 
-                    bool ctrl = (GetAsyncKeyState(0x11) & 0x8000) != 0;
-                    bool alt = (GetAsyncKeyState(0x12) & 0x8000) != 0;
+                    bool ctrl = IsKeyHeld(0x11);
+                    bool alt = IsKeyHeld(0x12);
                     if (ctrl && alt)
                     {
+                        if (vk == 0x26 || vk == 0x28) // Ctrl+Alt+Up / Down -> Mission Control / App Expose
+                        {
+                            if (((lParam.ToInt64() >> 30) & 1) == 0) { tile.ReleaseModifiers(); tile.SendDesktopAction((byte)(vk == 0x26 ? 2 : 3)); }
+                            return IntPtr.Zero;
+                        }
                         if (vk == 0x47) { DockTileBackToWall(tile); return IntPtr.Zero; } // Ctrl+Alt+G -> Dock THIS Big Screen back to Grid!
                         if (vk == 0x46) { tile.ReleaseModifiers(); TogglePopoutFullscreen(tile); return IntPtr.Zero; }
                         if (vk == 0x1B && tile.PopoutFullscreen) { tile.ReleaseModifiers(); TogglePopoutFullscreen(tile); return IntPtr.Zero; }
@@ -5040,10 +5095,15 @@ internal static class Program
             }
             AppendMenu(hMenu, 0x0000, new IntPtr(IDM_CTX_DISCONN), "⏏ 断开连接（回到在线待连）");
         }
+        else if (tile.Connecting)
+        {
+            AppendMenu(hMenu, 0x0000, new IntPtr(IDM_CTX_DISCONN), tile.Reconnecting ? "⏏ 停止自动重连" : "⏏ 取消连接");
+        }
         else
         {
             bool hasSaved = !string.IsNullOrEmpty(LoadTrustedPin(tile.Key, tile.Name));
             AppendMenu(hMenu, 0x0000, new IntPtr(IDM_CTX_ZOOM), hasSaved ? ("⚡ 使用已记住密码连接 " + tile.Name) : ("🔑 输入密码连接 " + tile.Name + " (双击/Enter)"));
+            if (tile.UseSocks5) AppendMenu(hMenu, 0x0000, new IntPtr(IDM_CTX_RELAY), tile.RelayOnly ? "↩ 改用自动线路连接" : "🌐 改用公网中继连接（不走局域网）");
             AppendMenu(hMenu, 0x0000, new IntPtr(IDM_CTX_FORGETPIN), hasSaved ? "🔑 重新输入 / 清除记住的密码..." : "🔑 手动输入连接密码...");
         }
         AppendMenu(hMenu, 0x0800, IntPtr.Zero, null);
@@ -5522,6 +5582,7 @@ internal static class Program
         sb.AppendLine();
         sb.AppendLine("[flags]");
         sb.AppendLine("no_tun = true");
+        sb.AppendLine("disable_p2p = " + (_relayOnly ? "true" : "false"));
         sb.AppendLine("use_smoltcp = true");
         sb.AppendLine("encryption_algorithm = \"aes-256-gcm\"");
         sb.AppendLine("latency_first = true");
@@ -5611,7 +5672,7 @@ internal static class Program
             {
                 if (_etProcess != null)
                 {
-                    if (!_etProcess.HasExited) _etProcess.Kill();
+                    if (!_etProcess.HasExited) { _etProcess.Kill(); _etProcess.WaitForExit(3000); } // It holds its ports until it is gone.
                     _etProcess.Dispose();
                     _etProcess = null;
                 }
@@ -5993,8 +6054,10 @@ internal static class Program
                     return new IntPtr(1);
                 }
             }
+            if (!_forwardShortcuts) return CallNextHookEx(_hKbHook, nCode, wParam, lParam);
             if (vk == 0x5B || vk == 0x5C)
             {
+                z.WinHeld = down;
                 ushort outVk = (!z.IsWindowsHost && _ctrlAsCmd) ? (ushort)0x11 : (ushort)vk;
                 z.SendKeyRaw(outVk, scan, down, true);
                 return new IntPtr(1);
@@ -6071,6 +6134,7 @@ internal static class Program
         if (tile == null || !tile.Connected) return;
         uint seq = GetClipboardSequenceNumber();
         if (!tile.ClipLost && tile.LastClipSeq == seq) return;
+        if (!WinClipboardFiles.IsFree(_hWallWnd)) return; // Another program is using it. Tick tries again.
         tile.ClipLost = false;
         tile.LastClipSeq = seq;
         tile.LastClipTime = LanProto.SteadyTime();
@@ -6370,6 +6434,7 @@ internal static class Program
                     object wm = k.GetValue("WanMode"); if (wm is int) _lastWanSetting = ((int)wm) != 0;
                     object ps = k.GetValue("PlayRemoteSound"); if (ps is int) _playRemoteSound = ((int)ps) != 0;
                     object ms = k.GetValue("MuteRemoteSpeaker"); if (ms is int) _muteRemoteSpeaker = ((int)ms) != 0;
+                    object fs = k.GetValue("ForwardShortcuts"); if (fs is int) _forwardShortcuts = ((int)fs) != 0;
                 }
             }
         }
@@ -6391,6 +6456,7 @@ internal static class Program
                     k.SetValue("WanMode", _lastWanSetting ? 1 : 0, RegistryValueKind.DWord);
                     k.SetValue("PlayRemoteSound", _playRemoteSound ? 1 : 0, RegistryValueKind.DWord);
                     k.SetValue("MuteRemoteSpeaker", _muteRemoteSpeaker ? 1 : 0, RegistryValueKind.DWord);
+                    k.SetValue("ForwardShortcuts", _forwardShortcuts ? 1 : 0, RegistryValueKind.DWord);
                 }
             }
         }
@@ -6641,7 +6707,7 @@ internal static class Program
         [PreserveSig] int DecoderEndFrame(IntPtr a); [PreserveSig] int SubmitDecoderBuffers(IntPtr a, uint b, IntPtr c); [PreserveSig] int DecoderExtension(IntPtr a, IntPtr b);
         [PreserveSig] void VideoProcessorSetOutputTargetRect(IntPtr pVP, bool Enable, ref RECT pRect);
         [PreserveSig] void VideoProcessorSetOutputBackgroundColor(IntPtr pVP, bool YCbCr, IntPtr pColor);
-        [PreserveSig] void VideoProcessorSetOutputColorSpace(IntPtr pVP, IntPtr pColorSpace);
+        [PreserveSig] void VideoProcessorSetOutputColorSpace(IntPtr pVP, ref uint pColorSpace);
         [PreserveSig] void VideoProcessorSetOutputAlphaFillMode(IntPtr pVP, int m, uint s);
         [PreserveSig] void VideoProcessorSetOutputConstriction(IntPtr pVP, bool e, long sz);
         [PreserveSig] void VideoProcessorSetOutputStereoMode(IntPtr pVP, bool e);
@@ -6654,7 +6720,7 @@ internal static class Program
         [PreserveSig] void VideoProcessorGetOutputStereoMode(IntPtr pVP, out bool e);
         [PreserveSig] int VideoProcessorGetOutputExtension(IntPtr pVP, ref Guid g, uint s, IntPtr d);
         [PreserveSig] void VideoProcessorSetStreamFrameFormat(IntPtr pVP, uint s, int f);
-        [PreserveSig] void VideoProcessorSetStreamColorSpace(IntPtr pVP, uint s, IntPtr c);
+        [PreserveSig] void VideoProcessorSetStreamColorSpace(IntPtr pVP, uint s, ref uint c);
         [PreserveSig] void VideoProcessorSetStreamOutputRate(IntPtr pVP, uint s, int r, bool rep, IntPtr cr);
         [PreserveSig] void VideoProcessorSetStreamSourceRect(IntPtr pVP, uint StreamIndex, bool Enable, ref RECT pRect);
         [PreserveSig] void VideoProcessorSetStreamDestRect(IntPtr pVP, uint StreamIndex, bool Enable, ref RECT pRect);

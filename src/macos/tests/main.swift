@@ -1,4 +1,4 @@
-import Foundation
+import AppKit
 
 var checks = 0
 func check(_ pass: Bool, _ name: String) {
@@ -313,6 +313,61 @@ systemWorks = false; shortcuts.forward(false)
 check(shortcuts.forwarding, "a failed restore is not forgotten")
 systemWorks = true; shortcuts.forward(false); shortcuts.forward(false)
 check(systemCalls == [false, true, true] && !shortcuts.forwarding, "a failed restore is tried again")
+
+// Trackpad gestures, as AppKit reads the rebuilt events. Nothing is posted.
+var player = GesturePlayer()
+func rebuilt(_ step: TrackpadGesture) -> [NSEvent] { player.events(for: step).compactMap { NSEvent(cgEvent: $0) } }
+func survives(_ step: TrackpadGesture) -> Bool { TrackpadGesture(payload: step.payload) == step && rebuilt(step).first.flatMap { TrackpadGesture($0) } == step }
+for phase in [TrackpadGesture.Phase.began, .changed, .ended, .cancelled] {
+    check(survives(.init(kind: .magnify, phase: phase, x: -0.25)), "pinch \(phase)")
+    check(survives(.init(kind: .rotate, phase: phase, x: 3.5)), "rotation \(phase)")
+    check(survives(.init(kind: .scroll, phase: phase, inverted: true, x: 7, y: -12)), "scrolling \(phase)")
+}
+for phase in [TrackpadGesture.Phase.began, .changed, .ended] { check(survives(.init(kind: .scroll, momentum: phase, x: -3, y: 40)), "momentum \(phase)") }
+check(survives(.init(kind: .scroll, phase: .mayBegin)), "fingers resting")
+check(survives(.init(kind: .smartMagnify)), "double tap with two fingers")
+for (x, y) in [(1, 0), (-1, 0), (0, 1), (0, -1)] { check(survives(.init(kind: .swipe, x: Float(x), y: Float(y))), "swipe between pages \(x) \(y)") }
+check(TrackpadGesture(NSEvent(cgEvent: CGEvent(scrollWheelEvent2Source: nil, units: .line, wheelCount: 1, wheel1: 3, wheel2: 0, wheel3: 0)!)!) == nil, "a mouse wheel is no gesture")
+let good = TrackpadGesture(kind: .magnify, phase: .changed, x: 0.1)
+check(TrackpadGesture(payload: good.payload.dropLast()) == nil && TrackpadGesture(payload: Data([9]) + good.payload.dropFirst()) == nil, "malformed gestures")
+for bad in [Float.nan, .infinity, 1e9] { check(TrackpadGesture(payload: TrackpadGesture(kind: .scroll, phase: .changed, x: bad).payload) == nil, "impossible distance \(bad)") }
+_ = rebuilt(.init(kind: .scroll, phase: .began))
+check((0..<10).reduce(0) { sum, _ in sum + rebuilt(.init(kind: .scroll, phase: .changed, y: 0.5))[0].scrollingDeltaY } == 5, "slow scrolling is not lost")
+check(good.adding(good)?.x == 0.2 && good.adding(.init(kind: .magnify, phase: .ended)) == nil && good.adding(.init(kind: .rotate, phase: .changed)) == nil, "only waiting steps are joined")
+player = GesturePlayer()
+_ = rebuilt(good); _ = rebuilt(.init(kind: .rotate, phase: .began)); _ = rebuilt(.init(kind: .rotate, phase: .ended))
+let closing = player.finish().compactMap { NSEvent(cgEvent: $0) }
+check(closing.count == 1 && closing[0].type == .magnify && closing[0].phase == .ended && player.finish().isEmpty, "a lost connection ends an open pinch once")
+_ = rebuilt(.init(kind: .scroll, momentum: .changed, y: 9))
+check(player.finish().compactMap { NSEvent(cgEvent: $0) }.first?.momentumPhase == .ended, "and scrolling on")
+
+// The bytes LanMacClient.cs sends for a pinch: 120 of the wheel, then the end.
+check(TrackpadGesture(payload: Data([2, 1, 0, 0, 0x3D, 0xCC, 0xCC, 0xCD, 0, 0, 0, 0])) == .init(kind: .magnify, phase: .began, x: 0.1), "a pinch from Windows")
+check(TrackpadGesture(payload: Data([2, 4] + [UInt8](repeating: 0, count: 10))) == .init(kind: .magnify, phase: .ended), "and its end")
+
+// Gestures for the Dock
+func dock(_ motion: Int64, _ steps: [(Int64, Double, Double)], forwarding: Bool = true) -> ([DockSwipe.Verdict], [DesktopAction]) {
+    var swipe = DockSwipe(), verdicts: [DockSwipe.Verdict] = [], actions: [DesktopAction] = []
+    for (phase, progress, velocity) in steps {
+        let (verdict, action) = swipe.handle(motion: motion, phase: phase, progress: progress, velocity: velocity, forwarding: forwarding)
+        verdicts.append(verdict); if let action = action { actions.append(action) }
+    }
+    check(!swipe.tracking, "the gesture is over")
+    return (verdicts, actions)
+}
+for (motion, sign, expected) in [(1, 1, DesktopAction.next), (1, -1, .previous), (2, -1, .missionControl), (2, 1, .appExpose), (3, 1, .apps), (3, -1, .showDesktop)] as [(Int64, Double, DesktopAction)] {
+    let (verdicts, actions) = dock(motion, [(1, 0, 0), (2, -0.01 * sign, 0), (2, 0.2 * sign, 0), (2, 0.8 * sign, 0), (4, 0.8 * sign, 3 * sign)])
+    check(verdicts == [.hold, .hold, .hold, .hold, .close] && actions == [expected], "\(expected) once")
+    check(dock(motion, [(1, 0, 0), (4, 0.01 * sign, 4 * sign)]).1 == [expected], "a quick flick, \(expected)")
+}
+check(dock(1, [(1, 0, 0), (2, 0.02, 0), (4, 0.02, 0.1)]).1.isEmpty, "a wobble does nothing")
+check(dock(1, [(1, 0, 0), (8, 0.02, 4)]).1.isEmpty, "a cancelled swipe does nothing")
+check(dock(1, [(1, 0, 0), (2, 0.5, 0), (4, 0.5, 3)], forwarding: false) == ([.pass, .pass, .pass], []), "local gestures are left alone")
+var midway = DockSwipe()
+_ = midway.handle(motion: 1, phase: 1, progress: 0, velocity: 0, forwarding: true)
+check(midway.handle(motion: 1, phase: 2, progress: 0, velocity: 0, forwarding: false).0 == .hold && midway.handle(motion: 1, phase: 4, progress: 0, velocity: 0, forwarding: false).0 == .close, "a gesture stays where it began")
+let gestureHost = HostControlStatus(canPost: true, accessibility: true, virtual: false, main: true, clicks: 7, sharp: true, gestures: true)
+check(HostControlStatus(payload: gestureHost.payload) == gestureHost && HostControlStatus(payload: sharpHost.payload)?.gestures == false, "older hosts do not offer gestures")
 
 // Connecting again
 var policy = ReconnectPolicy()

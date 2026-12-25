@@ -3,7 +3,7 @@ set -eu
 cd "$(dirname "$0")/.."
 out="$(mktemp -d)"
 trap 'rm -rf "$out"' EXIT
-swiftc -module-cache-path "$out/modules" CapturePolicy.swift MeshRoute.swift SystemShortcuts.swift Reconnect.swift tests/main.swift -o "$out/policy"
+swiftc -module-cache-path "$out/modules" CapturePolicy.swift MeshRoute.swift SystemShortcuts.swift TrackpadGestures.swift Reconnect.swift tests/main.swift -o "$out/policy"
 "$out/policy"
 flags=(-fobjc-arc -fmodules -fmodules-cache-path="$out/modules" -framework Foundation -framework CoreGraphics -Wall -Wextra -Werror)
 clang "${flags[@]}" VirtualDisplay.m tests/VirtualDisplayProbe.m -o "$out/probe"

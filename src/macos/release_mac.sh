@@ -56,3 +56,5 @@ if gh release view "v$version" >/dev/null 2>&1; then
 else
     gh release create "v$version" "$zip" "$feed" --target "$commit" --title "LanMac Pro $version" --notes-file "$notes"
 fi
+gh release view "v$version" --json assets --jq '.assets[].name' | grep -qx latest-win.json ||
+    echo "Next, run release_win.ps1 for $version. Until then, Windows finds no updates: apps only look at the latest release."

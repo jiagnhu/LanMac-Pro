@@ -156,3 +156,7 @@ if ($releaseExists) {
     if ($LASTEXITCODE -ne 0) { throw "gh release create failed with exit code $LASTEXITCODE" }
 }
 Write-Host "Published Windows release assets for $tag!"
+$assets = & gh release view $tag --json assets --jq ".assets[].name"
+if ($assets -notcontains 'latest-mac.json') {
+    Write-Warning "Next, run release_mac.sh for $version. Until then, Macs find no updates: apps only look at the latest release."
+}

@@ -172,11 +172,16 @@ internal static class WinHostEngine
         }
     }
 
+    // Otherwise programs started here, like the tunnel, keep the port open after this one ends.
+    internal static void KeepToItself(Socket socket) { try { SetHandleInformation(socket.Handle, 1, 0); } catch (Exception) { } }
+    [DllImport("kernel32.dll")] private static extern bool SetHandleInformation(IntPtr handle, uint mask, uint flags);
+
     private static void UdpDiscoveryLoop()
     {
         try
         {
             UdpClient udp = new UdpClient();
+            KeepToItself(udp.Client);
             udp.Client.SetSocketOption(SocketOptionLevel.Socket, SocketOptionName.ReuseAddress, true);
             udp.Client.Bind(new IPEndPoint(IPAddress.Any, UdpDiscoveryPort));
             lock (_lock) { _udp = udp; }
@@ -226,6 +231,7 @@ internal static class WinHostEngine
             try
             {
                 listener = new TcpListener(IPAddress.Any, TcpPort);
+                KeepToItself(listener.Server);
                 listener.Server.SetSocketOption(SocketOptionLevel.Socket, SocketOptionName.ReuseAddress, true);
                 listener.Start(4);
                 lock (_lock) { _listener = listener; }
@@ -261,6 +267,7 @@ internal static class WinHostEngine
             try
             {
                 tcp = listener.AcceptTcpClient();
+                KeepToItself(tcp.Client);
                 if (!_enabled) { tcp.Close(); break; }
 
                 tcp.NoDelay = true;
@@ -689,6 +696,8 @@ internal static class WinHostEngine
         private long _frameDur = 166667;
         private Thread _asyncEventThread;
         private Action<byte[], bool> _onAnnexB;
+        public VideoMean Times;
+        private readonly Dictionary<long, long> _began = new Dictionary<long, long>(); // by time stamp
 
         public bool Init(IntPtr pD3dDev, IntPtr pD3dCtx, IntPtr pDxgiMgr, int srcW, int srcH, int outW, int outH, int fps, int bitrate, Action<byte[], bool> onAnnexB)
         {
@@ -791,6 +800,13 @@ internal static class WinHostEngine
             }
         }
 
+        // sRGB in BT.709, as the Mac sends it. Encoders write this into the stream.
+        private static void DescribeColors(IMFMediaType type)
+        {
+            Guid primaries = MF_MT_VIDEO_PRIMARIES, transfer = MF_MT_TRANSFER_FUNCTION, matrix = MF_MT_YUV_MATRIX, range = MF_MT_VIDEO_NOMINAL_RANGE;
+            type.SetUINT32(ref primaries, 2); type.SetUINT32(ref transfer, 7); type.SetUINT32(ref matrix, 1); type.SetUINT32(ref range, 2);
+        }
+
         private bool ConfigureMft(bool hardware)
         {
             _isAsync = false; _useDxgiInput = false;
@@ -835,6 +851,7 @@ internal static class WinHostEngine
                 outType.SetUINT64(ref kSz, ((ulong)(uint)_outW << 32) | (uint)_outH);
                 outType.SetUINT64(ref kFr, ((ulong)(uint)_fps << 32) | 1u);
                 outType.SetUINT32(ref kBr, (uint)_bitrate); outType.SetUINT32(ref kInt, 2); outType.SetUINT32(ref kProf, 77);
+                DescribeColors(outType);
                 if (_encMft.SetOutputType(0, outType, 0) < 0)
                 {
                     outType.SetUINT32(ref kProf, 66);
@@ -853,6 +870,7 @@ internal static class WinHostEngine
                 inType.SetUINT64(ref kSz, ((ulong)(uint)_outW << 32) | (uint)_outH);
                 inType.SetUINT64(ref kFr, ((ulong)(uint)_fps << 32) | 1u);
                 inType.SetUINT32(ref kInt, 2);
+                DescribeColors(inType);
                 if (_encMft.SetInputType(0, inType, 0) < 0) return false;
             }
             finally { Marshal.ReleaseComObject(inType); }
@@ -893,6 +911,9 @@ internal static class WinHostEngine
                 _vidCtx.VideoProcessorSetStreamDestRect(_pVp, 0, true, ref dstR);
                 _vidCtx.VideoProcessorSetOutputTargetRect(_pVp, true, ref dstR);
                 _vidCtx.VideoProcessorSetStreamAutoProcessingMode(_pVp, 0, false);
+                uint screen = 32, stream = 20; // full range RGB, and BT.709 from 16 to 235
+                _vidCtx.VideoProcessorSetStreamColorSpace(_pVp, 0, ref screen);
+                _vidCtx.VideoProcessorSetOutputColorSpace(_pVp, ref stream);
                 var st = new D3D11_VIDEO_PROCESSOR_STREAM { Enable = 1, pInputSurface = pInView };
                 if (_vidCtx.VideoProcessorBlt(_pVp, _pNv12OutView, 0, 1, ref st) < 0) return;
             }
@@ -951,6 +972,7 @@ internal static class WinHostEngine
                 sample.AddBuffer(buf);
                 sample.SetSampleTime(_pts);
                 sample.SetSampleDuration(_frameDur);
+                lock (_began) { if (_began.Count > 60) _began.Clear(); _began[_pts] = Stopwatch.GetTimestamp(); }
                 _pts += _frameDur;
                 Marshal.ReleaseComObject(buf); buf = null;
                 ReleaseCom(ref pCloneTex);
@@ -1113,6 +1135,8 @@ internal static class WinHostEngine
             try
             {
                 samp = (IMFSample)Marshal.GetObjectForIUnknown(pSample);
+                long stamp, began;
+                if (samp.GetSampleTime(out stamp) == 0) lock (_began) if (_began.TryGetValue(stamp, out began)) { _began.Remove(stamp); Times.Add(Stopwatch.GetTimestamp() - began); }
                 uint isClean = 0; Guid kClean = MFSampleExtension_CleanPoint;
                 bool isKey = (samp.GetUINT32(ref kClean, out isClean) == 0 && isClean != 0);
                 if (samp.ConvertToContiguousBuffer(out buf) == 0 && buf != null)
@@ -1177,7 +1201,7 @@ internal static class WinHostEngine
     #region Active Remote Host Session
     private sealed class WinClientSession
     {
-        private struct OutPacket { public byte Type; public byte[] Payload; public byte Kind; } // Kind: 0=ctrl, 1=video, 2=audio
+        private struct OutPacket { public byte Type; public byte[] Payload; public byte Kind; public long At; } // Kind: 0=ctrl, 1=video, 2=audio
 
         private readonly TcpClient _tcp;
         private readonly PacketChannel _channel;
@@ -1200,6 +1224,8 @@ internal static class WinHostEngine
         private bool _clientSupportsAck = false;
         private long _lastFrameSentTick = 0, _lastSwitchTick = 0;
         private int _pendingVideoFrames = 0, _pendingAudio = 0, _congestedStreak = 0, _clearStreak = 0, _droppedInSec = 0, _sentInSec = 0, _autoCongestSecs = 0, _autoClearSecs = 0;
+        private readonly VideoMean _captureTimes = new VideoMean(), _encodeTimes = new VideoMean(), _writeTimes = new VideoMean(), _ackTimes = new VideoMean();
+        private readonly Queue<KeyValuePair<uint, long>> _sentAt = new Queue<KeyValuePair<uint, long>>(); // not confirmed yet
         private string _lastClipText = "";
         private uint _lastClipSeq = 0;
         private H264Encoder _encoder;
@@ -1269,7 +1295,8 @@ internal static class WinHostEngine
                         WinClipboardFiles.MoveToDownloads(paths);
                         return "已存到对方的「下载」";
                     }
-                    uint seq = WinClipboardFiles.WriteFilesOrImage(IntPtr.Zero, purpose, paths);
+                    uint seq;
+                    using (var owner = new WinClipboardFiles.Owner()) seq = WinClipboardFiles.WriteFilesOrImage(owner.Window, purpose, paths);
                     lock (_stateLock) { _lastClipSeq = seq; _lastClipText = ""; }
                     return "已放入对方的剪贴板";
                 },
@@ -1327,7 +1354,8 @@ internal static class WinHostEngine
                 Virtual = false,
                 Main = isMain,
                 Clicks = clicks,
-                Sharp = true
+                Sharp = true,
+                Rec709 = true
             };
             EnqueuePacket(PKT_CONTROL_STATUS, st.ToPayload(), 0);
         }
@@ -1397,8 +1425,8 @@ internal static class WinHostEngine
             if (!_alive || _ending) return;
             lock (_qLock)
             {
-                if (kind == 1) { _pendingVideoFrames++; _sentFrames++; _sentInSec++; _lastFrameSentTick = Stopwatch.GetTimestamp(); }
-                _sendQ.Enqueue(new OutPacket { Type = type, Payload = payload, Kind = kind });
+                if (kind == 1) { _pendingVideoFrames++; _sentFrames++; _sentInSec++; _lastFrameSentTick = Stopwatch.GetTimestamp(); if (_sentAt.Count < 240) _sentAt.Enqueue(new KeyValuePair<uint, long>(_sentFrames, _lastFrameSentTick)); }
+                _sendQ.Enqueue(new OutPacket { Type = type, Payload = payload, Kind = kind, At = Stopwatch.GetTimestamp() });
                 Monitor.Pulse(_qLock);
             }
         }
@@ -1424,7 +1452,7 @@ internal static class WinHostEngine
                 catch { Stop(); break; }
                 finally
                 {
-                    if (item.Kind == 1) lock (_qLock) { _pendingVideoFrames--; }
+                    if (item.Kind == 1) { lock (_qLock) { _pendingVideoFrames--; } _writeTimes.Add(Stopwatch.GetTimestamp() - item.At); }
                     else if (item.Kind == 2) lock (_qLock) { _pendingAudio = Math.Max(0, _pendingAudio - 1); }
                 }
             }
@@ -1515,8 +1543,15 @@ internal static class WinHostEngine
                         if (haveInitial) d3dCtx.CopyResource(pCleanDesktop, pCursorDesktop);
                         duplFailCount = 0;
 
-                        _encoder = new H264Encoder();
-                        if (!_encoder.Init(pD3dDev, pD3dCtx, pDxgiMgr, activeMonW, activeMonH, _streamW, _streamH, activeFps, _curBitrate, OnEncodedAU)) { Stop(); break; }
+                        _encoder = new H264Encoder { Times = _encodeTimes };
+                        if (!_encoder.Init(pD3dDev, pD3dCtx, pDxgiMgr, activeMonW, activeMonH, _streamW, _streamH, activeFps, _curBitrate, OnEncodedAU))
+                        {
+                            if (_activeTier < 5) { Stop(); break; }
+                            // This encoder cannot do as much.
+                            lock (_stateLock) { if (_targetTier == _activeTier) { _targetTier = 1; if (_qualityMode > 4) _qualityMode = 1; } }
+                            needInit = true;
+                            continue;
+                        }
                         SendStreamInfo();
                         ReportControlStatus();
                         _encoder.RequestKeyframe();
@@ -1567,11 +1602,13 @@ internal static class WinHostEngine
 
                     lastCapTick = Stopwatch.GetTimestamp();
                     bool gotFrame = false;
+                    long captured = lastCapTick;
 
                     if (!useBitBlt && dupl != null)
                     {
                         DXGI_OUTDUPL_FRAME_INFO fi; IntPtr pRes = IntPtr.Zero;
                         int hr = dupl.AcquireNextFrame(16, out fi, out pRes);
+                        captured = Stopwatch.GetTimestamp();
                         if (hr == 0 && pRes != IntPtr.Zero)
                         {
                             IntPtr pTex = IntPtr.Zero;
@@ -1616,12 +1653,14 @@ internal static class WinHostEngine
 
                     if (gotFrame && _encoder != null)
                     {
+                        if (useBitBlt) captured = lastCapTick;
                         if (!useBitBlt)
                         {
                             // Always copy from spotless clean desktop BEFORE drawing cursor -> ZERO cursor ghosting/trails!
                             d3dCtx.CopyResource(pCursorDesktop, pCleanDesktop);
                             OverlayCursorOnTexture(pCursorDesktop, curMon);
                         }
+                        _captureTimes.Add(Stopwatch.GetTimestamp() - captured);
                         _encoder.EncodeBgraTexture(pCursorDesktop);
                     }
                 }
@@ -1771,11 +1810,14 @@ internal static class WinHostEngine
                 {
                     uint seq = GetClipboardSequenceNumber();
                     bool seqChanged;
-                    lock (_stateLock)
+                    lock (_stateLock) { seqChanged = (seq != _lastClipSeq); }
+                    // While another program is using it, leave it for the next time.
+                    if (seqChanged && WinClipboardFiles.IsFree(IntPtr.Zero)) lock (_stateLock)
                     {
                         seqChanged = (seq != _lastClipSeq);
                         if (seqChanged) _lastClipSeq = seq;
                     }
+                    else seqChanged = false;
                     if (seqChanged)
                     {
                         FileExchange cpy = _copies;
@@ -1809,17 +1851,12 @@ internal static class WinHostEngine
             lock (_qLock)
             {
                 dropped = _droppedInSec; sent = _sentInSec; peak = _maxInFlightInSec;
-                inFlight = (int)(_sentFrames - _ackedFrames);
+                inFlight = _clientSupportsAck ? (int)(_sentFrames - _ackedFrames) : _pendingVideoFrames;
                 _droppedInSec = 0; _sentInSec = 0; _maxInFlightInSec = 0;
             }
-            if (_reportMetrics && !_videoPaused)
-            {
-                int kbps;
-                lock (_stateLock) { kbps = _curBitrate / 1000; }
-                string json = string.Format(System.Globalization.CultureInfo.InvariantCulture,
-                    "{{\"targetKbps\":{0},\"inFlight\":{1},\"replaced\":{2}}}", kbps, Math.Max(0, inFlight), dropped);
-                EnqueuePacket(PKT_VIDEO_METRICS, Encoding.UTF8.GetBytes(json), 0);
-            }
+            HostMetrics stats = new HostMetrics { Capture = _captureTimes.Take(), Encode = _encodeTimes.Take(), Write = _writeTimes.Take(), Ack = _ackTimes.Take(), InFlight = Math.Max(0, inFlight), Replaced = dropped };
+            lock (_stateLock) { stats.TargetKbps = _curBitrate / 1000; }
+            if (_reportMetrics && !_videoPaused) EnqueuePacket(PKT_VIDEO_METRICS, stats.ToBytes(), 0);
             lock (_stateLock)
             {
                 if (_qualityMode != 0 || _videoPaused) return;
@@ -1856,7 +1893,16 @@ internal static class WinHostEngine
                             if (_drops != null && !_drops.Handle(p)) return;
                             break;
                         case PKT_FRAME_ACK:
-                            if (p.Length >= 4) { uint seq = ((uint)p[0] << 24) | ((uint)p[1] << 16) | ((uint)p[2] << 8) | p[3]; lock (_qLock) { _ackedFrames = seq; _clientSupportsAck = true; } }
+                            if (p.Length >= 4) { uint seq = ((uint)p[0] << 24) | ((uint)p[1] << 16) | ((uint)p[2] << 8) | p[3]; lock (_qLock)
+                                {
+                                    _ackedFrames = seq; _clientSupportsAck = true;
+                                    while (_sentAt.Count > 0 && _sentAt.Peek().Key <= seq)
+                                    {
+                                        KeyValuePair<uint, long> sent = _sentAt.Dequeue();
+                                        if (sent.Key == seq) _ackTimes.Add(Stopwatch.GetTimestamp() - sent.Value);
+                                    }
+                                }
+                            }
                             break;
                         case PKT_MOUSE_MOVE:
                             if (p.Length >= 4) { MonitorDesc m; lock (_stateLock) { m = _monitors[_curMonIdx]; } InjectMouse(m, ReadUInt16BE(p, 0), ReadUInt16BE(p, 2), 0, 0); }
@@ -1931,22 +1977,25 @@ internal static class WinHostEngine
     #endregion
 
     #region Helpers & Interop
-    private static bool OpenClipboardRetry() { for (int i = 0; i < 6; i++) { if (OpenClipboard(IntPtr.Zero)) return true; Thread.Sleep(10); } return false; }
+    private static bool OpenClipboardRetry(IntPtr owner) { for (int i = 0; i < 6; i++) { if (OpenClipboard(owner)) return true; Thread.Sleep(10); } return false; }
     private static string GetWindowsClipboardText()
     {
-        if (!IsClipboardFormatAvailable(13) || !OpenClipboardRetry()) return null;
+        if (!IsClipboardFormatAvailable(13) || !OpenClipboardRetry(IntPtr.Zero)) return null;
         try { IntPtr h = GetClipboardData(13); if (h == IntPtr.Zero) return null; IntPtr p = GlobalLock(h); if (p == IntPtr.Zero) return null; try { return Marshal.PtrToStringUni(p); } finally { GlobalUnlock(h); } }
         finally { CloseClipboard(); }
     }
     private static void SetWindowsClipboardText(string text)
     {
-        if (!OpenClipboardRetry()) return;
-        try
+        using (var owner = new WinClipboardFiles.Owner())
         {
-            EmptyClipboard(); IntPtr h = GlobalAlloc(0x0002, (UIntPtr)((text.Length + 1) * 2));
-            if (h != IntPtr.Zero) { IntPtr p = GlobalLock(h); if (p != IntPtr.Zero) { Marshal.Copy(text.ToCharArray(), 0, p, text.Length); Marshal.WriteInt16(p, text.Length * 2, 0); GlobalUnlock(h); SetClipboardData(13, h); } }
+            if (!OpenClipboardRetry(owner.Window)) return;
+            try
+            {
+                EmptyClipboard(); IntPtr h = GlobalAlloc(0x0002, (UIntPtr)((text.Length + 1) * 2));
+                if (h != IntPtr.Zero) { IntPtr p = GlobalLock(h); if (p != IntPtr.Zero) { Marshal.Copy(text.ToCharArray(), 0, p, text.Length); Marshal.WriteInt16(p, text.Length * 2, 0); GlobalUnlock(h); SetClipboardData(13, h); } }
+            }
+            finally { CloseClipboard(); }
         }
-        finally { CloseClipboard(); }
     }
     private static void ReleaseCom(ref IntPtr ptr) { if (ptr != IntPtr.Zero) { try { Marshal.Release(ptr); } catch { } ptr = IntPtr.Zero; } }
     private static void WriteUInt16BE(byte[] b, int o, ushort v) { b[o] = (byte)(v >> 8); b[o + 1] = (byte)(v & 0xFF); }
@@ -1963,6 +2012,10 @@ internal static class WinHostEngine
     private static readonly Guid MF_MT_FRAME_RATE = new Guid("c459a2e8-3d2c-4e44-b132-fee5156c7bb0");
     private static readonly Guid MF_MT_AVG_BITRATE = new Guid("20332624-fb0d-4d9e-bd0d-cbf6786c102e");
     private static readonly Guid MF_MT_INTERLACE_MODE = new Guid("e2724bb8-e676-4806-b4b2-a8d6efb44ccd");
+    private static readonly Guid MF_MT_YUV_MATRIX = new Guid("3e23d450-2c75-4d25-a00e-b91670d12327");
+    private static readonly Guid MF_MT_VIDEO_PRIMARIES = new Guid("dbfbe4d7-0740-4ee0-8192-850ab0e21935");
+    private static readonly Guid MF_MT_TRANSFER_FUNCTION = new Guid("5fb0fce9-be5c-4935-a811-ec838f8eed93");
+    private static readonly Guid MF_MT_VIDEO_NOMINAL_RANGE = new Guid("c21b8ee5-b956-4071-8daf-325edf5cab11");
     private static readonly Guid MF_MT_MPEG2_PROFILE = new Guid("ad76a80b-2d5c-4e0b-b375-64e520137036");
     private static readonly Guid MFMediaType_Video = new Guid("73646976-0000-0010-8000-00AA00389B71");
     private static readonly Guid MFVideoFormat_H264 = new Guid("34363248-0000-0010-8000-00AA00389B71");
@@ -2040,7 +2093,7 @@ internal static class WinHostEngine
     [ComImport, Guid("10EC4D5B-975A-4689-B9E4-D0AAC30FE333"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
     private interface ID3D11VideoDevice { [PreserveSig] int CreateVideoDecoder(IntPtr a, IntPtr b, out IntPtr c); [PreserveSig] int CreateVideoProcessor(IntPtr pEnum, uint RateConversionIndex, out IntPtr ppVideoProcessor); [PreserveSig] int CreateAuthenticatedChannel(int a, out IntPtr b); [PreserveSig] int CreateCryptoSession(IntPtr a, IntPtr b, IntPtr c, out IntPtr d); [PreserveSig] int CreateVideoDecoderOutputView(IntPtr a, IntPtr b, out IntPtr c); [PreserveSig] int CreateVideoProcessorInputView(IntPtr pResource, IntPtr pEnum, ref D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC pDesc, out IntPtr ppVPIView); [PreserveSig] int CreateVideoProcessorOutputView(IntPtr pResource, IntPtr pEnum, ref D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC pDesc, out IntPtr ppVPOView); [PreserveSig] int CreateVideoProcessorEnumerator(ref D3D11_VIDEO_PROCESSOR_CONTENT_DESC pDesc, out IntPtr ppEnum); }
     [ComImport, Guid("61F21C45-3C0E-4a74-9CEA-67100D9AD5E4"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
-    private interface ID3D11VideoContext { [PreserveSig] void GetDevice(out IntPtr d); [PreserveSig] int GetPrivateData(ref Guid g, ref uint s, IntPtr d); [PreserveSig] int SetPrivateData(ref Guid g, uint s, IntPtr d); [PreserveSig] int SetPrivateDataInterface(ref Guid g, IntPtr d); [PreserveSig] int GetDecoderBuffer(IntPtr a, int b, out uint c, out IntPtr d); [PreserveSig] int ReleaseDecoderBuffer(IntPtr a, int b); [PreserveSig] int DecoderBeginFrame(IntPtr a, IntPtr b, uint c, IntPtr d); [PreserveSig] int DecoderEndFrame(IntPtr a); [PreserveSig] int SubmitDecoderBuffers(IntPtr a, uint b, IntPtr c); [PreserveSig] int DecoderExtension(IntPtr a, IntPtr b); [PreserveSig] void VideoProcessorSetOutputTargetRect(IntPtr pVP, bool Enable, ref RECT pRect); [PreserveSig] void VideoProcessorSetOutputBackgroundColor(IntPtr pVP, bool YCbCr, IntPtr pColor); [PreserveSig] void VideoProcessorSetOutputColorSpace(IntPtr pVP, IntPtr pColorSpace); [PreserveSig] void VideoProcessorSetOutputAlphaFillMode(IntPtr pVP, int m, uint s); [PreserveSig] void VideoProcessorSetOutputConstriction(IntPtr pVP, bool e, long sz); [PreserveSig] void VideoProcessorSetOutputStereoMode(IntPtr pVP, bool e); [PreserveSig] int VideoProcessorSetOutputExtension(IntPtr pVP, ref Guid g, uint s, IntPtr d); [PreserveSig] void VideoProcessorGetOutputTargetRect(IntPtr pVP, out bool e, out RECT r); [PreserveSig] void VideoProcessorGetOutputBackgroundColor(IntPtr pVP, out bool y, IntPtr c); [PreserveSig] void VideoProcessorGetOutputColorSpace(IntPtr pVP, IntPtr c); [PreserveSig] void VideoProcessorGetOutputAlphaFillMode(IntPtr pVP, out int m, out uint s); [PreserveSig] void VideoProcessorGetOutputConstriction(IntPtr pVP, out bool e, out long sz); [PreserveSig] void VideoProcessorGetOutputStereoMode(IntPtr pVP, out bool e); [PreserveSig] int VideoProcessorGetOutputExtension(IntPtr pVP, ref Guid g, uint s, IntPtr d); [PreserveSig] void VideoProcessorSetStreamFrameFormat(IntPtr pVP, uint s, int f); [PreserveSig] void VideoProcessorSetStreamColorSpace(IntPtr pVP, uint s, IntPtr c); [PreserveSig] void VideoProcessorSetStreamOutputRate(IntPtr pVP, uint s, int r, bool rep, IntPtr cr); [PreserveSig] void VideoProcessorSetStreamSourceRect(IntPtr pVP, uint StreamIndex, bool Enable, ref RECT pRect); [PreserveSig] void VideoProcessorSetStreamDestRect(IntPtr pVP, uint StreamIndex, bool Enable, ref RECT pRect); [PreserveSig] void VideoProcessorSetStreamAlpha(IntPtr pVP, uint s, bool e, float a); [PreserveSig] void VideoProcessorSetStreamPalette(IntPtr pVP, uint s, uint c, IntPtr e); [PreserveSig] void VideoProcessorSetStreamPixelAspectRatio(IntPtr pVP, uint s, bool e, IntPtr a, IntPtr b); [PreserveSig] void VideoProcessorSetStreamLumaKey(IntPtr pVP, uint s, bool e, float l, float u); [PreserveSig] void VideoProcessorSetStreamStereoFormat(IntPtr pVP, uint s, bool e, int f, bool a, bool b, int c, int d); [PreserveSig] void VideoProcessorSetStreamAutoProcessingMode(IntPtr pVP, uint StreamIndex, bool Enable); [PreserveSig] void VideoProcessorSetStreamFilter(IntPtr pVP, uint s, int f, bool e, int l); [PreserveSig] int VideoProcessorSetStreamExtension(IntPtr pVP, uint s, ref Guid g, uint sz, IntPtr d); [PreserveSig] void VideoProcessorGetStreamFrameFormat(IntPtr pVP, uint s, out int f); [PreserveSig] void VideoProcessorGetStreamColorSpace(IntPtr pVP, uint s, IntPtr c); [PreserveSig] void VideoProcessorGetStreamOutputRate(IntPtr pVP, uint s, out int r, out bool rep, IntPtr cr); [PreserveSig] void VideoProcessorGetStreamSourceRect(IntPtr pVP, uint s, out bool e, out RECT r); [PreserveSig] void VideoProcessorGetStreamDestRect(IntPtr pVP, uint s, out bool e, out RECT r); [PreserveSig] void VideoProcessorGetStreamAlpha(IntPtr pVP, uint s, out bool e, out float a); [PreserveSig] void VideoProcessorGetStreamPalette(IntPtr pVP, uint s, uint c, IntPtr e); [PreserveSig] void VideoProcessorGetStreamPixelAspectRatio(IntPtr pVP, uint s, out bool e, IntPtr a, IntPtr b); [PreserveSig] void VideoProcessorGetStreamLumaKey(IntPtr pVP, uint s, out bool e, out float l, out float u); [PreserveSig] void VideoProcessorGetStreamStereoFormat(IntPtr pVP, uint s, out bool e, out int f, out bool a, out bool b, out int c, out int d); [PreserveSig] void VideoProcessorGetStreamAutoProcessingMode(IntPtr pVP, uint s, out bool e); [PreserveSig] void VideoProcessorGetStreamFilter(IntPtr pVP, uint s, int f, out bool e, out int l); [PreserveSig] int VideoProcessorGetStreamExtension(IntPtr pVP, uint s, ref Guid g, uint sz, IntPtr d); [PreserveSig] int VideoProcessorBlt(IntPtr pVP, IntPtr pView, uint OutputFrame, uint StreamCount, ref D3D11_VIDEO_PROCESSOR_STREAM pStreams); }
+    private interface ID3D11VideoContext { [PreserveSig] void GetDevice(out IntPtr d); [PreserveSig] int GetPrivateData(ref Guid g, ref uint s, IntPtr d); [PreserveSig] int SetPrivateData(ref Guid g, uint s, IntPtr d); [PreserveSig] int SetPrivateDataInterface(ref Guid g, IntPtr d); [PreserveSig] int GetDecoderBuffer(IntPtr a, int b, out uint c, out IntPtr d); [PreserveSig] int ReleaseDecoderBuffer(IntPtr a, int b); [PreserveSig] int DecoderBeginFrame(IntPtr a, IntPtr b, uint c, IntPtr d); [PreserveSig] int DecoderEndFrame(IntPtr a); [PreserveSig] int SubmitDecoderBuffers(IntPtr a, uint b, IntPtr c); [PreserveSig] int DecoderExtension(IntPtr a, IntPtr b); [PreserveSig] void VideoProcessorSetOutputTargetRect(IntPtr pVP, bool Enable, ref RECT pRect); [PreserveSig] void VideoProcessorSetOutputBackgroundColor(IntPtr pVP, bool YCbCr, IntPtr pColor); [PreserveSig] void VideoProcessorSetOutputColorSpace(IntPtr pVP, ref uint pColorSpace); [PreserveSig] void VideoProcessorSetOutputAlphaFillMode(IntPtr pVP, int m, uint s); [PreserveSig] void VideoProcessorSetOutputConstriction(IntPtr pVP, bool e, long sz); [PreserveSig] void VideoProcessorSetOutputStereoMode(IntPtr pVP, bool e); [PreserveSig] int VideoProcessorSetOutputExtension(IntPtr pVP, ref Guid g, uint s, IntPtr d); [PreserveSig] void VideoProcessorGetOutputTargetRect(IntPtr pVP, out bool e, out RECT r); [PreserveSig] void VideoProcessorGetOutputBackgroundColor(IntPtr pVP, out bool y, IntPtr c); [PreserveSig] void VideoProcessorGetOutputColorSpace(IntPtr pVP, IntPtr c); [PreserveSig] void VideoProcessorGetOutputAlphaFillMode(IntPtr pVP, out int m, out uint s); [PreserveSig] void VideoProcessorGetOutputConstriction(IntPtr pVP, out bool e, out long sz); [PreserveSig] void VideoProcessorGetOutputStereoMode(IntPtr pVP, out bool e); [PreserveSig] int VideoProcessorGetOutputExtension(IntPtr pVP, ref Guid g, uint s, IntPtr d); [PreserveSig] void VideoProcessorSetStreamFrameFormat(IntPtr pVP, uint s, int f); [PreserveSig] void VideoProcessorSetStreamColorSpace(IntPtr pVP, uint s, ref uint c); [PreserveSig] void VideoProcessorSetStreamOutputRate(IntPtr pVP, uint s, int r, bool rep, IntPtr cr); [PreserveSig] void VideoProcessorSetStreamSourceRect(IntPtr pVP, uint StreamIndex, bool Enable, ref RECT pRect); [PreserveSig] void VideoProcessorSetStreamDestRect(IntPtr pVP, uint StreamIndex, bool Enable, ref RECT pRect); [PreserveSig] void VideoProcessorSetStreamAlpha(IntPtr pVP, uint s, bool e, float a); [PreserveSig] void VideoProcessorSetStreamPalette(IntPtr pVP, uint s, uint c, IntPtr e); [PreserveSig] void VideoProcessorSetStreamPixelAspectRatio(IntPtr pVP, uint s, bool e, IntPtr a, IntPtr b); [PreserveSig] void VideoProcessorSetStreamLumaKey(IntPtr pVP, uint s, bool e, float l, float u); [PreserveSig] void VideoProcessorSetStreamStereoFormat(IntPtr pVP, uint s, bool e, int f, bool a, bool b, int c, int d); [PreserveSig] void VideoProcessorSetStreamAutoProcessingMode(IntPtr pVP, uint StreamIndex, bool Enable); [PreserveSig] void VideoProcessorSetStreamFilter(IntPtr pVP, uint s, int f, bool e, int l); [PreserveSig] int VideoProcessorSetStreamExtension(IntPtr pVP, uint s, ref Guid g, uint sz, IntPtr d); [PreserveSig] void VideoProcessorGetStreamFrameFormat(IntPtr pVP, uint s, out int f); [PreserveSig] void VideoProcessorGetStreamColorSpace(IntPtr pVP, uint s, IntPtr c); [PreserveSig] void VideoProcessorGetStreamOutputRate(IntPtr pVP, uint s, out int r, out bool rep, IntPtr cr); [PreserveSig] void VideoProcessorGetStreamSourceRect(IntPtr pVP, uint s, out bool e, out RECT r); [PreserveSig] void VideoProcessorGetStreamDestRect(IntPtr pVP, uint s, out bool e, out RECT r); [PreserveSig] void VideoProcessorGetStreamAlpha(IntPtr pVP, uint s, out bool e, out float a); [PreserveSig] void VideoProcessorGetStreamPalette(IntPtr pVP, uint s, uint c, IntPtr e); [PreserveSig] void VideoProcessorGetStreamPixelAspectRatio(IntPtr pVP, uint s, out bool e, IntPtr a, IntPtr b); [PreserveSig] void VideoProcessorGetStreamLumaKey(IntPtr pVP, uint s, out bool e, out float l, out float u); [PreserveSig] void VideoProcessorGetStreamStereoFormat(IntPtr pVP, uint s, out bool e, out int f, out bool a, out bool b, out int c, out int d); [PreserveSig] void VideoProcessorGetStreamAutoProcessingMode(IntPtr pVP, uint s, out bool e); [PreserveSig] void VideoProcessorGetStreamFilter(IntPtr pVP, uint s, int f, out bool e, out int l); [PreserveSig] int VideoProcessorGetStreamExtension(IntPtr pVP, uint s, ref Guid g, uint sz, IntPtr d); [PreserveSig] int VideoProcessorBlt(IntPtr pVP, IntPtr pView, uint OutputFrame, uint StreamCount, ref D3D11_VIDEO_PROCESSOR_STREAM pStreams); }
     [ComImport, Guid("54ec77fa-1377-44e6-8c32-88fd5f44c84c"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
     private interface IDXGIDevice { [PreserveSig] int SetPrivateData(ref Guid a, uint b, IntPtr c); [PreserveSig] int SetPrivateDataInterface(ref Guid a, IntPtr b); [PreserveSig] int GetPrivateData(ref Guid a, ref uint b, IntPtr c); [PreserveSig] int GetParent(ref Guid r, out IntPtr p); [PreserveSig] int GetAdapter(out IntPtr ppAdapter); }
     [ComImport, Guid("2411e7e1-12ac-4ccf-bd14-9798e8534dc0"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]

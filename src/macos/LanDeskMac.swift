@@ -39,6 +39,7 @@ let PKT_MOUSE_WHEEL: UInt8  = 0x22
 let PKT_KEY_EVENT: UInt8    = 0x23
 let PKT_REQ_KEYFRAME: UInt8 = 0x24
 let PKT_SET_CONFIG: UInt8   = 0x25
+let PKT_GESTURE: UInt8      = 0x26 // a TrackpadGesture, only to hosts that offer it
 let PKT_CLIP_TEXT: UInt8    = 0x30
 let PKT_BYE: UInt8          = 0x42 // The host ends the connection: 1 for good, 2 it will be back.
 let PKT_PING: UInt8         = 0x40
@@ -259,6 +260,8 @@ final class MacInputInjector {
     private var lastClickPos: CGPoint = .zero
     private var clickCount: Int64 = 1
     private var modFlags: CGEventFlags = []
+    private var gestures = GesturePlayer()
+    private var wheelRest = (x: Int32(0), y: Int32(0))
 
     init(bounds: CGRect) { boundsStorage = bounds }
     func updateBounds(_ bounds: CGRect) {
@@ -308,7 +311,19 @@ final class MacInputInjector {
     }
 
     func handleWheel(_ deltaY: Int16, _ deltaX: Int16) {
-        if let ev = CGEvent(scrollWheelEvent2Source: nil, units: .pixel, wheelCount: 2, wheel1: Int32(deltaY) / 3, wheel2: -Int32(deltaX) / 3, wheel3: 0) {
+        // Touchpads send less than a pixel at a time. Keep it for the next one.
+        let y = Int32(deltaY) + wheelRest.y, x = Int32(deltaX) + wheelRest.x
+        wheelRest = (x % 3, y % 3)
+        if let ev = CGEvent(scrollWheelEvent2Source: nil, units: .pixel, wheelCount: 2, wheel1: y / 3, wheel2: -(x / 3), wheel3: 0) {
+            ev.flags = modFlags
+            ev.setIntegerValueField(.eventSourceUserData, value: LANMAC_INJECTED_TAG)
+            ev.post(tap: .cghidEventTap)
+        }
+    }
+
+    func handleGesture(_ step: TrackpadGesture) { post(gestures.events(for: step)) }
+    private func post(_ events: [CGEvent]) {
+        for ev in events {
             ev.flags = modFlags
             ev.setIntegerValueField(.eventSourceUserData, value: LANMAC_INJECTED_TAG)
             ev.post(tap: .cghidEventTap)
@@ -339,14 +354,37 @@ final class MacInputInjector {
     }
 
     func triggerMacSpace(_ action: UInt8) {
-        let keyCode: CGKeyCode = action == 0 ? 0x7B : (action == 1 ? 0x7C : 0x7E)
-        let flags: CGEventFlags = [.maskControl, .maskNumericPad, .maskSecondaryFn, .maskNonCoalesced]
+        var keyCode: CGKeyCode = 0x7E
+        var flags: CGEventFlags = [.maskControl, .maskNumericPad, .maskSecondaryFn, .maskNonCoalesced]
+        switch DesktopAction(rawValue: action) {
+        case .previous: keyCode = 0x7B
+        case .next: keyCode = 0x7C
+        case .appExpose: if !isMissionControlOpen() { keyCode = 0x7D } // Swiping down also closes Mission Control.
+        case .showDesktop: keyCode = 0x67; flags = [.maskSecondaryFn, .maskNonCoalesced] // F11
+        case .apps:
+            let ids = ["com.apple.apps.launcher", "com.apple.launchpad.launcher"]
+            if let app = ids.lazy.compactMap({ NSWorkspace.shared.urlForApplication(withBundleIdentifier: $0) }).first { NSWorkspace.shared.open(app) }
+            return
+        case .missionControl, nil: break
+        }
         if let d = CGEvent(keyboardEventSource: eventSource, virtualKey: keyCode, keyDown: true) {
             d.flags = flags; d.setIntegerValueField(.eventSourceUserData, value: LANMAC_INJECTED_TAG); d.post(tap: .cghidEventTap)
         }
         usleep(20_000)
         if let u = CGEvent(keyboardEventSource: eventSource, virtualKey: keyCode, keyDown: false) {
             u.flags = flags; u.setIntegerValueField(.eventSourceUserData, value: LANMAC_INJECTED_TAG); u.post(tap: .cghidEventTap)
+        }
+    }
+
+    private func isMissionControlOpen() -> Bool {
+        guard let dock = NSRunningApplication.runningApplications(withBundleIdentifier: "com.apple.dock").first else { return false }
+        let app = AXUIElementCreateApplication(dock.processIdentifier)
+        AXUIElementSetMessagingTimeout(app, 0.2)
+        var children: CFTypeRef?
+        AXUIElementCopyAttributeValue(app, kAXChildrenAttribute as CFString, &children)
+        return (children as? [AXUIElement] ?? []).contains {
+            var id: CFTypeRef?
+            return AXUIElementCopyAttributeValue($0, kAXIdentifierAttribute as CFString, &id) == .success && id as? String == "mc"
         }
     }
 
@@ -397,6 +435,7 @@ final class MacInputInjector {
                 ev.setIntegerValueField(.eventSourceUserData, value: LANMAC_INJECTED_TAG); ev.post(tap: .cghidEventTap)
             }
         }
+        post(gestures.finish())
         if !modFlags.isEmpty {
             modFlags = []
             for vk: UInt16 in [0x10, 0x11, 0x12, 0x5B] { handleKey(vk, false, true) }
@@ -1193,7 +1232,7 @@ private final class MacHostSession: NSObject, SCStreamOutput, SCStreamDelegate {
         }
         cfg.pixelFormat = kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange
         // The default is the colour space of the display, which H.264 cannot describe.
-        // The Windows client ignores colour labels and needs sRGB. It never uses a cable.
+        // Windows expects sRGB. It never uses a cable.
         cfg.colorSpaceName = isFastLink ? CGColorSpace.displayP3 : CGColorSpace.sRGB
         cfg.colorMatrix = CGDisplayStream.yCbCrMatrix_ITU_R_709_2
         cfg.showsCursor = true; cfg.queueDepth = 5
@@ -1346,7 +1385,7 @@ private final class MacHostSession: NSObject, SCStreamOutput, SCStreamDelegate {
             return (current, current == screens.owner?.displayID, receivedClicks)
         }
         let status = HostControlStatus(canPost: CGPreflightPostEventAccess(), accessibility: AXIsProcessTrusted(),
-                                       virtual: virtual, main: id == CGMainDisplayID(), clicks: clicks, sharp: true)
+                                       virtual: virtual, main: id == CGMainDisplayID(), clicks: clicks, sharp: true, gestures: true)
         if previousControlStatus != status || showProbe {
             previousControlStatus = status
             sendPacketAsync(PKT_CONTROL_STATUS, status.payload)
@@ -1641,6 +1680,8 @@ private final class MacHostSession: NSObject, SCStreamOutput, SCStreamDelegate {
                 }
             case PKT_MOUSE_WHEEL:
                 if p.count >= 4 { noteInput(); injector.handleWheel(Int16(bitPattern: (UInt16(p[0]) << 8) | UInt16(p[1])), Int16(bitPattern: (UInt16(p[2]) << 8) | UInt16(p[3]))) }
+            case PKT_GESTURE:
+                if let step = TrackpadGesture(payload: p) { noteInput(); injector.handleGesture(step) }
             case PKT_KEY_EVENT:
                 if p.count >= 6 { noteInput(); injector.handleKey((UInt16(p[0]) << 8) | UInt16(p[1]), p[4] != 0, (p[5] & 2) != 0) }
             case PKT_REQ_KEYFRAME:
@@ -2000,7 +2041,7 @@ final class MacHostServer {
     private func greet(_ cfd: Int32) -> Login? {
         let limit = 1024, deadline = ProcessInfo.processInfo.systemUptime + 10
         func tooMany() -> String? { let wait = lockout; return wait > 0 ? "密码错误次数过多，请 \(wait) 秒后再试" : nil }
-        // Encrypted viewers prove that they know the PIN. Windows and older versions send it.
+        // Encrypted viewers prove that they know the PIN. Older versions send it.
         let pin = currentPin
         var channel = PacketChannel(fd: cfd), keys: LinkKeys?
         if let reason = tooMany() { turnAway(cfd, reason); return nil }
@@ -2407,7 +2448,7 @@ private final class VideoPerformancePanel {
         for (field, text) in zip(values, data) { field.stringValue = text }
         note.stringValue = host != nil
             ? "每秒更新。视频确认包含发送、传输和解码，不能与其他耗时相加。静止时可能没有新帧。"
-            : "暂无被控端统计。请确认被控 Mac 运行 4.3 或更新版本，并且视频没有暂停。"
+            : "暂无被控端统计。对方可能是旧版本，或者视频已暂停。"
     }
 }
 
@@ -2669,6 +2710,11 @@ final class RemoteTileSession {
             tail.payload = payload
             return
         }
+        if type == PKT_GESTURE, let tail = sendTail, tail.type == type,
+           let sum = TrackpadGesture(payload: tail.payload).flatMap({ last in TrackpadGesture(payload: payload).flatMap(last.adding) }) {
+            tail.payload = sum.payload
+            return
+        }
         if type == PKT_MOUSE_MOVE && pendingSendCount >= 8 { return }
         guard pendingSendCount < 128 else { return }
         let next = Outgoing(type, payload)
@@ -2733,6 +2779,19 @@ final class RemoteTileSession {
         guard connected && isZoomed else { return }
         let udy = UInt16(bitPattern: dy), udx = UInt16(bitPattern: dx)
         sendPacket(PKT_MOUSE_WHEEL, Data([UInt8(udy >> 8), UInt8(udy & 0xFF), UInt8(udx >> 8), UInt8(udx & 0xFF)]))
+    }
+    func sendGesture(_ step: TrackpadGesture) {
+        guard connected && isZoomed else { return }
+        sendPacket(PKT_GESTURE, step.payload)
+    }
+    func sendDesktopAction(_ action: DesktopAction) {
+        if action.rawValue <= DesktopAction.missionControl.rawValue || hostControl?.gestures == true {
+            sendSetConfig(0x04, action.rawValue)
+        } else if isWindowsHost { // The Start menu, or Win+D for the desktop.
+            sendKeyRaw(vk: 0x5B, down: true, ext: true)
+            if action != .apps { sendKeyRaw(vk: 0x44, down: true); sendKeyRaw(vk: 0x44, down: false) }
+            sendKeyRaw(vk: 0x5B, down: false, ext: true)
+        }
     }
     func sendKeyRaw(vk: UInt16, down: Bool, ext: Bool = false) {
         guard connected else { return }
@@ -2855,7 +2914,7 @@ final class RemoteTileSession {
             }
         }
 
-        // Agree on keys first. Older versions and Windows hang up on that.
+        // Agree on keys first. Older versions hang up on that.
         let memory = LinkMemory()
         let mustEncrypt = memory.mustEncrypt(key: key, name: name)
         var link: PacketChannel, proofs: LinkProofs?
@@ -2968,9 +3027,15 @@ final class RemoteTileSession {
         notifyUI()
         let since = heard
         var useful = false
-        if !isWindowsHost { sendSetConfig(0x09, 1) }
-
-        if isWindowsHost && preferredQuality > 4 { preferredQuality = 1 }
+        sendSetConfig(0x09, 1)
+        // Windows hosts before 5.1 do not say what they offer. They get 1920 meanwhile.
+        if isWindowsHost && preferredQuality > 4 {
+            DispatchQueue.main.asyncAfter(deadline: .now() + 3) { [weak self] in
+                guard let self = self, self.connected, self.isActiveGeneration(gen), self.hostControl == nil, self.preferredQuality > 4 else { return }
+                self.preferredQuality = 1
+                self.controller?.refreshTileUI()
+            }
+        }
         qualityPending = preferredQuality != 0
         let hostBusy = (controller?.hostServer.isBeingControlled ?? false)
         if hostBusy {
@@ -3165,6 +3230,7 @@ final class TileVideoView: NSView {
     weak var controller: UnifiedAppController?
     private var trackingArea: NSTrackingArea?
     private var prevMods: NSEvent.ModifierFlags = []
+    private var zoomRest: CGFloat = 0, swipeBegan = false
     private let standbyCard = NSView(frame: .zero)
     private let cornerLayer = CAShapeLayer()
     private let iconLayer = CAShapeLayer()
@@ -3353,10 +3419,46 @@ final class TileVideoView: NSView {
     override func otherMouseUp(with event: NSEvent) { guard let s = session, s.isPoppedOut, !isInjectedOrControlled(event) else { return }; let (nx, ny) = mapPointToNormalized(event); s.sendMouseBtn(2, down: false, nx: nx, ny: ny) }
     override func scrollWheel(with event: NSEvent) {
         guard let s = session, s.isPoppedOut, !isInjectedOrControlled(event) else { return }
+        if s.hostControl?.gestures == true, var step = TrackpadGesture(event) {
+            step.x *= 5.0 / 3.0; step.y *= 5.0 / 3.0 // As fast as the wheel packets below.
+            s.sendGesture(step)
+            return
+        }
         let sc: Double = event.hasPreciseScrollingDeltas ? 5.0 : 120.0
         let dy = Int16(clamping: Int(round(Double(event.scrollingDeltaY) * sc)))
-        let dx = Int16(clamping: Int(round(Double(event.scrollingDeltaX) * sc)))
+        let dx = Int16(clamping: Int(round(Double(-event.scrollingDeltaX) * sc))) // Positive is right, as on Windows.
         if dy != 0 || dx != 0 { s.sendWheel(dy: dy, dx: dx) }
+    }
+    private func sendGesture(_ event: NSEvent) {
+        guard let s = session, s.isPoppedOut, !isInjectedOrControlled(event), s.hostControl?.gestures == true, let step = TrackpadGesture(event) else { return }
+        s.sendGesture(step)
+    }
+    override func magnify(with event: NSEvent) {
+        guard let s = session, s.isWindowsHost else { sendGesture(event); return }
+        guard s.isPoppedOut, !isInjectedOrControlled(event) else { return }
+        // Windows apps zoom with Ctrl and the wheel.
+        if event.phase == .began { zoomRest = 0 }
+        zoomRest += event.magnification
+        let notches = (zoomRest / 0.1).rounded(.towardZero)
+        guard notches != 0 else { return }
+        zoomRest -= notches * 0.1
+        let held = prevMods.contains(controller?.cmdAsCtrlForWin == true ? .command : .control)
+        if !held { s.sendKeyRaw(vk: 0x11, down: true) }
+        s.sendWheel(dy: Int16(clamping: Int(notches) * 120), dx: 0)
+        if !held { s.sendKeyRaw(vk: 0x11, down: false) }
+    }
+    override func rotate(with event: NSEvent) { sendGesture(event) }
+    override func smartMagnify(with event: NSEvent) { sendGesture(event) }
+    override func swipe(with event: NSEvent) {
+        // One swipe may arrive as a beginning and an end.
+        if event.phase == .ended && swipeBegan { swipeBegan = false; return }
+        swipeBegan = event.phase == .began
+        guard let s = session, s.isWindowsHost else { sendGesture(event); return }
+        guard s.isPoppedOut, !isInjectedOrControlled(event), event.deltaX != 0 else { return }
+        let arrow: UInt16 = event.deltaX > 0 ? 0x25 : 0x27 // Alt+Left goes back.
+        s.sendKeyRaw(vk: 0x12, down: true)
+        s.sendKeyRaw(vk: arrow, down: true, ext: true); s.sendKeyRaw(vk: arrow, down: false, ext: true)
+        s.sendKeyRaw(vk: 0x12, down: false)
     }
     // The remote holds no modifiers when the big window gets the keyboard: they were
     // released when it lost it. Without this the next Ctrl press could go unnoticed.
@@ -3940,7 +4042,7 @@ final class PopoutBigScreenController: NSObject, NSWindowDelegate {
                 ? "键鼠已授权 · 点击 \(s.sentClicks) 次，对端收到 \(state.clicks) 次"
                 : "仅可观看。请在被控 Mac 的「系统设置 → 隐私与安全性」中允许 LanMac Pro 控制电脑，退出并重新打开。macOS 27.3 起在「系统与 App 保护覆盖」，更早在「辅助功能」。"
         } else { inputText = "当前被控端未报告键鼠权限" }
-        let safety = !s.connected ? s.statusText : s.isEncrypted ? "连接已加密" : "连接没有加密。对方是 5.0 之前的旧版本。"
+        let safety = !s.connected ? s.statusText : s.isEncrypted ? "连接已加密" : "连接没有加密。对方是旧版本：Mac 为 5.0 之前，Windows 为 5.1 之前。"
         telePill.toolTip = [screenName, safety, inputText].joined(separator: "\n")
         if s.remotePrivacyActive {
             let vFill = NSColor(srgbRed: 0.173, green: 0.086, blue: 0.267, alpha: 1.0)
@@ -4216,6 +4318,8 @@ final class UnifiedAppController: NSObject, NSApplicationDelegate, NSWindowDeleg
     var directIp: String? = nil
     var cmdAsCtrlForWin = true
     private let systemShortcuts = SystemShortcuts()
+    private lazy var systemGestures = SystemGestures { [weak self] in self?.focusedPopoutTile?.sendDesktopAction($0) }
+    private var forwardGestures = UserDefaults.standard.object(forKey: "forwardSystemGestures") as? Bool ?? true
     private var forwardShortcuts = UserDefaults.standard.object(forKey: "forwardSystemShortcuts") as? Bool ?? true
     private var playSound = UserDefaults.standard.object(forKey: "playRemoteSound") as? Bool ?? true
     private var muteRemote = UserDefaults.standard.object(forKey: "muteRemoteSpeaker") as? Bool ?? true
@@ -4458,7 +4562,7 @@ final class UnifiedAppController: NSObject, NSApplicationDelegate, NSWindowDeleg
         catch { showMessage("没能更改登录时自动打开", error.localizedDescription) }
     }
 
-    // Windows, and versions before 5.0.
+    // Versions before 5.0, on Windows before 5.1.
     func askForPlain(_ tile: RemoteTileSession, usedEncryptionBefore: Bool) {
         onRunLoop { [weak self, weak tile] in
             guard let self = self, let tile = tile, !tile.connected else { return }
@@ -4469,7 +4573,7 @@ final class UnifiedAppController: NSObject, NSApplicationDelegate, NSWindowDeleg
                 alert.informativeText = "以前连接它时是加密的。可能有人在冒充它，也可能是这个地址现在属于另一台电脑。不确定的话请取消，到那台电脑前看一下。"
             } else {
                 alert.messageText = "「\(tile.name)」不支持加密连接"
-                alert.informativeText = "它可能是 Windows 电脑，或者装的是 5.0 之前的版本。继续的话，密码、画面和键盘输入都不加密，同一网络里的人有可能看到。\n\n如果它是 Mac，建议先更新它。选择继续后，连接这台设备不再询问。"
+                alert.informativeText = "它装的可能是旧版本（Mac 为 5.0 之前，Windows 为 5.1 之前）。继续的话，密码、画面和键盘输入都不加密，同一网络里的人有可能看到。\n\n建议先更新它。选择继续后，连接这台设备不再询问。"
             }
             alert.addButton(withTitle: "取消")
             alert.addButton(withTitle: "继续，不加密")
@@ -4557,13 +4661,15 @@ final class UnifiedAppController: NSObject, NSApplicationDelegate, NSWindowDeleg
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { return true }
 
     func applicationDidBecomeActive(_ notification: Notification) { updateSystemShortcuts() }
-    func applicationDidResignActive(_ notification: Notification) { systemShortcuts.forward(false) }
+    func applicationDidResignActive(_ notification: Notification) { systemShortcuts.forward(false); systemGestures.forward(false) }
     // Only while the big window of a connected remote screen has the keyboard.
     func updateSystemShortcuts() {
         let tile = focusedPopoutTile
-        systemShortcuts.forward(forwardShortcuts && NSApp.isActive && !hostServer.isBeingControlled
+        let operating = NSApp.isActive && !hostServer.isBeingControlled
             && tile?.connected == true && tile?.hostControl?.inputAllowed != false
-            && tile?.popoutController?.window.isKeyWindow == true && tile?.popoutController?.window.isOnActiveSpace == true)
+            && tile?.popoutController?.window.isKeyWindow == true && tile?.popoutController?.window.isOnActiveSpace == true
+        systemShortcuts.forward(forwardShortcuts && operating)
+        systemGestures.forward(forwardGestures && operating)
     }
     // After an update or when the Mac restarts, viewers wait for this app to come back.
     // Quitting it by hand is final.
@@ -4571,7 +4677,7 @@ final class UnifiedAppController: NSObject, NSApplicationDelegate, NSWindowDeleg
         relaunching || NSAppleEventManager.shared().currentAppleEvent?.attributeDescriptor(forKeyword: AEKeyword(kAEQuitReason)) != nil
     }
     func applicationWillTerminate(_ notification: Notification) {
-        systemShortcuts.forward(false)
+        systemShortcuts.forward(false); systemGestures.forward(false)
         hostServer.stop(restarting: comesBack)
         closeAllTiles()
         stopManagedEasyTier()
@@ -5059,7 +5165,7 @@ final class UnifiedAppController: NSObject, NSApplicationDelegate, NSWindowDeleg
         if tooOld {
             let alert = NSAlert()
             alert.messageText = "「\(t.name)」暂不支持这个画质"
-            alert.informativeText = "1920 以上的画质需要被控 Mac 运行 LanMac Pro 4.8 或更新版本。刚连接时请稍等一秒再试。"
+            alert.informativeText = "1920 以上的画质需要对方更新 LanMac Pro（Mac 为 4.8，Windows 为 5.1 或更新版本）。刚连接时请稍等一秒再试。"
             alert.runModal()
             return
         }
@@ -5665,6 +5771,15 @@ final class UnifiedAppController: NSObject, NSApplicationDelegate, NSWindowDeleg
         UserDefaults.standard.set(forwardShortcuts, forKey: "forwardSystemShortcuts")
         updateSystemShortcuts()
     }
+    @objc func menuToggleGestures(_ sender: NSMenuItem) {
+        if forwardGestures && !SystemGestures.allowed { // It is on, only the permission is missing.
+            AXIsProcessTrustedWithOptions([kAXTrustedCheckOptionPrompt.takeUnretainedValue() as String: true] as CFDictionary)
+            return
+        }
+        forwardGestures.toggle()
+        UserDefaults.standard.set(forwardGestures, forKey: "forwardSystemGestures")
+        updateSystemShortcuts()
+    }
     @objc func menuToggleSound(_ sender: NSMenuItem) {
         playSound.toggle()
         UserDefaults.standard.set(playSound, forKey: "playRemoteSound")
@@ -5779,6 +5894,9 @@ final class UnifiedAppController: NSObject, NSApplicationDelegate, NSWindowDeleg
         overview.target = self; overview.representedObject = tile
         let keys = menu.addItem(withTitle: "操作远端时，系统快捷键发给远端", action: #selector(menuToggleShortcuts(_:)), keyEquivalent: "")
         keys.target = self; keys.state = forwardShortcuts ? .on : .off
+        let missing = forwardGestures && !SystemGestures.allowed
+        let swipes = menu.addItem(withTitle: "操作远端时，三指和四指手势发给远端" + (missing ? "（本机需授权辅助功能…）" : ""), action: #selector(menuToggleGestures(_:)), keyEquivalent: "")
+        swipes.target = self; swipes.state = missing ? .mixed : (forwardGestures ? .on : .off)
         if let t = tile, t.connected, t.isEncrypted {
             let sound = menu.addItem(withTitle: "播放远端声音", action: #selector(menuToggleSound(_:)), keyEquivalent: "")
             sound.target = self; sound.state = playSound ? .on : .off

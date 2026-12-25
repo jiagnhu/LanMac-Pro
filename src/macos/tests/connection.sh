@@ -11,10 +11,11 @@ trap 'rm -rf "$dir"' EXIT
 sed -e '/^final class TechPillButton/,$d' \
     -e 's/^let DEFAULT_PORT: UInt16 = 38900/let DEFAULT_PORT: UInt16 = UInt16(ProcessInfo.processInfo.environment["LANMAC_TEST_PORT"] ?? "47900")!/' \
     -e 's/^let DISCOVERY_PORT: UInt16 = 38901/let DISCOVERY_PORT: UInt16 = DEFAULT_PORT + 1/' \
-    -e 's/let filter = SCContentFilter(display: display, excludingWindows: \[\])/let filter = try await testFilter(display)/' \
+    -e 's/SCContentFilter(display: \([a-z]*\), excludingWindows: [^)]*)/try await testFilter(\1)/' \
     -e 's/if !CGPreflightScreenCaptureAccess() { CGRequestScreenCaptureAccess() }//' \
     -e 's/CGRequestPostEventAccess()//' \
     -e '/^        injector.wakeDisplayNudge()/d' \
+    -e 's/injector.handleGesture(step)/testGestures.append(step)/' \
     -e 's/LinkMemory()/LinkMemory(store: testStore)/' \
     -e 's/sound?\.play(payload)/soundPackets += 1; &/' \
     -e 's/ClipboardFiles.moveToDownloads(urls)/ClipboardFiles.moveToDownloads(urls, folder: testFolder.appendingPathComponent("Downloads"))/' \
@@ -25,11 +26,12 @@ sed -e 's|\[0\].appendingPathComponent("com.lanmac.desk/Transfers", isDirectory:
     -e 's|FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask)|[testFolder]|' FileExchange.swift > "$dir/FileExchange.swift"
 if grep -Eq 'excludingWindows:|NSPasteboard\.general|CGRequest|wakeDisplayNudge\(\)$|= 3890' "$dir/main.swift"; then echo "Refusing to run an unrestricted test" >&2; exit 1; fi
 grep -q 'try await testFilter(display)' "$dir/main.swift"
+grep -q 'testGestures.append(step)' "$dir/main.swift"
 if grep -q '\.general' "$dir/FileExchange.swift"; then echo "Refusing to use the real clipboard" >&2; exit 1; fi
 grep -q 'static let store = \[testFolder\]\[0\]' "$dir/FileExchange.swift"
 clang -fobjc-arc -fmodules -fmodules-cache-path="$dir/modules" -c VirtualDisplay.m -o "$dir/bridge.o"
 swiftc -module-cache-path "$dir/modules" -import-objc-header VirtualDisplay.h "$dir/main.swift" "$dir/FileExchange.swift" \
-    CapturePolicy.swift DirectLink.swift Reconnect.swift RemoteAudio.swift SecureLink.swift "$dir/bridge.o" -framework AppKit -framework CoreGraphics -o "$dir/connection-test"
+    CapturePolicy.swift DirectLink.swift Reconnect.swift RemoteAudio.swift SecureLink.swift TrackpadGestures.swift "$dir/bridge.o" -framework AppKit -framework CoreGraphics -o "$dir/connection-test"
 # One part after another: macOS does not list displays reliably while several virtual
 # ones come and go.
 run() {

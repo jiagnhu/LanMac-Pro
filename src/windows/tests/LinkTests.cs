@@ -1,0 +1,206 @@
+using System;
+using System.Collections.Generic;
+using System.IO;
+using System.Net;
+using System.Net.Sockets;
+using System.Text;
+using System.Threading;
+
+// The parts that do not need Windows: by themselves, and against the Swift code of the Mac
+// app when a port is given. tests/link.sh runs both.
+internal static class LinkTests
+{
+    private static int _checks;
+    public static void Check(bool ok, string what) { _checks++; if (!ok) { Console.WriteLine("FAIL " + what); Environment.Exit(1); } }
+    private static byte[] Hex(string s) { byte[] b = new byte[s.Length / 2]; for (int i = 0; i < b.Length; i++) b[i] = Convert.ToByte(s.Substring(2 * i, 2), 16); return b; }
+    private static bool Same(byte[] a, byte[] b) { return a != null && b != null && Convert.ToBase64String(a) == Convert.ToBase64String(b); }
+
+    private static int Main(string[] args)
+    {
+        Curve(); Memory(); Policy(); Channel();
+        if (args.Length > 1) Swift(args[0], int.Parse(args[1]));
+        if (args.Length > 1) { Metrics(args[0], int.Parse(args[1])); Status(args[0], int.Parse(args[1])); }
+        UpdateTests.Run(Path.GetTempPath(), File.ReadAllBytes("/tmp/new.exe"), File.ReadAllBytes("/tmp/other.exe"));
+        FileTests.Run(args.Length > 1 ? args[0] : null, args.Length > 1 ? int.Parse(args[1]) : 0);
+        Console.WriteLine("PASS " + _checks + " Windows link and file checks");
+        return 0;
+    }
+
+    private static byte[] NewPrivate() { byte[] key, open; X25519.GenerateKeyPair(out key, out open); return key; }
+    private static byte[] Slice(byte[] b, long from) { byte[] s = new byte[b.Length - from]; Array.Copy(b, from, s, 0, s.Length); return s; }
+    private static byte[] Join(byte[] a, byte[] b) { byte[] s = new byte[a.Length + b.Length]; a.CopyTo(s, 0); b.CopyTo(s, a.Length); return s; }
+    public static Socket Open(string address, int port)
+    {
+        Socket s = new Socket(AddressFamily.InterNetwork, SocketType.Stream, ProtocolType.Tcp) { NoDelay = true, ReceiveTimeout = 20000, SendTimeout = 10000 };
+        s.Connect(address, port);
+        return s;
+    }
+    // Two connected sockets.
+    private static void Pair(out Socket a, out Socket b)
+    {
+        TcpListener l = new TcpListener(IPAddress.Loopback, 0); l.Start();
+        a = Open("127.0.0.1", ((IPEndPoint)l.LocalEndpoint).Port); b = l.AcceptSocket(); l.Stop();
+    }
+
+    // RFC 7748, sections 5.2 and 6.1
+    private static void Curve()
+    {
+        Check(Same(X25519.ScalarMult(Hex("a546e36bf0527c9d3b16154b82465edd62144c0ac1fc5a18506a2244ba449ac4"), Hex("e6db6867583030db3594c1a424b15f7c726624ec26b3353b10a903a6d0ab1c4c")),
+                   Hex("c3da55379de9c6908e94ea4df28d084f32eccf03491c71f754b4075577a28552")), "first vector");
+        Check(Same(X25519.ScalarMult(Hex("4b66e9d4d1b4673c5ad22691957d6af5c11b6421e0ea01d42ca4169e7918ba0d"), Hex("e5210f12786811d3f4b7959d0538ae2c31dbe7106fc03c3efc4cd549c715a493")),
+                   Hex("95cbde9476e8907d7aade45cb4b873f88b595a68799fa152e6f8f7647aac7957")), "second vector");
+        byte[] a = Hex("77076d0a7318a57d3c16c17251b26645446a8cd3f7a1f5b8a5c1e2b7f3e7c0a1"), b = NewPrivate();
+        Check(Same(X25519.ScalarMult(a, X25519.ScalarMultBase(b)), X25519.ScalarMult(b, X25519.ScalarMultBase(a))), "both sides agree");
+        byte[] k = Hex("0900000000000000000000000000000000000000000000000000000000000000"), u = k;
+        for (int i = 0; i < 1000; i++) { byte[] next = X25519.ScalarMult(k, u); u = k; k = next; }
+        Check(Same(k, Hex("684cf59ba83309552800ef566f2f4d3c1c3887c49360e3875f2eb94d99532c51")), "a thousand rounds");
+        foreach (byte weak in new byte[] { 0, 1 })
+        {
+            byte[] point = new byte[32]; point[0] = weak;
+            bool refused = LinkKeys.Derive(a, X25519.ScalarMultBase(a), point, true) == null;
+            Check(refused, "a weak key is refused");
+        }
+    }
+
+    private static void Memory()
+    {
+        string n = "PC " + Guid.NewGuid();
+        Check(!LinkMemory.MustEncrypt("10.0.0.1", n) && !LinkMemory.MayUsePlain("10.0.0.1", n), "a new device is asked about");
+        LinkMemory.AllowPlain("10.0.0.1:38900", n);
+        Check(LinkMemory.MayUsePlain("10.0.0.1", " " + n.ToUpperInvariant()) && !LinkMemory.MayUsePlain("10.0.0.2", n) && !LinkMemory.MayUsePlain("10.0.0.1", "other"), "consent is for that name and address");
+        string address = Guid.NewGuid().ToString();
+        LinkMemory.UsedEncryption("", n);
+        Check(LinkMemory.MustEncrypt("10.0.0.9", n) && !LinkMemory.MayUsePlain("10.0.0.1", n), "encryption wins over consent");
+        LinkMemory.UsedEncryption(address, n);
+        Check(LinkMemory.MustEncrypt(address, "renamed"), "the address alone is enough");
+        LinkMemory.Forget(address, n);
+        Check(!LinkMemory.MustEncrypt(address, n) && LinkMemory.MayUsePlain("10.0.0.1", n), "forgotten on request");
+    }
+
+    private static void Policy()
+    {
+        ReconnectPolicy p = new ReconnectPolicy();
+        Check(p.Wait(LinkEnd.Lost, 1, 1) == null, "never worked");
+        p.Connected(10);
+        double[] waits = { 0.5, 1, 2, 4, 8, 15, 15 };
+        foreach (double w in waits) Check(p.Wait(LinkEnd.Lost, 30, 30) == w, "waits longer each time");
+        Check(p.Wait(LinkEnd.Lost, 629, 629) == 15 && p.Wait(LinkEnd.Lost, 631, 631) == null, "ten minutes at most");
+        p = new ReconnectPolicy(); p.Connected(10);
+        Check(p.Wait(LinkEnd.Restarting, 12, 12) == 0.5, "a restart");
+        p.Connected(13);
+        Check(p.Wait(LinkEnd.Lost, 15, 15) == 1, "broke right away");
+        p.Connected(20);
+        Check(p.Wait(LinkEnd.Lost, 40, 40) == 0.5, "recovered");
+        p.Connected(50);
+        Check(p.Wait(LinkEnd.Final, 70, 70) == null, "ended on purpose");
+        p = new ReconnectPolicy(); p.Connected(10);
+        Check(p.Wait(LinkEnd.Lost, 30000, 20) == null, "slept all night");
+    }
+
+    // Packets that were tampered with.
+    private static void Channel()
+    {
+        byte[] a = NewPrivate(), b = NewPrivate(), openA = X25519.ScalarMultBase(a), openB = X25519.ScalarMultBase(b);
+        Func<LinkKeys> hostKeys = () => LinkKeys.Derive(b, openB, openA, true);
+        LinkKeys viewer = LinkKeys.Derive(a, openA, openB, false), host = hostKeys();
+        List<long> ends = new List<long>();
+        byte[] good;
+        Socket near, far; Pair(out near, out far);
+        PacketChannel sender = new PacketChannel(near, viewer);
+        long total = 0;
+        foreach (int size in new int[] { 0, 1, 70000 }) { Check(sender.Send(0x21, new byte[size]), "sent"); total += 5 + 1 + size + 16; ends.Add(total); }
+        good = new byte[total];
+        Check(LanProto.RecvExact(far, good, 0, good.Length), "as long as expected");
+        near.Close(); far.Close();
+        Func<byte[], int> opens = data =>
+        {
+            Socket from, to; Pair(out from, out to);
+            LanProto.SendAll(from, data); from.Shutdown(SocketShutdown.Send);
+            PacketChannel reader = new PacketChannel(to, hostKeys());
+            byte type; byte[] body; int n = 0;
+            while (reader.Read(out type, out body)) { Check(type == 0x21, "type"); n++; }
+            from.Close(); to.Close();
+            return n;
+        };
+        Check(opens(good) == 3, "all three open");
+        byte[] bad = (byte[])good.Clone(); bad[ends[0] + 6] ^= 1;
+        Check(opens(bad) == 1, "altered");
+        Check(opens(Slice(good, ends[0])) == 0, "dropped");
+        byte[] first = new byte[ends[0]]; Array.Copy(good, first, first.Length);
+        Check(opens(Join(first, first)) == 1, "repeated");
+        Check(opens(new byte[] { 0x21, 0, 0, 0, 0 }) == 0, "not encrypted");
+        Check(opens(new byte[] { 0x50, 0x7f, 0, 0, 0 }) == 0 && opens(new byte[] { 0x50, 0xff, 0, 0, 0 }) == 0, "absurd length");
+        LinkProofs v = viewer.Proofs("Ab3 密码"), h = host.Proofs("Ab3 密码"), wrong = host.Proofs("other");
+        Check(v.Accepts(h.Own) && h.Accepts(v.Own), "the same PIN");
+        Check(!v.Accepts(v.Own) && !v.Accepts(wrong.Own) && !v.Accepts(null) && !v.Accepts(new byte[0]), "a reflected or wrong proof");
+    }
+
+    private static void Metrics(string address, int port)
+    {
+        foreach (HostMetrics m in new HostMetrics[] { new HostMetrics { Capture = 1.5, Encode = 0, Ack = 12.25, TargetKbps = 9000, InFlight = 3, Replaced = 2 }, new HostMetrics() })
+            using (Socket s = Open(address, port))
+            {
+                LanProto.SendAll(s, new byte[] { (byte)'M' });
+                PacketChannel channel = new PacketChannel(s);
+                byte type; byte[] p;
+                channel.Send(LanProto.PKT_VIDEO_METRICS, m.ToBytes());
+                Check(channel.Read(out type, out p) && type == LanProto.PKT_VIDEO_METRICS, "the Mac answers");
+                HostMetrics back = HostMetrics.Parse(p, p.Length);
+                Check(back != null && back.Capture == m.Capture && back.Wait == null && back.Encode == m.Encode && back.Write == null && back.Ack == m.Ack && back.TargetKbps == m.TargetKbps && back.InFlight == m.InFlight && back.Replaced == m.Replaced, "the Mac reads the numbers");
+            }
+        Check(HostMetrics.Parse(new byte[] { 1, 2 }, 2) == null, "broken numbers");
+    }
+    private static void Status(string address, int port)
+    {
+        using (Socket s = Open(address, port))
+        {
+            LanProto.SendAll(s, new byte[] { (byte)'T' });
+            PacketChannel channel = new PacketChannel(s);
+            byte type; byte[] p; HostControlStatus mac;
+            channel.Send(LanProto.PKT_CONTROL_STATUS, new HostControlStatus { CanPost = true, Main = true, Clicks = 258, Sharp = true, Rec709 = true }.ToPayload());
+            Check(channel.Read(out type, out p) && Encoding.UTF8.GetString(p) == "true true 258 true false", "the Mac reads a Windows host's status");
+            Check(channel.Read(out type, out p) && HostControlStatus.TryParse(p, out mac) && !mac.InputAllowed && mac.Main && mac.Clicks == 513 && mac.Sharp && mac.Gestures && !mac.Rec709, "and its own is read here");
+        }
+    }
+
+    // Swift opens a connection per case and says which side it plays.
+    private static void Swift(string address, int port)
+    {
+        Func<char, Socket> open = role => { Socket c = Open(address, port); LanProto.SendAll(c, new byte[] { (byte)role }); return c; };
+        byte type; byte[] body;
+        // This side is the viewer.
+        using (Socket s = open('H'))
+        {
+            LinkOfferResult offer = SecureHandshake.OfferEncryption(s);
+            Check(offer.Kind == LinkOfferKind.Ready, "Mac host agrees on keys");
+            LinkProofs proofs = offer.Keys.Proofs("Ab3 密码");
+            offer.Channel.Send(1, proofs.Own);
+            Check(offer.Channel.Read(out type, out body, 1024) && type == LanProto.PKT_HOST_PROOF && proofs.Accepts(body), "Mac host proves the PIN");
+            Echo(offer.Channel);
+        }
+        // This side is the host.
+        using (Socket s = open('V'))
+        {
+            Check(new PacketChannel(s).Read(out type, out body, 1024) && type == LanProto.PKT_KEY_REQ, "Mac viewer offers keys");
+            PacketChannel channel; LinkKeys keys;
+            Check(SecureHandshake.AcceptEncryption(s, body, out channel, out keys), "keys for a Mac viewer");
+            LinkProofs proofs = keys.Proofs("Ab3 密码");
+            Check(channel.Read(out type, out body, 1024) && type == 1 && proofs.Accepts(body), "Mac viewer proves the PIN");
+            channel.Send(LanProto.PKT_HOST_PROOF, proofs.Own);
+            Echo(channel);
+        }
+        using (Socket s = open('C')) Check(SecureHandshake.OfferEncryption(s).Kind == LinkOfferKind.Unsupported, "an old version hangs up");
+        using (Socket s = open('E')) { LinkOfferResult o = SecureHandshake.OfferEncryption(s); Check(o.Kind == LinkOfferKind.Refused && o.RefusedReason == "稍后再试", "a reason is passed on"); }
+    }
+    private static void Echo(PacketChannel channel)
+    {
+        Random random = new Random(7);
+        foreach (int size in new int[] { 0, 1, 15, 16, 17, 5000, 1000000 })
+        {
+            byte[] data = new byte[size]; random.NextBytes(data);
+            channel.Send(0x10, data);
+            byte type; byte[] back;
+            Check(channel.Read(out type, out back) && type == 0x11 && Same(data, back), size + " bytes there and back");
+        }
+    }
+}

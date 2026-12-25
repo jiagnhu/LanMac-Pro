@@ -28,24 +28,38 @@ jobs:
           [IO.File]::WriteAllText("$PWD\dist\notes.md", $env:NOTES)
           .\release_win.ps1 -NotesFile dist\notes.md
           Get-Content -Encoding UTF8 dist\latest-win.json
-      - name: Start the app once
+      # This computer has no graphics card, which the app asks for as it starts. So the package
+      # only gets as far as saying so. A copy that does not ask shows whether the rest starts.
+      - name: Start the app
         run: |
-          Expand-Archive (Get-Item dist\*-win-x64.zip) "$env:RUNNER_TEMP\try"
-          $app = Start-Process "$env:RUNNER_TEMP\try\LanMacPro.exe" -PassThru
-          Start-Sleep 15
           Add-Type -AssemblyName System.Windows.Forms, System.Drawing
-          $area = [Windows.Forms.Screen]::PrimaryScreen.Bounds
-          $picture = New-Object Drawing.Bitmap $area.Width, $area.Height
-          [Drawing.Graphics]::FromImage($picture).CopyFromScreen($area.Location, [Drawing.Point]::Empty, $area.Size)
-          $picture.Save("$PWD\dist\screen.png")
-          $app.Refresh()
-          if ($app.HasExited) { throw "The app ended with exit code $($app.ExitCode)" }
-          "Window: '$($app.MainWindowTitle)', responding: $($app.Responding)"
-          if (-not $app.Responding -or -not $app.MainWindowTitle) { throw "No working window" }
-          $listener = Get-NetTCPConnection -State Listen -LocalPort 38900 -ErrorAction SilentlyContinue
-          if (-not $listener) { throw "The app does not wait for connections" }
+          function Start-Once($exe, $name) {
+            $app = Start-Process $exe '--lan' -PassThru
+            Start-Sleep 12
+            $area = [Windows.Forms.Screen]::PrimaryScreen.Bounds
+            $picture = New-Object Drawing.Bitmap $area.Width, $area.Height
+            [Drawing.Graphics]::FromImage($picture).CopyFromScreen($area.Location, [Drawing.Point]::Empty, $area.Size)
+            $picture.Save("$PWD\dist\$name.png")
+            $app.Refresh()
+            if ($app.HasExited) { throw "$name ended with exit code $($app.ExitCode)" }
+            Write-Host "$name shows '$($app.MainWindowTitle)', responding: $($app.Responding)"
+            if (-not $app.Responding -or -not $app.MainWindowTitle) { throw "$name has no working window" }
+            $listens = [bool](Get-NetTCPConnection -State Listen -LocalPort 38900 -ErrorAction SilentlyContinue)
+            Stop-Process -Id $app.Id -Force
+            $app.WaitForExit()
+            return $listens
+          }
+          Expand-Archive (Get-Item dist\*-win-x64.zip) "$env:RUNNER_TEMP\try"
+          Start-Once "$env:RUNNER_TEMP\try\LanMacPro.exe" 'package' | Out-Null
+
+          $source = "$PWD\src\windows\LanMacClient.cs"
+          $text = [IO.File]::ReadAllText($source)
+          $changed = $text.Replace('if (!gpuOk)', 'if (false)')
+          if ($changed -eq $text) { throw "The check for a graphics card has moved" }
+          [IO.File]::WriteAllText($source, $changed, (New-Object Text.UTF8Encoding $true))
+          .\build_windows.ps1 -MeshConfig ''
+          if (-not (Start-Once "$PWD\dist\LanMacPro.exe" 'without-graphics-card')) { throw "The app does not wait for connections" }
           "Waiting for connections on port 38900"
-          Stop-Process -Id $app.Id
       - uses: actions/upload-artifact@v4
         if: always()
         with:
@@ -53,4 +67,4 @@ jobs:
           path: |
             dist/*-win-x64.zip
             dist/latest-win.json
-            dist/screen.png
+            dist/*.png

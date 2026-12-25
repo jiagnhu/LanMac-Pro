@@ -180,7 +180,7 @@ Windows 5.1 起有加密、自动重连、图片和文件复制、拖文件进�
 
 发布 Windows 版：修改 `src/windows/SecureLink.cs` 里的 `LanProto.AppVersion`，提交并推送到 `main`，再在 Windows 上运行 `.\release_win.ps1 -NotesFile <更新说明文件> -Publish`。不加 `-Publish` 时只在 `dist` 里生成安装包和 `latest-win.json`。生成的程序不包含 `mesh.conf`。
 
-没有 Windows 电脑时，可以在 GitHub 的「Actions → Windows package → Run workflow」里打包。它会启动一次程序，确认能打开，但不会发布。从运行结果里下载安装包试用，没问题后再把里面的 `zip` 和 `latest-win.json` 加到 Release。
+没有 Windows 电脑时，可以在 GitHub 的「Actions → Windows package → Run workflow」里打包。它会启动一次程序，确认能打开，但不会发布。那里没有显卡，画面要在真机上检查。从运行结果里下载安装包试用，没问题后再把里面的 `zip` 和 `latest-win.json` 加到 Release。
 
 两端的版本号要一致，并发布到同一个 Release。App 只看最新的 Release，所以每个 Release 都要同时包含 `latest-mac.json` 和 `latest-win.json`，缺少哪个，那一端就收不到更新。先后运行 `release_mac.sh` 和 `release_win.ps1` 即可，后运行的会把文件加到已有的 Release 里。还缺另一端的文件时，脚本会提示。
 

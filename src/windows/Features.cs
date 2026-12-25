@@ -218,7 +218,7 @@ internal static partial class Program
         {
             LastIncoming = Interlocked.Exchange(ref Incoming, 0);
             LastDecode = DecodeTimes.Take(); LastDisplay = DisplayTimes.Take();
-            if (_focusedPopoutTile == this && !WinHostEngine.IsBeingControlled) SyncLocalClipboardToTile(this);
+            if (_focusedPopoutTile == this) SyncLocalClipboardToTile(this);
         }
         // Not on the window's thread. False if the connection is over.
         private bool PrepareRoute(long gen)

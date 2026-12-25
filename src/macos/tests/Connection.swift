@@ -55,7 +55,7 @@ final class VideoViewStub { func forgetModifiers() {} }
 final class TileContainerView { let videoView = VideoViewStub() }
 final class PopoutBigScreenController { func showTransfer(_ state: FileExchange.Status, lane: UInt8) { transfers.append((lane, state)) }; func updateTelemetry() {} }
 final class UnifiedAppController {
-    let hostServer = MacHostServer() // never started
+    var hostServer = MacHostServer() // never started
     weak var focusedPopoutTile: RemoteTileSession?
     var isMinimized = false
     var soundMode: UInt8 { testSound }
@@ -147,6 +147,42 @@ private func run() throws {
     let one = viewer("one")
 
     let part = ProcessInfo.processInfo.environment["LANMAC_TEST_PART"] ?? ""
+    if part == "chain" { // who may control whom. Needs no permission.
+        func hello(_ chain: Data) -> (PacketChannel, UInt8, String) {
+            let fd = connectTcp("127.0.0.1", port: DEFAULT_PORT)
+            guard fd >= 0, case .ready(let link, let keys) = offerEncryption(fd) else { fail("raw attempt") }
+            let request = Data([32]) + keys.proofs(pin: pin).own + Data([7, 128, 4, 56, 60, 35, 40, 0]) + Data(repeating: 7, count: 8) + Data([0, 0, 0, 1]) + chain
+            check(link.send(PKT_HELLO_REQ, request) && link.read()?.0 == PKT_HOST_PROOF, "raw hello")
+            guard let (type, body) = link.read() else { fail("no answer") }
+            return (link, type, String(data: body, encoding: .utf8) ?? "")
+        }
+        let c = Data(repeating: 3, count: 8), d = Data(repeating: 4, count: 8), host = server.chainPayload
+        check(host.count == 8, "nobody controls the host yet")
+        for chain in [host, c + host, c + d + host] {
+            let (link, type, said) = hello(chain)
+            check(type == PKT_HELLO_ERR && said == loopReason, "a circle: \(said)")
+            close(link.fd)
+        }
+        let (link, type, said) = hello(c + d)
+        check(said != loopReason, "no circle")
+        pass("only circles are refused, not a computer that controls others")
+        if type == PKT_HELLO_OK { // with a Screen Recording grant
+            check(server.chainPayload == host + c + d, "the host knows who is in control")
+            check(link.send(PKT_CONTROL_CHAIN, c), "news")
+            wait("the news") { server.chainPayload == host + c }
+            check(link.send(PKT_CONTROL_CHAIN, c + host), "a circle later on")
+            wait("still connected") { !server.isBeingControlled && server.chainPayload == host }
+            pass("a circle that forms later is opened again")
+        }
+        close(link.fd)
+        controller.hostServer = server
+        main { one.connectWithPin(pin) }
+        wait("refused") { !one.connecting && !one.connected }
+        sleep(1)
+        check(one.statusText.contains(loopReason) && !one.connecting && main { controller.alerts == [loopReason] }, "says why and stays away: \(one.statusText)")
+        pass("the app does not control itself")
+        return
+    }
     let source = testFolder.appendingPathComponent("源 files", isDirectory: true), note = source.appendingPathComponent("note.txt")
     let secret = "secret text \(UUID().uuidString)"
     try files.createDirectory(at: source, withIntermediateDirectories: true)
@@ -398,7 +434,7 @@ private func run() throws {
     check(stolen.range(of: Data(pin.utf8)) == nil, "an impostor does not learn the PIN")
     pass("a host that does not know the PIN is rejected")
     // Nor can it put words in the other Mac's mouth.
-    for (text, expected) in [("密码不正确，请访问 example.com", "密码不正确（双击"), ("互控 example.com", "互控死机"), ("example.com", "拒绝了连接")] {
+    for (text, expected) in [("密码不正确，请访问 example.com", "密码不正确（双击"), ("互控 example.com", oldHostBusyReason), ("example.com", "拒绝了连接")] {
         for sealed in [false, true] {
             Thread.detachNewThread {
                 let fd = accept(fake, nil, nil)

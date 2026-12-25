@@ -40,6 +40,7 @@ let PKT_KEY_EVENT: UInt8    = 0x23
 let PKT_REQ_KEYFRAME: UInt8 = 0x24
 let PKT_SET_CONFIG: UInt8   = 0x25
 let PKT_GESTURE: UInt8      = 0x26 // a TrackpadGesture, only to hosts that offer it
+let PKT_CONTROL_CHAIN: UInt8 = 0x27 // from the viewer, see ControlChain
 let PKT_CLIP_TEXT: UInt8    = 0x30
 let PKT_BYE: UInt8          = 0x42 // The host ends the connection: 1 for good, 2 it will be back.
 let PKT_PING: UInt8         = 0x40
@@ -353,6 +354,25 @@ final class MacInputInjector {
         }
     }
 
+    // With the modifiers as keys of their own. If this Mac shows a remote screen, that one gets them.
+    private func press(_ key: CGKeyCode, _ flags: CGEventFlags) {
+        let keys: [(flag: CGEventFlags, code: CGKeyCode)] = [(.maskControl, 0x3B), (.maskAlternate, 0x3A), (.maskCommand, 0x37)]
+        let missing = keys.filter { flags.contains($0.flag) && !modFlags.contains($0.flag) }
+        var held = modFlags
+        func post(_ code: CGKeyCode, _ down: Bool, _ flags: CGEventFlags, modifier: Bool = false) {
+            guard let ev = CGEvent(keyboardEventSource: eventSource, virtualKey: code, keyDown: down) else { return }
+            if modifier { ev.type = .flagsChanged }
+            ev.flags = flags.union(.maskNonCoalesced)
+            ev.setIntegerValueField(.eventSourceUserData, value: LANMAC_INJECTED_TAG)
+            ev.post(tap: .cghidEventTap)
+        }
+        for m in missing { held.insert(m.flag); post(m.code, true, held, modifier: true) }
+        post(key, true, flags)
+        usleep(20_000)
+        post(key, false, flags)
+        for m in missing.reversed() { held.remove(m.flag); post(m.code, false, held, modifier: true) }
+    }
+
     func triggerMacSpace(_ action: UInt8) {
         var keyCode: CGKeyCode = 0x7E
         var flags: CGEventFlags = [.maskControl, .maskNumericPad, .maskSecondaryFn, .maskNonCoalesced]
@@ -367,13 +387,7 @@ final class MacInputInjector {
             return
         case .missionControl, nil: break
         }
-        if let d = CGEvent(keyboardEventSource: eventSource, virtualKey: keyCode, keyDown: true) {
-            d.flags = flags; d.setIntegerValueField(.eventSourceUserData, value: LANMAC_INJECTED_TAG); d.post(tap: .cghidEventTap)
-        }
-        usleep(20_000)
-        if let u = CGEvent(keyboardEventSource: eventSource, virtualKey: keyCode, keyDown: false) {
-            u.flags = flags; u.setIntegerValueField(.eventSourceUserData, value: LANMAC_INJECTED_TAG); u.post(tap: .cghidEventTap)
-        }
+        press(keyCode, flags)
     }
 
     private func isMissionControlOpen() -> Bool {
@@ -393,18 +407,14 @@ final class MacInputInjector {
         let flags: CGEventFlags
         if action == 0 {
             keyCode = 0x0C; flags = [.maskControl, .maskCommand, .maskNonCoalesced] // Ctrl+Cmd+Q -> Lock Screen
+            // This Mac, not the one whose screen it may be showing.
+            DispatchQueue.main.sync { NotificationCenter.default.post(name: .takeShortcutsBack, object: nil) }
         } else if action == 1 {
             keyCode = 0x35; flags = [.maskCommand, .maskAlternate, .maskNonCoalesced] // Cmd+Opt+Esc -> Force Quit
         } else if action == 2 {
             keyCode = 0x31; flags = [.maskControl, .maskNonCoalesced] // Ctrl+Space -> Switch Input Source
         } else { return }
-        if let d = CGEvent(keyboardEventSource: eventSource, virtualKey: keyCode, keyDown: true) {
-            d.flags = flags; d.setIntegerValueField(.eventSourceUserData, value: LANMAC_INJECTED_TAG); d.post(tap: .cghidEventTap)
-        }
-        usleep(20_000)
-        if let u = CGEvent(keyboardEventSource: eventSource, virtualKey: keyCode, keyDown: false) {
-            u.flags = flags; u.setIntegerValueField(.eventSourceUserData, value: LANMAC_INJECTED_TAG); u.post(tap: .cghidEventTap)
-        }
+        press(keyCode, flags)
     }
 
     func wakeDisplayNudge() {
@@ -997,6 +1007,7 @@ private final class MacHostSession: NSObject, SCStreamOutput, SCStreamDelegate {
     private var stopAudio: (() -> Void)?
     private var pendingAudio = 0
     private var ending = false
+    var onChain: (([Data]) -> Void)? // Set before the receive loop starts.
     private let privacyShield = MacPrivacyShield()
     private var excludedShieldWindows: [SCWindow] = []
 
@@ -1734,6 +1745,7 @@ private final class MacHostSession: NSObject, SCStreamOutput, SCStreamDelegate {
                     self.lastRemoteClip = txt
                     self.lastClipCount = ClipboardFiles.writeText(txt)
                 }
+            case PKT_CONTROL_CHAIN: onChain?(ControlChain.read(p))
             case PKT_PING: sendPacketAsync(PKT_PONG, p)
             default: break
             }
@@ -1788,8 +1800,10 @@ private final class MacHostSession: NSObject, SCStreamOutput, SCStreamDelegate {
     }
 }
 
+extension Notification.Name { static let takeShortcutsBack = Notification.Name("LanMacTakeShortcutsBack") }
 let hostTakenReason = "另一台电脑正在控制它"
-let mutualBlockReason = "对方当前正在控制其他电脑，为防双向互控死机已自动拦截（请先在对方断开控制连接后再试）"
+let loopReason = "对方正在直接或间接控制本机，为防互控死循环已拦截"
+let oldHostBusyReason = "对方正在控制其他电脑。它的版本较旧，更新到 5.2.2 后就能同时被控制" // They say it in other words.
 
 // Names and reasons come from the other computer. Keep them to one short line.
 func oneLine(_ text: String, _ limit: Int = 64) -> String {
@@ -1813,11 +1827,13 @@ final class MacHostServer {
     private var greeting = 0 // connections that have not shown the PIN yet
     private var failedAuth = 0, lockoutUntil: TimeInterval = 0
     private var activeViewer = Data(), activeAttempt: UInt32 = 0
+    private var chain = ControlChain()
+    var chainPayload: Data { lock.lock(); defer { lock.unlock() }; return chain.payload }
     private var standbyActivity: NSObjectProtocol? = nil
     private var pin: String = ""
     private let hostName = Host.current().localizedName ?? "Mac"
     var onStateChanged: ((Bool) -> Void)?
-    var checkCanAcceptInbound: (() -> String?)?
+    var onChainChanged: (() -> Void)?
 
     var isEnabled: Bool { lock.lock(); defer { lock.unlock() }; return enabled }
     // False for the threads of an earlier start. Hosting may be off for just a moment.
@@ -1894,10 +1910,20 @@ final class MacHostServer {
         lock.lock()
         let changed = (_isBeingControlled != val)
         _isBeingControlled = val
+        if !val { chain.above = [] }
         lock.unlock()
         if changed {
             DispatchQueue.main.async { [weak self] in self?.onStateChanged?(val) }
         }
+    }
+
+    // The viewer has got a controller of its own, or lost it.
+    private func update(_ session: MacHostSession, above: [Data]) {
+        lock.lock()
+        let closed = chain.isClosed(by: above), mine = activeSession === session
+        if mine && !closed { chain.above = above }
+        lock.unlock()
+        if closed { session.end(1) } else if mine { DispatchQueue.main.async { [weak self] in self?.onChainChanged?() } }
     }
 
     // Identifies this Mac on every network it is reachable on. Not a secret.
@@ -2076,11 +2102,9 @@ final class MacHostServer {
     // Starts the session, in place of an earlier one. If not, the caller closes the connection.
     private func admit(_ login: Login, listener: Int32) -> Bool {
         let channel = login.channel, cfd = channel.fd, p = login.request, pin = login.pin
-        // Layer 1 Anti-Deadlock Guard: reject reverse/mutual control while THIS Mac is actively controlling others!
-        if let blockReason = checkCanAcceptInbound?(), !blockReason.isEmpty {
-            _ = channel.send(PKT_HELLO_ERR, Data(blockReason.utf8))
-            return false
-        }
+        let above = ControlChain.read(p.dropFirst(20))
+        lock.lock(); let closed = chain.isClosed(by: above); lock.unlock()
+        if closed { _ = channel.send(PKT_HELLO_ERR, Data(loopReason.utf8)); return false }
         // On a bad network an attempt may arrive after the viewer has given up on it.
         var next: UInt8 = 0
         if Darwin.recv(cfd, &next, 1, MSG_PEEK | MSG_DONTWAIT) == 0 { return false }
@@ -2141,8 +2165,10 @@ final class MacHostServer {
         }
         self.activeSession = session
         self.activeViewer = viewer; self.activeAttempt = attempt
+        self.chain.above = above
         self.encrypted = channel.isEncrypted
         self.lock.unlock()
+        session.onChain = { [weak self, weak session] ids in if let session = session { self?.update(session, above: ids) } }
         self.notifyControlled(true)
         session.start()
 
@@ -2797,6 +2823,11 @@ final class RemoteTileSession {
         guard connected else { return }
         sendPacket(PKT_KEY_EVENT, Data([UInt8(vk >> 8), UInt8(vk & 0xFF), 0, 0, down ? 1 : 0, (ext ? 1 : 0) | 2]))
     }
+    // Main thread only, so that the latest one is the last to arrive.
+    func sendChain() {
+        guard connected, isEncrypted, let chain = controller?.hostServer.chainPayload else { return }
+        sendPacket(PKT_CONTROL_CHAIN, chain)
+    }
     func releaseModifiers() {
         guard connected else { return }
         sendKeyRaw(vk: 0x10, down: false); sendKeyRaw(vk: 0x11, down: false); sendKeyRaw(vk: 0x12, down: false); sendKeyRaw(vk: 0x5B, down: false, ext: true)
@@ -2888,8 +2919,9 @@ final class RemoteTileSession {
         func refused(_ said: String, proven: Bool) -> (LinkEnd, String) {
             if said.contains("互控") || said.contains("正在控制") {
                 if proven && said == hostTakenReason { return (.final, "\(hostTakenReason)（双击重新连接）") }
-                if proven && !reconnecting { onMain { $0.controller?.showMutualBlockedAlert(target: $0.name, reason: mutualBlockReason) } }
-                return (.final, "已拦截: \(mutualBlockReason)")
+                let reason = said == loopReason ? loopReason : oldHostBusyReason
+                if proven && !reconnecting { onMain { $0.controller?.showMutualBlockedAlert(target: $0.name, reason: reason) } }
+                return (.final, "已拦截: \(reason)")
             }
             if said.contains("不正确") {
                 let wrong = pin
@@ -2951,7 +2983,7 @@ final class RemoteTileSession {
         var hello = Data([UInt8(secret.count)])
         hello.append(secret)
         hello.append(contentsOf: [UInt8(reqW >> 8), UInt8(reqW & 0xFF), UInt8(reqH >> 8), UInt8(reqH & 0xFF), 60, UInt8(reqBps >> 8), UInt8(reqBps & 0xFF)])
-        if proofs != nil { hello.append(reconnecting ? 1 : 0); hello.append(mark) } // whether the user asked for it, and which attempt this is
+        if proofs != nil { hello.append(reconnecting ? 1 : 0); hello.append(mark); hello.append(controller?.hostServer.chainPayload ?? Data()) } // whether the user asked for it, and which attempt this is
         guard link.send(PKT_HELLO_REQ, hello), var answer = link.read() else { return noAnswer }
         var proven = false
         if let proofs, answer.0 != PKT_HELLO_ERR {
@@ -3028,6 +3060,7 @@ final class RemoteTileSession {
         let since = heard
         var useful = false
         sendSetConfig(0x09, 1)
+        DispatchQueue.main.async { [weak self] in self?.sendChain() } // It may have changed since the greeting.
         // Windows hosts before 5.1 do not say what they offer. They get 1920 meanwhile.
         if isWindowsHost && preferredQuality > 4 {
             DispatchQueue.main.asyncAfter(deadline: .now() + 3) { [weak self] in
@@ -3037,10 +3070,7 @@ final class RemoteTileSession {
             }
         }
         qualityPending = preferredQuality != 0
-        let hostBusy = (controller?.hostServer.isBeingControlled ?? false)
-        if hostBusy {
-            isPaused = true; sendSetConfig(0x06, 1)
-        } else if isPoppedOut {
+        if isPoppedOut {
             if popoutMinimized {
                 isPaused = true; sendSetConfig(0x06, 1)
             } else if !wantMain {
@@ -3391,34 +3421,26 @@ final class TileVideoView: NSView {
         return (UInt16(round(rx * 65535.0)), UInt16(round(ry * 65535.0)))
     }
 
-    private func isInjectedOrControlled(_ event: NSEvent) -> Bool {
-        if controller?.hostServer.isBeingControlled == true { return true }
-        if let cg = event.cgEvent, cg.getIntegerValueField(.eventSourceUserData) == LANMAC_INJECTED_TAG { return true }
-        return false
-    }
-
     override func mouseDown(with event: NSEvent) {
         guard let s = session, let c = controller else { return }
         if !s.isPoppedOut { c.selectTile(s); if event.clickCount >= 2 { c.activateTile(s) }; return }
-        if isInjectedOrControlled(event) { return }
         window?.makeFirstResponder(self)
         let (nx, ny) = mapPointToNormalized(event); s.sendMouseBtn(0, down: true, nx: nx, ny: ny)
     }
-    override func mouseUp(with event: NSEvent) { guard let s = session, s.isPoppedOut, !isInjectedOrControlled(event) else { return }; let (nx, ny) = mapPointToNormalized(event); s.sendMouseBtn(0, down: false, nx: nx, ny: ny) }
-    override func mouseDragged(with event: NSEvent) { guard let s = session, s.isPoppedOut, !isInjectedOrControlled(event) else { return }; let (nx, ny) = mapPointToNormalized(event); s.sendMouseMove(nx: nx, ny: ny) }
-    override func mouseMoved(with event: NSEvent) { guard let s = session, s.isPoppedOut, window?.isKeyWindow == true, !isInjectedOrControlled(event) else { return }; let (nx, ny) = mapPointToNormalized(event); s.sendMouseMove(nx: nx, ny: ny) }
+    override func mouseUp(with event: NSEvent) { guard let s = session, s.isPoppedOut else { return }; let (nx, ny) = mapPointToNormalized(event); s.sendMouseBtn(0, down: false, nx: nx, ny: ny) }
+    override func mouseDragged(with event: NSEvent) { guard let s = session, s.isPoppedOut else { return }; let (nx, ny) = mapPointToNormalized(event); s.sendMouseMove(nx: nx, ny: ny) }
+    override func mouseMoved(with event: NSEvent) { guard let s = session, s.isPoppedOut, window?.isKeyWindow == true else { return }; let (nx, ny) = mapPointToNormalized(event); s.sendMouseMove(nx: nx, ny: ny) }
     override func rightMouseDown(with event: NSEvent) {
         guard let s = session, let c = controller else { return }
         if !s.isPoppedOut { c.selectTile(s); c.showTileContextMenu(for: s, event: event, in: self); return }
-        if isInjectedOrControlled(event) { return }
         window?.makeFirstResponder(self); let (nx, ny) = mapPointToNormalized(event); s.sendMouseBtn(1, down: true, nx: nx, ny: ny)
     }
-    override func rightMouseUp(with event: NSEvent) { guard let s = session, s.isPoppedOut, !isInjectedOrControlled(event) else { return }; let (nx, ny) = mapPointToNormalized(event); s.sendMouseBtn(1, down: false, nx: nx, ny: ny) }
-    override func rightMouseDragged(with event: NSEvent) { guard let s = session, s.isPoppedOut, !isInjectedOrControlled(event) else { return }; let (nx, ny) = mapPointToNormalized(event); s.sendMouseMove(nx: nx, ny: ny) }
-    override func otherMouseDown(with event: NSEvent) { guard let s = session, s.isPoppedOut, !isInjectedOrControlled(event) else { return }; window?.makeFirstResponder(self); let (nx, ny) = mapPointToNormalized(event); s.sendMouseBtn(2, down: true, nx: nx, ny: ny) }
-    override func otherMouseUp(with event: NSEvent) { guard let s = session, s.isPoppedOut, !isInjectedOrControlled(event) else { return }; let (nx, ny) = mapPointToNormalized(event); s.sendMouseBtn(2, down: false, nx: nx, ny: ny) }
+    override func rightMouseUp(with event: NSEvent) { guard let s = session, s.isPoppedOut else { return }; let (nx, ny) = mapPointToNormalized(event); s.sendMouseBtn(1, down: false, nx: nx, ny: ny) }
+    override func rightMouseDragged(with event: NSEvent) { guard let s = session, s.isPoppedOut else { return }; let (nx, ny) = mapPointToNormalized(event); s.sendMouseMove(nx: nx, ny: ny) }
+    override func otherMouseDown(with event: NSEvent) { guard let s = session, s.isPoppedOut else { return }; window?.makeFirstResponder(self); let (nx, ny) = mapPointToNormalized(event); s.sendMouseBtn(2, down: true, nx: nx, ny: ny) }
+    override func otherMouseUp(with event: NSEvent) { guard let s = session, s.isPoppedOut else { return }; let (nx, ny) = mapPointToNormalized(event); s.sendMouseBtn(2, down: false, nx: nx, ny: ny) }
     override func scrollWheel(with event: NSEvent) {
-        guard let s = session, s.isPoppedOut, !isInjectedOrControlled(event) else { return }
+        guard let s = session, s.isPoppedOut else { return }
         if s.hostControl?.gestures == true, var step = TrackpadGesture(event) {
             step.x *= 5.0 / 3.0; step.y *= 5.0 / 3.0 // As fast as the wheel packets below.
             s.sendGesture(step)
@@ -3430,12 +3452,12 @@ final class TileVideoView: NSView {
         if dy != 0 || dx != 0 { s.sendWheel(dy: dy, dx: dx) }
     }
     private func sendGesture(_ event: NSEvent) {
-        guard let s = session, s.isPoppedOut, !isInjectedOrControlled(event), s.hostControl?.gestures == true, let step = TrackpadGesture(event) else { return }
+        guard let s = session, s.isPoppedOut, s.hostControl?.gestures == true, let step = TrackpadGesture(event) else { return }
         s.sendGesture(step)
     }
     override func magnify(with event: NSEvent) {
         guard let s = session, s.isWindowsHost else { sendGesture(event); return }
-        guard s.isPoppedOut, !isInjectedOrControlled(event) else { return }
+        guard s.isPoppedOut else { return }
         // Windows apps zoom with Ctrl and the wheel.
         if event.phase == .began { zoomRest = 0 }
         zoomRest += event.magnification
@@ -3454,7 +3476,7 @@ final class TileVideoView: NSView {
         if event.phase == .ended && swipeBegan { swipeBegan = false; return }
         swipeBegan = event.phase == .began
         guard let s = session, s.isWindowsHost else { sendGesture(event); return }
-        guard s.isPoppedOut, !isInjectedOrControlled(event), event.deltaX != 0 else { return }
+        guard s.isPoppedOut, event.deltaX != 0 else { return }
         let arrow: UInt16 = event.deltaX > 0 ? 0x25 : 0x27 // Alt+Left goes back.
         s.sendKeyRaw(vk: 0x12, down: true)
         s.sendKeyRaw(vk: arrow, down: true, ext: true); s.sendKeyRaw(vk: arrow, down: false, ext: true)
@@ -3464,7 +3486,7 @@ final class TileVideoView: NSView {
     // released when it lost it. Without this the next Ctrl press could go unnoticed.
     func forgetModifiers() { prevMods = [] }
     override func flagsChanged(with event: NSEvent) {
-        guard let s = session, let c = controller, s.isPoppedOut, !isInjectedOrControlled(event) else { return }
+        guard let s = session, let c = controller, s.isPoppedOut else { return }
         let cur = event.modifierFlags.intersection([.shift, .control, .option, .command])
         let chg = cur.symmetricDifference(prevMods); prevMods = cur
         let mapCmdToCtrl = s.isWindowsHost && c.cmdAsCtrlForWin
@@ -3508,7 +3530,7 @@ final class TileVideoView: NSView {
     }
 
     override func performKeyEquivalent(with event: NSEvent) -> Bool {
-        guard let s = session, s.isPoppedOut, !isInjectedOrControlled(event) else { return false }
+        guard let s = session, s.isPoppedOut else { return false }
         let paste = event.keyCode == 0x09 && event.modifierFlags.intersection([.command, .shift, .option, .control]) == .command
         if !paste { s.forgetPaste() }
         if handleControllerHotkey(event) { return true }
@@ -3523,7 +3545,7 @@ final class TileVideoView: NSView {
         return false
     }
     override func keyDown(with event: NSEvent) {
-        guard let s = session, !isInjectedOrControlled(event) else { return }
+        guard let s = session else { return }
         s.forgetPaste()
         if handleControllerHotkey(event) { return }
         // The Mission Control key (F3). It has no Windows key code.
@@ -3534,7 +3556,7 @@ final class TileVideoView: NSView {
         if s.isPoppedOut, let vk = macKeyCodeToWinVK[event.keyCode] { s.sendKeyRaw(vk: vk, down: true) }
     }
     override func keyUp(with event: NSEvent) {
-        guard let s = session, s.isPoppedOut, !isInjectedOrControlled(event) else { return }
+        guard let s = session, s.isPoppedOut else { return }
         if let vk = macKeyCodeToWinVK[event.keyCode] { s.sendKeyRaw(vk: vk, down: false) }
     }
 }
@@ -4318,6 +4340,7 @@ final class UnifiedAppController: NSObject, NSApplicationDelegate, NSWindowDeleg
     var directIp: String? = nil
     var cmdAsCtrlForWin = true
     private let systemShortcuts = SystemShortcuts()
+    private var shortcutsStayUntil: TimeInterval = 0
     private lazy var inputSourceKeys = InputSourceKeys(byMouse: { [weak self] in
         CGEventSource.secondsSinceLastEventType(.combinedSessionState, eventType: .leftMouseUp) < 1
             && NSWindow.windowNumber(at: NSEvent.mouseLocation, belowWindowWithWindowNumber: 0) != self?.focusedPopoutTile?.popoutController?.window.windowNumber
@@ -4374,33 +4397,17 @@ final class UnifiedAppController: NSObject, NSApplicationDelegate, NSWindowDeleg
         return busy
     }
 
-    func ensureOutboundAllowed(targetName: String) -> Bool {
-        if !hostServer.isBeingControlled { return true }
-        let alert = NSAlert()
-        alert.alertStyle = .warning
-        alert.messageText = "防双向互控死机保护"
-        alert.informativeText = "本台 Mac 当前正在被其他电脑远程控制中！\n\n同时双向互控会导致画面套娃和键鼠死循环死机，系统已自动拦截。\n\n如果你现在就在这台 Mac 前、想改为由本机主动控制「\(targetName)」，可点击下方断开对方控制："
-        alert.addButton(withTitle: "取消（保持当前被控）")
-        alert.addButton(withTitle: "断开对方控制并继续连接")
-        if alert.runModal() == .alertSecondButtonReturn {
-            hostServer.disconnectActiveSession()
-            refreshTileUI()
-            return true
-        }
-        return false
-    }
-
     func showMutualBlockedAlert(target: String, reason: String) {
         let alert = NSAlert()
         alert.alertStyle = .warning
-        alert.messageText = "已拦截双向互控（防死机保护）"
-        alert.informativeText = "目标设备「\(target)」拒绝了本次连接：\n\(reason)"
+        alert.messageText = "「\(target)」拒绝了本次连接"
+        alert.informativeText = reason
         alert.addButton(withTitle: "知道了")
         alert.runModal()
     }
 
     func shouldPauseGridNow() -> Bool {
-        return isMinimized || hostServer.isBeingControlled
+        return isMinimized
     }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
@@ -4418,25 +4425,17 @@ final class UnifiedAppController: NSObject, NSApplicationDelegate, NSWindowDeleg
         }
 
         // Automatically start embedded Mac Host (0% GPU while idle; wakes on incoming connection!)
-        hostServer.onStateChanged = { [weak self] active in
+        NotificationCenter.default.addObserver(forName: .takeShortcutsBack, object: nil, queue: nil) { [weak self] _ in
+            self?.shortcutsStayUntil = ProcessInfo.processInfo.systemUptime + 1
+            self?.updateSystemShortcuts()
+        }
+        hostServer.onChainChanged = { [weak self] in self?.tiles.forEach { $0.sendChain() } }
+        hostServer.onStateChanged = { [weak self] _ in
             guard let self = self else { return }
-            if active {
-                // Race-condition failsafe: never allow simultaneous inbound host + outbound control!
-                self.dockAllPopouts()
-                for t in self.tiles where t.connected || t.connecting {
-                    t.disconnectToStandby()
-                }
-            }
-            self.applyAutoPausePolicy()
+            // Whoever controls this Mac may go on working with the screens it shows.
+            self.tiles.forEach { $0.sendChain() }
             self.layoutWall()
             self.refreshTileUI()
-        }
-        hostServer.checkCanAcceptInbound = { [weak self] in
-            guard let self = self else { return nil }
-            if self.hasActiveOutbound() {
-                return mutualBlockReason
-            }
-            return nil
         }
         // Generate a unique cryptographic password per Mac on first run
         var initialHostPin = UserDefaults.standard.string(forKey: "LanMacHostPin") ?? ""
@@ -4669,7 +4668,7 @@ final class UnifiedAppController: NSObject, NSApplicationDelegate, NSWindowDeleg
     // Only while the big window of a connected remote screen has the keyboard.
     func updateSystemShortcuts() {
         let tile = focusedPopoutTile
-        let operating = NSApp.isActive && !hostServer.isBeingControlled
+        let operating = NSApp.isActive && ProcessInfo.processInfo.systemUptime >= shortcutsStayUntil
             && tile?.connected == true && tile?.hostControl?.inputAllowed != false
             && tile?.popoutController?.window.isKeyWindow == true && tile?.popoutController?.window.isOnActiveSpace == true
         systemShortcuts.forward(forwardShortcuts && operating)
@@ -4710,10 +4709,6 @@ final class UnifiedAppController: NSObject, NSApplicationDelegate, NSWindowDeleg
 
     func applyAutoPausePolicy(for t: RemoteTileSession) {
         guard t.connected else { return }
-        if hostServer.isBeingControlled {
-            if !t.isPaused { t.isPaused = true; t.sendSetConfig(0x06, 1) }
-            return
-        }
         if t.isPoppedOut {
             if t.popoutMinimized {
                 if !t.isPaused { t.isPaused = true; t.sendSetConfig(0x06, 1) }
@@ -4879,7 +4874,7 @@ final class UnifiedAppController: NSObject, NSApplicationDelegate, NSWindowDeleg
         if let existing = tiles.first(where: { $0.key == ip }) {
             if !name.isEmpty && existing.name == existing.host { existing.name = oneLine(name); existing.knownName = existing.name }
             if !routeInfo.isEmpty { existing.routeInfo = routeInfo }
-            if autoConnect && !existing.connected && !existing.connecting && ensureOutboundAllowed(targetName: existing.name) {
+            if autoConnect && !existing.connected && !existing.connecting {
                 setRelay(relayOnly, for: existing)
                 startConnection(existing, pin: pin)
             }
@@ -4894,7 +4889,7 @@ final class UnifiedAppController: NSObject, NSApplicationDelegate, NSWindowDeleg
         session.containerView = cv; contentView.addSubview(cv); tiles.append(session)
         if selectedTile == nil { selectedTile = session }
         layoutWall()
-        if autoConnect && ensureOutboundAllowed(targetName: session.name) {
+        if autoConnect {
             setRelay(relayOnly, for: session)
             startConnection(session, pin: pin)
         }
@@ -4932,7 +4927,6 @@ final class UnifiedAppController: NSObject, NSApplicationDelegate, NSWindowDeleg
 
     func activateTile(_ tile: RemoteTileSession) {
         selectTile(tile)
-        guard ensureOutboundAllowed(targetName: tile.name) else { return }
         if tile.connected { popOutTile(tile) }
         else if !tile.connecting {
             let saved = loadTrustedPin(key: tile.key, name: tile.knownName, except: tile.refusedPins)
@@ -5005,7 +4999,7 @@ final class UnifiedAppController: NSObject, NSApplicationDelegate, NSWindowDeleg
         alert.window.initialFirstResponder = pinField
         if alert.runModal() == .alertFirstButtonReturn {
             let p = pinField.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
-            if !p.isEmpty && ensureOutboundAllowed(targetName: tile.name) {
+            if !p.isEmpty {
                 tile.pinToRemember = saveChk.state == .on ? p : nil
                 startConnection(tile, pin: p)
             }
@@ -5085,7 +5079,6 @@ final class UnifiedAppController: NSObject, NSApplicationDelegate, NSWindowDeleg
 
     // Open an independent Big-Screen NSWindow for this device (supports MULTIPLE simultaneous Big Screens!)
     func popOutTile(_ tile: RemoteTileSession) {
-        guard ensureOutboundAllowed(targetName: tile.name) else { return }
         selectTile(tile)
 
         if tile.isPoppedOut, let pop = tile.popoutController {
@@ -5702,7 +5695,7 @@ final class UnifiedAppController: NSObject, NSApplicationDelegate, NSWindowDeleg
         let cc = NSPasteboard.general.changeCount
         guard cc != lastClipCount else { return }
         lastClipCount = cc
-        if let z = focusedPopoutTile, z.connected, !hostServer.isBeingControlled { syncLocalClipboardTo(z) }
+        if let z = focusedPopoutTile, z.connected { syncLocalClipboardTo(z) }
     }
 
     func syncLocalClipboardTo(_ tile: RemoteTileSession) {

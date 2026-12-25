@@ -44,6 +44,12 @@ import Foundation
             guard let (type, p) = readPacket(fd), let status = HostControlStatus(payload: p) else { return }
             _ = sendAll(fd, buildPacket(type, Data("\(status.canPost) \(status.main) \(status.clicks) \(status.sharp) \(status.gestures)".utf8)))
             _ = sendAll(fd, buildPacket(type, HostControlStatus(canPost: false, accessibility: true, virtual: false, main: true, clicks: 513, sharp: true, gestures: true).payload))
+        case UInt8(ascii: "L"): // Who controls this Mac, and whether that closes a circle
+            guard let (type, p) = readPacket(fd), type == PKT_CONTROL_CHAIN else { return }
+            var chain = ControlChain(me: Data("this Mac".utf8))
+            let ids = ControlChain.read(p), closed = chain.isClosed(by: ids)
+            chain.above = ids
+            _ = sendAll(fd, buildPacket(type, Data([closed ? 1 : 0]) + chain.payload))
         case UInt8(ascii: "C"): _ = readPacket(fd)
         case UInt8(ascii: "E"): _ = readPacket(fd); _ = sendAll(fd, buildPacket(PKT_HELLO_ERR, Data("稍后再试".utf8)))
         default: return

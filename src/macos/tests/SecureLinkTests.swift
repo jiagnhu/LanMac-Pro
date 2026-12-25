@@ -129,6 +129,22 @@ struct SecureLinkTests {
         memory.forget(key: "10.0.0.2", name: "mini")
         check(!memory.mustEncrypt(key: "10.0.0.2", name: "mini"), "another computer at the same address")
 
+        // C (third) controls A (first), A controls B (second)
+        let id = { (n: UInt8) in Data(repeating: n, count: 8) }
+        var first = ControlChain(me: id(1)), second = ControlChain(me: id(2)), third = ControlChain(me: id(3))
+        check(!second.isClosed(by: ControlChain.read(first.payload)), "A may control B")
+        second.above = ControlChain.read(first.payload)
+        check(first.isClosed(by: ControlChain.read(second.payload)), "B may not control A in return")
+        check(!first.isClosed(by: ControlChain.read(third.payload)), "C may control A meanwhile")
+        first.above = ControlChain.read(third.payload); second.above = ControlChain.read(first.payload)
+        check(second.above == [id(1), id(3)], "B learns about both")
+        check(third.isClosed(by: ControlChain.read(second.payload)), "B may not control C either")
+        check(first.isClosed(by: ControlChain.read(first.payload)), "nobody controls itself")
+        check(ControlChain.read(Data()).isEmpty && !first.isClosed(by: []), "earlier versions say nothing")
+        check(ControlChain.read((Data([9]) + third.payload).dropFirst()) == [id(3)] && ControlChain.read(Data(count: 15)).count == 1, "slices and leftovers")
+        check(third.isClosed(by: (10..<26).map { id($0) }) && !third.isClosed(by: (10..<25).map { id($0) }), "not without end")
+        third.above = [id(4)]; check(third.payload == id(3) + id(4), "nearest first")
+
         // Speed: must be far above the 70 Mbps the video may use
         let (v3, h3) = pair()
         let (fast, slow) = connect(v3, h3)

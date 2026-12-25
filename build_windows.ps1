@@ -123,7 +123,7 @@ if (-not [string]::IsNullOrWhiteSpace($MeshConfig) -and (Test-Path $MeshConfig))
     $cscArgs += "/resource:$resolvedMesh,LanMac.mesh"
 }
 
-$appVer = '5.2.1'
+$appVer = '5.2.2'
 $secText = Get-Content -Raw -Path "$root\src\windows\SecureLink.cs"
 if ($secText -match 'AppVersion\s*=\s*"([^"]+)"') { $appVer = $Matches[1] }
 

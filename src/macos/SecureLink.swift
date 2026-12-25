@@ -151,3 +151,21 @@ struct LinkMemory {
     // Only when the user says that this is another computer now.
     func forget(key: String, name: String) { locked { change("encryptedHosts") { $0.subtract(names(key, name)) } } }
 }
+
+// Computers may control one another in a row, but never in a circle: a click would go
+// around forever. So each one tells the computer it controls who is in control of it. Who
+// finds itself among them would close a circle. Versions before 5.2.2 never control and
+// are controlled at the same time, so no circle has one of them in it.
+struct ControlChain {
+    static let limit = 16
+    let me: Data // chosen at every start
+    var above: [Data] = [] // whoever controls this computer, nearest first
+
+    init(me: Data = Data((0..<8).map { _ in UInt8.random(in: 0...255) })) { self.me = me }
+    var payload: Data { ([me] + above).reduce(Data(), +) }
+    static func read(_ payload: Data) -> [Data] {
+        let bytes = Data(payload)
+        return (0..<bytes.count / 8).map { Data(bytes[$0 * 8..<$0 * 8 + 8]) }
+    }
+    func isClosed(by others: [Data]) -> Bool { others.contains(me) || others.count >= Self.limit }
+}

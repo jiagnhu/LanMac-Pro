@@ -473,12 +473,7 @@ internal static partial class Program
         {
             if (_hWallWnd != IntPtr.Zero) PostMessage(_hWallWnd, WM_APP_HOST_STATE, new IntPtr(active ? 1 : 0), IntPtr.Zero);
         };
-        WinHostEngine.CheckCanAcceptInbound = () =>
-        {
-            if (HasActiveOutboundSession())
-                return "对方当前正在控制其他电脑，为防双向互控死机已自动拦截（请先在对方断开控制连接后再试）";
-            return null;
-        };
+        WinHostEngine.OnChainChanged = NotifyChainChanged;
         // Generate a unique cryptographic password per computer on first run
         if (string.IsNullOrEmpty(_savedHostPin))
         {
@@ -1141,6 +1136,12 @@ internal static partial class Program
             SendPacket(PKT_KEY_EVENT, p);
         }
 
+        // On the window's thread only, so that the latest one is the last to arrive.
+        public void SendChain()
+        {
+            if (Connected && IsEncrypted) SendPacket(LanProto.PKT_CONTROL_CHAIN, WinHostEngine.ChainPayload);
+        }
+
         public void ReleaseModifiers()
         {
             EndPinch();
@@ -1336,7 +1337,8 @@ internal static partial class Program
                     if (take > 0) Buffer.BlockCopy(rawPin, 0, secret, 0, take);
                 }
 
-                int extraLen = (proofs != null) ? 13 : 0; // flags(1) + viewerId(8) + attempt(4)
+                byte[] chain = WinHostEngine.ChainPayload;
+                int extraLen = (proofs != null) ? 13 + chain.Length : 0; // flags(1) + viewerId(8) + attempt(4), ControlChain
                 byte[] hello = new byte[1 + secret.Length + 7 + extraLen];
                 hello[0] = (byte)secret.Length;
                 if (secret.Length > 0) Buffer.BlockCopy(secret, 0, hello, 1, secret.Length);
@@ -1349,6 +1351,7 @@ internal static partial class Program
                 {
                     hello[off + 7] = (byte)(Reconnecting ? 1 : 0);
                     Buffer.BlockCopy(mark, 0, hello, off + 8, 12);
+                    Buffer.BlockCopy(chain, 0, hello, off + 20, chain.Length);
                 }
 
                 if (!link.Send(PKT_HELLO_REQ, hello))
@@ -1460,12 +1463,9 @@ internal static partial class Program
                 // Opt in to v5.0 video metrics & feedback ACK gating
                 SendSetConfig(0x09, 1);
 
-                if (WinHostEngine.IsBeingControlled)
-                {
-                    IsPaused = true;
-                    SendSetConfig(0x06, 1);
-                }
-                else if (IsPoppedOut)
+                NotifyChainChanged(); // It may have changed since the greeting.
+
+                if (IsPoppedOut)
                 {
                     if (PopoutMinimized) { IsPaused = true; SendSetConfig(0x06, 1); }
                     else if (!wantMain) { SendQuality(); SendSetConfig(0x06, 0); }
@@ -1664,12 +1664,13 @@ internal static partial class Program
                     endStatus = LanProto.HostTakenReason + "（双击重新连接）";
                     return LinkEnd.Final;
                 }
+                string reasonShown = said == LanProto.LoopReason ? LanProto.LoopReason : LanProto.OldHostBusyReason;
                 if (proven && !Reconnecting)
                 {
-                    _pendingAlertText = "【防双向互控死机保护】\n\n目标设备「" + Name + "」已自动拦截本次连接：\n" + LanProto.MutualBlockReason;
+                    _pendingAlertText = "「" + Name + "」拒绝了本次连接：\n\n" + reasonShown;
                     if (_hWallWnd != IntPtr.Zero) PostMessage(_hWallWnd, WM_APP_TILE_ALERT, IntPtr.Zero, IntPtr.Zero);
                 }
-                endStatus = "已拦截: " + LanProto.MutualBlockReason;
+                endStatus = "已拦截: " + reasonShown;
                 return LinkEnd.Final;
             }
             if (said.IndexOf("不正确") >= 0 || said.IndexOf("密码错误") >= 0)
@@ -2843,7 +2844,7 @@ internal static partial class Program
             {
                 if (!string.IsNullOrEmpty(name) && existing.Name == existing.Host) existing.Name = name;
                 if (!string.IsNullOrEmpty(routeInfo)) existing.RouteInfo = routeInfo;
-                if (autoConnect && !existing.Connected && !existing.Connecting && EnsureOutboundAllowed(existing.Name)) existing.ConnectWithPin(pin);
+                if (autoConnect && !existing.Connected && !existing.Connecting) existing.ConnectWithPin(pin);
                 return existing;
             }
         }
@@ -2896,39 +2897,15 @@ internal static partial class Program
         if (_selectedTile == null) _selectedTile = tile;
 
         LayoutWall();
-        if (autoConnect && EnsureOutboundAllowed(tile.Name)) tile.ConnectWithPin(pin);
+        if (autoConnect) tile.ConnectWithPin(pin);
         RefreshWallMenu();
         UpdateWallTitle();
         return tile;
     }
 
-    private static bool HasActiveOutboundSession()
+    private static void NotifyChainChanged()
     {
-        lock (_tilesLock)
-        {
-            foreach (MacTileSession t in _tiles)
-            {
-                if (t.Connected || t.Connecting || t.IsPoppedOut) return true;
-            }
-        }
-        return false;
-    }
-
-    private static bool EnsureOutboundAllowed(string targetName)
-    {
-        if (!WinHostEngine.IsBeingControlled) return true;
-        int res = MessageBox(_hWallWnd,
-            "本机当前正在被其他电脑远程控制中！\n\n同时双向互控会导致画面套娃和键鼠死循环死机，已自动拦截。\n\n是否【断开对方对本机的控制】，改由本机主动连接「" + (targetName ?? "目标设备") + "」？\n（选「否」则保持当前被控状态）",
-            AppTitle + " - 防双向互控死机保护",
-            0x0134); // MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2
-        if (res == 6) // IDYES
-        {
-            WinHostEngine.DisconnectActiveSession();
-            RefreshWallMenu();
-            UpdateWallTitle();
-            return true;
-        }
-        return false;
+        if (_hWallWnd != IntPtr.Zero) PostMessage(_hWallWnd, WM_APP_HOST_STATE, IntPtr.Zero, IntPtr.Zero);
     }
 
     private static void DisconnectAllTiles()
@@ -2946,7 +2923,6 @@ internal static partial class Program
     {
         if (tile == null) return;
         SelectTile(tile);
-        if (!EnsureOutboundAllowed(tile.Name)) return;
         if (tile.Connected) PopOutTile(tile);
         else if (!tile.Connecting)
         {
@@ -3021,7 +2997,6 @@ internal static partial class Program
     private static void PopOutTile(MacTileSession tile)
     {
         if (tile == null) return;
-        if (!EnsureOutboundAllowed(tile.Name)) return;
         SelectTile(tile);
 
         // If already popped out: restore & focus that Big-Screen window!
@@ -4178,11 +4153,6 @@ internal static partial class Program
     private static void ApplyAutoPausePolicyForTile(MacTileSession t)
     {
         if (t == null || !t.Connected) return;
-        if (WinHostEngine.IsBeingControlled)
-        {
-            if (!t.IsPaused) { t.IsPaused = true; t.SendSetConfig(0x06, 1); }
-            return;
-        }
         if (t.IsPoppedOut)
         {
             if (t.PopoutMinimized)
@@ -4489,16 +4459,8 @@ internal static partial class Program
             }
 
             case WM_APP_HOST_STATE:
-                if (WinHostEngine.IsBeingControlled)
-                {
-                    // Race-condition failsafe: never allow simultaneous inbound host + outbound control!
-                    DockAllPopouts();
-                    foreach (MacTileSession t in _tiles)
-                    {
-                        if (t.Connected || t.Connecting) t.DisconnectToStandby();
-                    }
-                }
-                ApplyAutoPausePolicy();
+                // Whoever controls this computer may go on working with the screens it shows.
+                foreach (MacTileSession t in _tiles) t.SendChain();
                 RefreshWallMenu();
                 UpdateWallTitle();
                 return IntPtr.Zero;
@@ -4531,7 +4493,7 @@ internal static partial class Program
                     {
                         if (usedEnc) LinkMemory.Forget(pt.Key, pt.Name);
                         LinkMemory.AllowPlain(pt.Key, pt.Name);
-                        if (EnsureOutboundAllowed(pt.Name)) pt.ConnectWithPin(pt.Pin, pt.UsedSavedPin);
+                        pt.ConnectWithPin(pt.Pin, pt.UsedSavedPin);
                     }
                 }
                 return IntPtr.Zero;
@@ -4643,7 +4605,7 @@ internal static partial class Program
                 return IntPtr.Zero;
 
             case WM_CLIPBOARDUPDATE:
-                if (_focusedPopoutTile != null && _focusedPopoutTile.Connected && !WinHostEngine.IsBeingControlled)
+                if (_focusedPopoutTile != null && _focusedPopoutTile.Connected)
                     SyncLocalClipboardToTile(_focusedPopoutTile);
                 return IntPtr.Zero;
 
@@ -4837,11 +4799,6 @@ internal static partial class Program
         else if (id >= IDM_DISP_BASE && id < IDM_DISP_BASE + 8) t.SendSetConfig(0x02, (byte)(id - IDM_DISP_BASE));
     }
 
-    private static bool IsInjectedOrControlled()
-    {
-        return WinHostEngine.IsBeingControlled || GetMessageExtraInfo() == WinHostEngine.INJECTED_EXTRA_INFO;
-    }
-
     // Child Video Viewport WndProc (handles Grid click/dblclick AND independent Big-Screen interactive input!)
     private static IntPtr TileWndProc(IntPtr hWnd, uint msg, IntPtr wParam, IntPtr lParam)
     {
@@ -4865,7 +4822,6 @@ internal static partial class Program
                     ActivateTile(tile);
                     return IntPtr.Zero;
                 }
-                if (IsInjectedOrControlled()) return IntPtr.Zero;
                 if (GetFocus() != hWnd) SetFocus(hWnd);
                 tile.SendMouseBtn(0, true, lParam);
                 SetCapture(hWnd);
@@ -4878,14 +4834,13 @@ internal static partial class Program
                     SetFocus(_hWallWnd);
                     return IntPtr.Zero;
                 }
-                if (IsInjectedOrControlled()) return IntPtr.Zero;
                 if (GetFocus() != hWnd) SetFocus(hWnd);
                 tile.SendMouseBtn(0, true, lParam);
                 SetCapture(hWnd);
                 return IntPtr.Zero;
 
             case WM_LBUTTONUP:
-                if (tile.IsPoppedOut && !IsInjectedOrControlled()) { tile.SendMouseBtn(0, false, lParam); ReleaseCapture(); }
+                if (tile.IsPoppedOut) { tile.SendMouseBtn(0, false, lParam); ReleaseCapture(); }
                 return IntPtr.Zero;
 
             case WM_RBUTTONDOWN:
@@ -4895,30 +4850,29 @@ internal static partial class Program
                     ShowTileContextMenu(tile);
                     return IntPtr.Zero;
                 }
-                if (IsInjectedOrControlled()) return IntPtr.Zero;
                 if (GetFocus() != hWnd) SetFocus(hWnd);
                 tile.SendMouseBtn(1, true, lParam);
                 SetCapture(hWnd);
                 return IntPtr.Zero;
 
             case WM_RBUTTONUP:
-                if (tile.IsPoppedOut && !IsInjectedOrControlled()) { tile.SendMouseBtn(1, false, lParam); ReleaseCapture(); }
+                if (tile.IsPoppedOut) { tile.SendMouseBtn(1, false, lParam); ReleaseCapture(); }
                 return IntPtr.Zero;
 
             case WM_MBUTTONDOWN:
-                if (tile.IsPoppedOut && !IsInjectedOrControlled()) { if (GetFocus() != hWnd) SetFocus(hWnd); tile.SendMouseBtn(2, true, lParam); SetCapture(hWnd); }
+                if (tile.IsPoppedOut) { if (GetFocus() != hWnd) SetFocus(hWnd); tile.SendMouseBtn(2, true, lParam); SetCapture(hWnd); }
                 return IntPtr.Zero;
 
             case WM_MBUTTONUP:
-                if (tile.IsPoppedOut && !IsInjectedOrControlled()) { tile.SendMouseBtn(2, false, lParam); ReleaseCapture(); }
+                if (tile.IsPoppedOut) { tile.SendMouseBtn(2, false, lParam); ReleaseCapture(); }
                 return IntPtr.Zero;
 
             case WM_MOUSEMOVE:
-                if (tile.IsPoppedOut && tile.PopoutFocused && !IsInjectedOrControlled()) tile.SendMouseMove(lParam);
+                if (tile.IsPoppedOut && tile.PopoutFocused) tile.SendMouseMove(lParam);
                 return IntPtr.Zero;
 
             case WM_MOUSEWHEEL:
-                if (tile.IsPoppedOut && !IsInjectedOrControlled())
+                if (tile.IsPoppedOut)
                 {
                     short delta = unchecked((short)((wParam.ToInt64() >> 16) & 0xFFFF));
                     // Windows reports a pinch as Ctrl and the wheel, although nobody holds the key.
@@ -4932,7 +4886,7 @@ internal static partial class Program
                 return IntPtr.Zero;
 
             case WM_INPUTLANGCHANGEREQUEST: // Alt+Shift or Ctrl+Shift. The keys themselves are on their way to the remote.
-                if (!_forwardShortcuts || !tile.IsPoppedOut || !tile.Connected || !tile.PopoutFocused || IsInjectedOrControlled()) break;
+                if (!_forwardShortcuts || !tile.IsPoppedOut || !tile.Connected || !tile.PopoutFocused) break;
                 if (!tile.IsWindowsHost) tile.SendSetConfig(0x07, 2); // macOS does not know them.
                 return IntPtr.Zero;
 
@@ -4943,12 +4897,12 @@ internal static partial class Program
                 return IntPtr.Zero;
 
             case WM_MOUSEHWHEEL:
-                if (tile.IsPoppedOut && !IsInjectedOrControlled()) tile.SendWheel(0, (short)((wParam.ToInt64() >> 16) & 0xFFFF));
+                if (tile.IsPoppedOut) tile.SendWheel(0, (short)((wParam.ToInt64() >> 16) & 0xFFFF));
                 return IntPtr.Zero;
 
             case WM_KEYDOWN:
             case WM_SYSKEYDOWN:
-                if (tile.IsPoppedOut && !IsInjectedOrControlled())
+                if (tile.IsPoppedOut)
                 {
                     ushort vk = (ushort)(wParam.ToInt32() & 0xFFFF);
                     ushort scan = (ushort)((lParam.ToInt64() >> 16) & 0xFF);
@@ -4992,7 +4946,7 @@ internal static partial class Program
 
             case WM_KEYUP:
             case WM_SYSKEYUP:
-                if (tile.IsPoppedOut && !IsInjectedOrControlled())
+                if (tile.IsPoppedOut)
                 {
                     ushort vk = (ushort)(wParam.ToInt32() & 0xFFFF);
                     ushort scan = (ushort)((lParam.ToInt64() >> 16) & 0xFF);
@@ -5298,11 +5252,8 @@ internal static partial class Program
                         _pinDlgTile = null;
                         ShowWindow(hWnd, 0);
                         SetForegroundWindow(_hWallWnd);
-                        if (EnsureOutboundAllowed(target.Name))
-                        {
-                            if (savePin) SaveTrustedPin(target.Key, target.Name, pin);
-                            target.ConnectWithPin(pin, false);
-                        }
+                        if (savePin) SaveTrustedPin(target.Key, target.Name, pin);
+                        target.ConnectWithPin(pin, false);
                     }
                     else
                     {
@@ -6034,12 +5985,12 @@ internal static partial class Program
     private static IntPtr KeyboardHookProc(int nCode, IntPtr wParam, IntPtr lParam)
     {
         MacTileSession z = _focusedPopoutTile;
-        if (nCode >= 0 && z != null && z.Connected && z.PopoutFocused && !WinHostEngine.IsBeingControlled)
+        if (nCode >= 0 && z != null && z.Connected && z.PopoutFocused)
         {
-            // NEVER intercept synthetic/injected keys (breaks WinHost -> KeyboardHook feedback loop!)
+            // Leave synthetic keys of other programs alone. Those of whoever controls this computer go on to the remote.
             int flags = Marshal.ReadInt32(lParam, 8);
             IntPtr extra = Marshal.ReadIntPtr(lParam, 16);
-            if ((flags & 0x12) != 0 || extra == WinHostEngine.INJECTED_EXTRA_INFO)
+            if ((flags & 0x12) != 0 && extra != WinHostEngine.INJECTED_EXTRA_INFO)
                 return CallNextHookEx(_hKbHook, nCode, wParam, lParam);
 
             int vk = Marshal.ReadInt32(lParam);
@@ -6837,7 +6788,6 @@ internal static partial class Program
     [DllImport("user32.dll")] static extern IntPtr BeginPaint(IntPtr h, out PAINTSTRUCT ps);
     [DllImport("user32.dll")] static extern bool EndPaint(IntPtr h, ref PAINTSTRUCT ps);
     [DllImport("user32.dll")] static extern short GetAsyncKeyState(int vk);
-    [DllImport("user32.dll")] static extern IntPtr GetMessageExtraInfo();
     [DllImport("user32.dll")] static extern IntPtr LoadCursor(IntPtr hInst, IntPtr name);
     [DllImport("user32.dll")] static extern IntPtr SetCursor(IntPtr hCursor);
     [DllImport("user32.dll")] static extern bool TrackMouseEvent(ref TRACKMOUSEEVENT lpEventTrack);

@@ -24,6 +24,8 @@ cat tests/Connection.swift >> "$dir/main.swift"
 sed -e 's|\[0\].appendingPathComponent("com.lanmac.desk/Transfers", isDirectory: true)|[0].appendingPathComponent("com.lanmac.desk.test", isDirectory: true)|' \
     -e 's/NSPasteboard = \.general/NSPasteboard = hostBoard/' \
     -e 's|FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask)|[testFolder]|' FileExchange.swift > "$dir/FileExchange.swift"
+# Both ends are in one process here. The app plays what it records.
+sed 's/excludesCurrentProcessAudio = false/excludesCurrentProcessAudio = true/' RemoteAudio.swift > "$dir/RemoteAudio.swift"
 if grep -Eq 'excludingWindows:|NSPasteboard\.general|CGRequest|wakeDisplayNudge\(\)$|= 3890' "$dir/main.swift"; then echo "Refusing to run an unrestricted test" >&2; exit 1; fi
 grep -q 'try await testFilter(display)' "$dir/main.swift"
 grep -q 'testGestures.append(step)' "$dir/main.swift"
@@ -31,7 +33,7 @@ if grep -q '\.general' "$dir/FileExchange.swift"; then echo "Refusing to use the
 grep -q 'static let store = \[testFolder\]\[0\]' "$dir/FileExchange.swift"
 clang -fobjc-arc -fmodules -fmodules-cache-path="$dir/modules" -c VirtualDisplay.m -o "$dir/bridge.o"
 swiftc -module-cache-path "$dir/modules" -import-objc-header VirtualDisplay.h "$dir/main.swift" "$dir/FileExchange.swift" \
-    CapturePolicy.swift DirectLink.swift Reconnect.swift RemoteAudio.swift SecureLink.swift TrackpadGestures.swift "$dir/bridge.o" -framework AppKit -framework CoreGraphics -o "$dir/connection-test"
+    CapturePolicy.swift DirectLink.swift Reconnect.swift "$dir/RemoteAudio.swift" SecureLink.swift TrackpadGestures.swift "$dir/bridge.o" -framework AppKit -framework CoreGraphics -o "$dir/connection-test"
 # One part after another: macOS does not list displays reliably while several virtual
 # ones come and go.
 run() {
@@ -47,7 +49,7 @@ with wave.open(sys.argv[1], "wb") as f:
     f.writeframes(b"".join(struct.pack("<h", round(33 * math.sin(2 * math.pi * 1000 * n / 48000))) for n in range(48000 * 5)))
 PY
 port=47900
-for part in ${LANMAC_TEST_PARTS:-1 2 3 4}; do run "$part" "$port"; port=$((port + 10)); done
+for part in ${LANMAC_TEST_PARTS:-chain 1 2 3 4}; do run "$part" "$port"; port=$((port + 10)); done
 grep -hE 'PASS|FAIL|failed|stopped|Fatal' "$dir"/work-*/log || true
 if grep -q FAIL "$dir"/work-*/log; then
     if [ -n "${LANMAC_TEST_LOGS:-}" ]; then cat "$dir"/work-*/log > "$LANMAC_TEST_LOGS"; fi

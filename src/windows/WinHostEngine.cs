@@ -59,7 +59,9 @@ internal static class WinHostEngine
     public static readonly IntPtr INJECTED_EXTRA_INFO = new IntPtr(0x4C414E4D);
 
     public static Action<bool, string> OnBeingControlledChanged;
-    public static Func<string> CheckCanAcceptInbound;
+    public static Action OnChainChanged;
+    private static readonly ControlChain _chain = new ControlChain();
+    public static byte[] ChainPayload { get { return _chain.Payload; } }
     public static bool IsEnabled { get { return _enabled; } }
     public static bool IsBeingControlled { get { return _beingControlled; } }
     public static bool IsEncryptedSession { get { return _encryptedSession; } }
@@ -164,12 +166,26 @@ internal static class WinHostEngine
         bool changed = (_beingControlled != active) || (_controllerAddr != addr);
         _beingControlled = active;
         _controllerAddr = addr ?? "";
-        if (!active) _encryptedSession = false;
+        if (!active) { _encryptedSession = false; _chain.SetAbove(new byte[0]); }
         if (changed)
         {
             Action<bool, string> cb = OnBeingControlledChanged;
             if (cb != null) cb(active, _controllerAddr);
         }
+    }
+
+    // The viewer has got a controller of its own, or lost it. False if that closes a circle.
+    private static bool UpdateChain(WinClientSession sess, byte[] above)
+    {
+        if (_chain.IsClosedBy(above)) return false;
+        lock (_lock)
+        {
+            if (_activeSession != sess) return true;
+            _chain.SetAbove(above);
+        }
+        Action cb = OnChainChanged;
+        if (cb != null) cb();
+        return true;
     }
 
     // Otherwise programs started here, like the tunnel, keep the port open after this one ends.
@@ -368,20 +384,6 @@ internal static class WinHostEngine
                     continue;
                 }
 
-                // Layer 1 Anti-Deadlock Guard: reject reverse/mutual control while THIS machine is actively controlling others!
-                Func<string> checkCb = CheckCanAcceptInbound;
-                if (checkCb != null)
-                {
-                    string blockReason = checkCb();
-                    if (!string.IsNullOrEmpty(blockReason))
-                    {
-                        channel.Send(PKT_HELLO_ERR, Encoding.UTF8.GetBytes(blockReason));
-                        channel.Dispose();
-                        tcp.Close();
-                        continue;
-                    }
-                }
-
                 int off = 1 + pinLen;
                 int rem = payload.Length - off;
                 byte[] viewerId = null;
@@ -393,6 +395,15 @@ internal static class WinHostEngine
                     viewerId = new byte[8];
                     Buffer.BlockCopy(payload, off + 8, viewerId, 0, 8);
                     attemptNum = ((uint)payload[off + 16] << 24) | ((uint)payload[off + 17] << 16) | ((uint)payload[off + 18] << 8) | payload[off + 19];
+                }
+
+                byte[] above = ControlChain.Read(payload, off + 20);
+                if (_chain.IsClosedBy(above))
+                {
+                    channel.Send(PKT_HELLO_ERR, Encoding.UTF8.GetBytes(LanProto.LoopReason));
+                    channel.Dispose();
+                    tcp.Close();
+                    continue;
                 }
 
                 WinClientSession prev, stopping;
@@ -472,12 +483,15 @@ internal static class WinHostEngine
                 lock (_lock)
                 {
                     _activeSession = sess;
+                    _chain.SetAbove(above);
                     _activeViewer = viewerId;
                     _activeAttempt = attemptNum;
                     _encryptedSession = channel.IsEncrypted;
                 }
                 channel = null; // Ownership transferred to sess
                 SetControlledState(true, remoteIp);
+                Action chainChanged = OnChainChanged; // Through the tunnel every viewer has the same address.
+                if (chainChanged != null) chainChanged();
                 sess.StartAsync(() =>
                 {
                     bool cleared = false;
@@ -1963,6 +1977,9 @@ internal static class WinHostEngine
                                     lock (_stateLock) { _lastClipText = txt; _lastClipSeq = GetClipboardSequenceNumber(); }
                                 }
                             }
+                            break;
+                        case LanProto.PKT_CONTROL_CHAIN:
+                            if (!UpdateChain(this, ControlChain.Read(p, 0))) ThreadPool.QueueUserWorkItem(_ => End(1));
                             break;
                         case PKT_PING:
                             EnqueuePacket(PKT_PONG, p, 0);

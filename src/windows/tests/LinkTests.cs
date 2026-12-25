@@ -17,7 +17,8 @@ internal static class LinkTests
 
     private static int Main(string[] args)
     {
-        Curve(); Memory(); Policy(); Channel();
+        Curve(); Memory(); Policy(); Channel(); Chain();
+        if (args.Length > 1) SwiftChain(args[0], int.Parse(args[1]));
         if (args.Length > 1) Swift(args[0], int.Parse(args[1]));
         if (args.Length > 1) { Metrics(args[0], int.Parse(args[1])); Status(args[0], int.Parse(args[1])); }
         UpdateTests.Run(Path.GetTempPath(), File.ReadAllBytes("/tmp/new.exe"), File.ReadAllBytes("/tmp/other.exe"));
@@ -40,6 +41,43 @@ internal static class LinkTests
     {
         TcpListener l = new TcpListener(IPAddress.Loopback, 0); l.Start();
         a = Open("127.0.0.1", ((IPEndPoint)l.LocalEndpoint).Port); b = l.AcceptSocket(); l.Stop();
+    }
+
+    private static byte[] Id(byte n) { byte[] id = new byte[8]; for (int i = 0; i < 8; i++) id[i] = n; return id; }
+    // C controls A, A controls B
+    private static void Chain()
+    {
+        ControlChain a = new ControlChain(Id(1)), b = new ControlChain(Id(2)), c = new ControlChain(Id(3));
+        Check(!b.IsClosedBy(a.Payload), "A may control B");
+        b.SetAbove(a.Payload);
+        Check(a.IsClosedBy(b.Payload) && !a.IsClosedBy(c.Payload), "B may not control A in return, but C may");
+        a.SetAbove(c.Payload); b.SetAbove(a.Payload);
+        Check(c.IsClosedBy(b.Payload) && Same(b.Payload, Join(Id(2), Join(Id(1), Id(3)))), "nor may B control C");
+        Check(a.IsClosedBy(a.Payload) && !a.IsClosedBy(new byte[0]), "nobody controls itself, earlier versions say nothing");
+        Check(ControlChain.Read(new byte[7], 20).Length == 0 && ControlChain.Read(null, 0).Length == 0 && Same(ControlChain.Read(Join(new byte[20], Join(Id(4), new byte[5])), 20), Id(4)), "whole names only");
+        byte[] many = new byte[0]; for (byte i = 10; i < 25; i++) many = Join(many, Id(i));
+        Check(!c.IsClosedBy(many) && c.IsClosedBy(Join(many, Id(25))), "not without end");
+        a.SetAbove(new byte[0]); Check(Same(a.Payload, Id(1)), "alone again");
+    }
+    // The Mac adds itself to what it is told, and says whether that closes a circle.
+    private static void SwiftChain(string address, int port)
+    {
+        ControlChain me = new ControlChain(Id(3)); me.SetAbove(Id(4));
+        byte[] macId = null;
+        foreach (bool closes in new bool[] { false, true })
+        {
+            using (Socket s = Open(address, port))
+            {
+                s.Send(new byte[] { (byte)'L' });
+                byte type = 0; byte[] p = null;
+                Check(LanProto.SendAll(s, LanProto.BuildPacket(LanProto.PKT_CONTROL_CHAIN, closes ? Join(me.Payload, macId) : me.Payload)) && LanProto.ReadPacket(s, out type, out p) && type == LanProto.PKT_CONTROL_CHAIN, "the Mac answers");
+                Check((p[0] == 1) == closes, "the Mac sees a circle only if there is one");
+                byte[] got = ControlChain.Read(p, 1);
+                macId = Slice(got, 0); Array.Resize(ref macId, 8);
+                Check(me.IsClosedBy(got), "and Windows sees itself in its answer");
+                if (!closes) Check(Same(Slice(got, 8), me.Payload), "nearest first");
+            }
+        }
     }
 
     // RFC 7748, sections 5.2 and 6.1

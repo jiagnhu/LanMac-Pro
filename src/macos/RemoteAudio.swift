@@ -191,7 +191,7 @@ final class HostAudio: NSObject, SCStreamOutput, SCStreamDelegate {
                 guard let display = content.displays.first else { throw CocoaError(.featureUnsupported) }
                 let cfg = SCStreamConfiguration()
                 cfg.capturesAudio = true
-                cfg.excludesCurrentProcessAudio = true
+                cfg.excludesCurrentProcessAudio = false // It may be playing the sound of the next computer.
                 cfg.sampleRate = Int(AudioCode.rate)
                 cfg.channelCount = 2
                 cfg.width = 2; cfg.height = 2 // The picture is not used.

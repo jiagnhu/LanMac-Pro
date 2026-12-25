@@ -16,7 +16,7 @@ using Microsoft.Win32;
 //   - Framing: PKT_SEALED (0x50) carrying AES-256-GCM(nonce=0x00000000||BE64(seq), plaintext=[type||payload]) || tag16
 internal static class LanProto
 {
-    public const string AppVersion = "5.2.1";
+    public const string AppVersion = "5.2.2";
 
     public const byte PKT_HELLO_REQ      = 0x01;
     public const byte PKT_HELLO_OK       = 0x02;
@@ -41,6 +41,7 @@ internal static class LanProto
     public const byte PKT_AUDIO          = 0x33;
     public const byte PKT_DROP           = 0x34;
     public const byte PKT_GESTURE        = 0x26; // see TrackpadGestures.swift
+    public const byte PKT_CONTROL_CHAIN  = 0x27; // from the viewer, see ControlChain
     public const byte PKT_PING           = 0x40;
     public const byte PKT_PONG           = 0x41;
     public const byte PKT_BYE            = 0x42;
@@ -48,7 +49,8 @@ internal static class LanProto
 
     public const int MaxPacketBytes = 8 * 1024 * 1024;
     public const string HostTakenReason = "另一台电脑正在控制它";
-    public const string MutualBlockReason = "对方当前正在控制其他电脑，为防双向互控死机已自动拦截（请先在对方断开控制连接后再试）";
+    public const string LoopReason = "对方正在直接或间接控制本机，为防互控死循环已拦截";
+    public const string OldHostBusyReason = "对方正在控制其他电脑。它的版本较旧，更新到 5.2.2 后就能同时被控制"; // They say it in other words.
 
     [DllImport("kernel32.dll")]
     private static extern ulong GetTickCount64();
@@ -983,4 +985,47 @@ internal struct HostPrivacyState
         state.Active = (payload[1] & 2) != 0;
         return true;
     }
+}
+
+// Computers may control one another in a row, but never in a circle. See SecureLink.swift.
+public sealed class ControlChain
+{
+    public const int Limit = 16;
+    private readonly object _lock = new object();
+    private readonly byte[] _me;
+    private byte[] _above = new byte[0]; // whoever controls this computer, nearest first
+
+    public ControlChain() { _me = new byte[8]; using (var rng = new RNGCryptoServiceProvider()) rng.GetBytes(_me); }
+    public ControlChain(byte[] me) { _me = me; }
+
+    public byte[] Payload
+    {
+        get
+        {
+            byte[] above; lock (_lock) above = _above;
+            byte[] all = new byte[8 + above.Length];
+            Buffer.BlockCopy(_me, 0, all, 0, 8);
+            Buffer.BlockCopy(above, 0, all, 8, above.Length);
+            return all;
+        }
+    }
+    // Whole names only.
+    public static byte[] Read(byte[] p, int from)
+    {
+        int count = p == null ? 0 : Math.Max(0, p.Length - from) / 8 * 8;
+        byte[] ids = new byte[count];
+        if (count > 0) Buffer.BlockCopy(p, from, ids, 0, count);
+        return ids;
+    }
+    public bool IsClosedBy(byte[] others)
+    {
+        for (int i = 0; i + 8 <= others.Length; i += 8)
+        {
+            int same = 0;
+            while (same < 8 && others[i + same] == _me[same]) same++;
+            if (same == 8) return true;
+        }
+        return others.Length / 8 >= Limit;
+    }
+    public void SetAbove(byte[] others) { lock (_lock) _above = others; }
 }

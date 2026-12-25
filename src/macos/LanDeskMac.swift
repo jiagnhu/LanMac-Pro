@@ -4318,6 +4318,10 @@ final class UnifiedAppController: NSObject, NSApplicationDelegate, NSWindowDeleg
     var directIp: String? = nil
     var cmdAsCtrlForWin = true
     private let systemShortcuts = SystemShortcuts()
+    private lazy var inputSourceKeys = InputSourceKeys(byMouse: { [weak self] in
+        CGEventSource.secondsSinceLastEventType(.combinedSessionState, eventType: .leftMouseUp) < 1
+            && NSWindow.windowNumber(at: NSEvent.mouseLocation, belowWindowWithWindowNumber: 0) != self?.focusedPopoutTile?.popoutController?.window.windowNumber
+    }, act: { [weak self] in self?.focusedPopoutTile?.sendSetConfig(0x07, 2) })
     private lazy var systemGestures = SystemGestures { [weak self] in self?.focusedPopoutTile?.sendDesktopAction($0) }
     private var forwardGestures = UserDefaults.standard.object(forKey: "forwardSystemGestures") as? Bool ?? true
     private var forwardShortcuts = UserDefaults.standard.object(forKey: "forwardSystemShortcuts") as? Bool ?? true
@@ -4661,7 +4665,7 @@ final class UnifiedAppController: NSObject, NSApplicationDelegate, NSWindowDeleg
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { return true }
 
     func applicationDidBecomeActive(_ notification: Notification) { updateSystemShortcuts() }
-    func applicationDidResignActive(_ notification: Notification) { systemShortcuts.forward(false); systemGestures.forward(false) }
+    func applicationDidResignActive(_ notification: Notification) { systemShortcuts.forward(false); inputSourceKeys.forward(false); systemGestures.forward(false) }
     // Only while the big window of a connected remote screen has the keyboard.
     func updateSystemShortcuts() {
         let tile = focusedPopoutTile
@@ -4669,6 +4673,7 @@ final class UnifiedAppController: NSObject, NSApplicationDelegate, NSWindowDeleg
             && tile?.connected == true && tile?.hostControl?.inputAllowed != false
             && tile?.popoutController?.window.isKeyWindow == true && tile?.popoutController?.window.isOnActiveSpace == true
         systemShortcuts.forward(forwardShortcuts && operating)
+        inputSourceKeys.forward(forwardShortcuts && operating)
         systemGestures.forward(forwardGestures && operating)
     }
     // After an update or when the Mac restarts, viewers wait for this app to come back.
@@ -4677,7 +4682,7 @@ final class UnifiedAppController: NSObject, NSApplicationDelegate, NSWindowDeleg
         relaunching || NSAppleEventManager.shared().currentAppleEvent?.attributeDescriptor(forKeyword: AEKeyword(kAEQuitReason)) != nil
     }
     func applicationWillTerminate(_ notification: Notification) {
-        systemShortcuts.forward(false); systemGestures.forward(false)
+        systemShortcuts.forward(false); inputSourceKeys.forward(false); systemGestures.forward(false)
         hostServer.stop(restarting: comesBack)
         closeAllTiles()
         stopManagedEasyTier()

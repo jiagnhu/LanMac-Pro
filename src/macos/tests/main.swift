@@ -400,6 +400,29 @@ policy = ReconnectPolicy(); policy.connected(at: 0)
 _ = policy.wait(after: .lost, at: 20); _ = policy.wait(after: .lost, at: 30); policy.connected(at: 40)
 check(policy.wait(after: .restarting, at: 900) == 0.5, "a connection that lasted starts from the beginning")
 
+// Switching the input source of this Mac, with nothing real behind it
+var source = "ABC", passedOn = 0, chosen = false, selectable = true, moment = 0.0
+let sources = InputSourceKeys(current: { source }, select: { if selectable { source = $0 }; return selectable }, clock: { moment }, byMouse: { chosen }, act: { passedOn += 1 })
+func switches(to new: String) { source = new; sources.changed() }
+switches(to: "Pinyin")
+check(source == "Pinyin" && passedOn == 0, "without a remote screen the keys belong to this Mac")
+source = "ABC"; sources.forward(true); moment = 0.2; switches(to: "Pinyin")
+check(source == "Pinyin" && passedOn == 0, "the window's own input source is no key press")
+moment = 5; switches(to: "ABC")
+check(source == "Pinyin" && passedOn == 1, "a key switches the remote and not this Mac")
+sources.changed()
+check(source == "Pinyin" && passedOn == 1, "taking it back is not passed on")
+moment = 5.1; switches(to: "ABC")
+check(source == "Pinyin" && passedOn == 1, "one press that is reported twice")
+moment = 6; sources.forward(true); switches(to: "ABC")
+check(source == "Pinyin" && passedOn == 2, "again")
+chosen = true; switches(to: "ABC"); chosen = false
+check(source == "ABC" && passedOn == 2, "the menu of this Mac is for this Mac")
+selectable = false; moment = 7; switches(to: "Pinyin"); moment = 8; switches(to: "ABC"); selectable = true
+check(passedOn == 4, "every press counts even if it cannot be taken back")
+sources.forward(false); switches(to: "Pinyin")
+check(source == "Pinyin" && passedOn == 4, "afterwards the keys are back")
+
 if CommandLine.arguments.count == 3, CommandLine.arguments[1] == "--print-config" {
     print(meshConfig(hostname: "check", network: "check", secret: "check", relayOnly: CommandLine.arguments[2] == "relay"))
     exit(0)

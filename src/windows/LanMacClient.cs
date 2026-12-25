@@ -77,6 +77,7 @@ internal static partial class Program
     private const uint WM_SYSKEYUP = 0x0105;
     private const uint WM_COMMAND = 0x0111;
     private const uint WM_TIMER = 0x0113;
+    private const uint WM_INPUTLANGCHANGEREQUEST = 0x0050;
     private const uint WM_CTLCOLOREDIT = 0x0133;
     private const uint WM_CTLCOLORLISTBOX = 0x0134;
     private const uint WM_CTLCOLORSTATIC = 0x0138;
@@ -4928,6 +4929,11 @@ internal static partial class Program
                     }
                     else tile.SendWheel(delta, 0);
                 }
+                return IntPtr.Zero;
+
+            case WM_INPUTLANGCHANGEREQUEST: // Alt+Shift or Ctrl+Shift. The keys themselves are on their way to the remote.
+                if (!_forwardShortcuts || !tile.IsPoppedOut || !tile.Connected || !tile.PopoutFocused || IsInjectedOrControlled()) break;
+                if (!tile.IsWindowsHost) tile.SendSetConfig(0x07, 2); // macOS does not know them.
                 return IntPtr.Zero;
 
             case WM_TIMER:

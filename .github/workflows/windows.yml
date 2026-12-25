@@ -1,0 +1,56 @@
+# Packages the Windows app. Started by hand, and publishes nothing: the package is an
+# artifact of the run, to be tried before it is added to a release.
+name: Windows package
+on:
+  workflow_dispatch:
+    inputs:
+      notes:
+        description: What is new, as the app shows it before an update
+        required: true
+permissions:
+  contents: read
+jobs:
+  package:
+    runs-on: windows-2022
+    timeout-minutes: 20
+    defaults:
+      run:
+        shell: powershell
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Package
+        env:
+          NOTES: ${{ inputs.notes }}
+        run: |
+          New-Item -ItemType Directory -Force dist | Out-Null
+          [IO.File]::WriteAllText("$PWD\dist\notes.md", $env:NOTES)
+          .\release_win.ps1 -NotesFile dist\notes.md
+          Get-Content -Encoding UTF8 dist\latest-win.json
+      - name: Start the app once
+        run: |
+          Expand-Archive (Get-Item dist\*-win-x64.zip) "$env:RUNNER_TEMP\try"
+          $app = Start-Process "$env:RUNNER_TEMP\try\LanMacPro.exe" -PassThru
+          Start-Sleep 15
+          Add-Type -AssemblyName System.Windows.Forms, System.Drawing
+          $area = [Windows.Forms.Screen]::PrimaryScreen.Bounds
+          $picture = New-Object Drawing.Bitmap $area.Width, $area.Height
+          [Drawing.Graphics]::FromImage($picture).CopyFromScreen($area.Location, [Drawing.Point]::Empty, $area.Size)
+          $picture.Save("$PWD\dist\screen.png")
+          $app.Refresh()
+          if ($app.HasExited) { throw "The app ended with exit code $($app.ExitCode)" }
+          "Window: '$($app.MainWindowTitle)', responding: $($app.Responding)"
+          if (-not $app.Responding -or -not $app.MainWindowTitle) { throw "No working window" }
+          $listener = Get-NetTCPConnection -State Listen -LocalPort 38900 -ErrorAction SilentlyContinue
+          if (-not $listener) { throw "The app does not wait for connections" }
+          "Waiting for connections on port 38900"
+          Stop-Process -Id $app.Id
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: LanMac-Pro-windows
+          path: |
+            dist/*-win-x64.zip
+            dist/latest-win.json
+            dist/screen.png

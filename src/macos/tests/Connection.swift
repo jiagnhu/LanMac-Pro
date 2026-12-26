@@ -65,6 +65,8 @@ final class UnifiedAppController {
     func onTileStateChanged() { refreshTileUI() }
     func refreshTileUI() { for v in viewers { v.updateAudio() } }
     func showMutualBlockedAlert(target: String, reason: String) { alerts.append(reason) }
+    var remembered: [String] = []
+    func rememberDevice(_ tile: RemoteTileSession) { remembered.append(tile.name) }
     func saveTrustedPin(key: String, name: String, pin: String) { savedPins.append(pin) }
     func showConnectPinAlert(for tile: RemoteTileSession, expiredSaved: Bool = false) { pinQuestions += 1 }
     func askForPlain(_ tile: RemoteTileSession, usedEncryptionBefore: Bool) { plainQuestions.append(usedEncryptionBefore) }
@@ -125,7 +127,7 @@ private func run() throws {
     let server = MacHostServer(), proxy = Proxy(port: DEFAULT_PORT + 2)
     func viewer(_ name: String, port: UInt16? = nil) -> RemoteTileSession {
         DispatchQueue.main.sync {
-            let v = RemoteTileSession(key: name, host: "127.0.0.1", port: port ?? proxy.port, pin: "", name: name, routeInfo: "", wanMode: false, useSocks5: false, startZoomed: true, isWanAutoDiscovered: false, controller: controller)
+            let v = RemoteTileSession(key: name, host: "127.0.0.1", port: port ?? proxy.port, pin: "", name: name, routeInfo: "", wanMode: false, useSocks5: false, startZoomed: true, discovered: false, controller: controller)
             v.containerView = box; v.popoutController = big; v.isPoppedOut = true; v.isZoomed = true
             viewers.append(v)
             return v
@@ -363,6 +365,7 @@ private func run() throws {
     for fd in crowd { close(fd) }
     usleep(200_000)
     pass("late, cancelled and surplus attempts do no harm")
+    let known = main { controller.remembered }.count
     main { two.pinToRemember = "k7m4p9x3"; two.connectWithPin("k7m4p9x3") }
     wait("wrong PIN", 4) { !two.connecting && two.statusText.contains("不正确") }
     check(main { controller.savedPins }.isEmpty, "a wrong PIN is not saved")
@@ -373,6 +376,7 @@ private func run() throws {
     main { two.pinToRemember = pin; two.connectWithPin(pin) }
     let took = wait("right PIN, next to a silent client", 3) { two.connected }
     wait("saved") { main { controller.savedPins } == [pin] }
+    check(main { controller.remembered }.count == known + 1, "remembered once it works, and not before")
     picture(two)
     if ProcessInfo.processInfo.environment["LANMAC_TEST_NO_PICTURE"] != "1" {
         // Someone else connects while this one is away.

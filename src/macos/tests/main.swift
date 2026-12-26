@@ -417,6 +417,41 @@ ResumedScreen.leave(screens, at: 100, on: note); ResumedScreen.leave([], at: 110
 check(ResumedScreen.take(at: 130, from: note).isEmpty, "the latest one counts")
 NSPasteboard(name: note).releaseGlobally()
 
+// Computers in the local network, and those that this one has been connected to
+func answers(_ list: [(String, String)]) -> [LanHost] { list.compactMap { LanHost(reply: $0.0, ip: $0.1) } }
+let pc = LanHost(reply: "LANMAC_HOST|[Win] PC|38900|b2", ip: "192.168.1.7")
+check(pc?.name == "PC" && pc?.windows == true && pc?.id == "b2" && LanHost(reply: "LANMAC_DISCOVER", ip: "1.1.1.1") == nil, "who answered")
+check(answers([("LANMAC_HOST|[Mac] old", "1.1.1.1")]).first?.id == nil, "hosts before 4.5 have no ID")
+let heard = answers([("LANMAC_HOST|[Win] PC|38900|b2", "192.168.1.7"), ("LANMAC_HOST|[Mac] me|38900|me", "192.168.1.2"), ("LANMAC_HOST|[Mac] me|38900|me", "192.168.1.3"),
+                     ("LANMAC_HOST|[Mac] Air|38900|a1", "192.168.1.9"), ("LANMAC_HOST|[Win] PC|38900|b2", "192.168.1.8")])
+check(LanHost.others(heard, me: "me", myIP: "192.168.1.2", using: []).map(\.ip) == ["192.168.1.9", "192.168.1.7"], "neither this Mac nor anything twice")
+check(LanHost.others(heard, me: "me", myIP: "192.168.1.2", using: ["192.168.1.8"]).map(\.ip) == ["192.168.1.9", "192.168.1.8"], "the address in use is kept")
+check(meshName("My Mac/2") == "my-mac-2", "the same computer in the mesh")
+
+func device(_ key: String, _ id: String?, _ name: String, windows: Bool = false) -> KnownDevice { KnownDevice(key: key, id: id, name: name, windows: windows, wan: false, relay: false) }
+let inMesh: (String) -> Bool = { $0.hasPrefix("10.126.126.") }
+var known = KnownDevices()
+known.remember(device("192.168.1.5", "a1", "Air")); known.remember(device("192.168.1.6", nil, "PC", windows: true)); known.remember(device("192.168.1.5", nil, "Air"))
+check(known.list.map(\.key) == ["192.168.1.5", "192.168.1.6"] && known.list[0].id == "a1", "remembered once, the latest first")
+let suite = "lanmac.test.known", store = UserDefaults(suiteName: suite)!
+store.removePersistentDomain(forName: suite)
+check(KnownDevices(from: store).list.isEmpty, "nothing at first")
+known.save(to: store)
+check(KnownDevices(from: store) == known, "still known after a restart")
+store.removePersistentDomain(forName: suite)
+check(known.follow(heard, isMesh: inMesh, busy: { _ in true }).isEmpty, "not while it is connected")
+let moves = known.follow(heard, isMesh: inMesh, busy: { _ in false })
+check(moves.map(\.from.key) == ["192.168.1.5", "192.168.1.6"] && known.list.map(\.key) == ["192.168.1.9", "192.168.1.7"] && known.list[1].id == "b2", "found at its new address")
+check(known.follow(heard, isMesh: inMesh, busy: { _ in false }).isEmpty && known.follow([], isMesh: inMesh, busy: { _ in false }).isEmpty && known.list.count == 2, "stays when nothing has changed, or when it is off")
+known = KnownDevices(); known.remember(device("192.168.1.9", nil, "Air")); known.remember(device("10.126.126.3", "b2", "PC", windows: true)); known.remember(device("192.168.1.20:38901", "b2x", "PC", windows: true))
+check(known.follow(heard, isMesh: inMesh, busy: { _ in false }).isEmpty && known.list.last?.id == "a1", "learns the ID, and leaves the mesh and forwarded ports alone")
+known = KnownDevices(); known.remember(device("192.168.1.9", "gone", "Other")); known.remember(device("192.168.1.5", "a1", "Air"))
+check(known.follow(heard, isMesh: inMesh, busy: { _ in false }).count == 1 && known.list == [device("192.168.1.9", "a1", "Air")], "an address belongs to one")
+for i in 0..<40 { known.remember(device("192.168.2.\(i)", nil, "x")) }
+check(known.list.count == KnownDevices.limit && known.list[0].key == "192.168.2.39", "not without end")
+known.forget("192.168.2.39")
+check(known.list[0].key == "192.168.2.38", "forgotten")
+
 // Switching the input source of this Mac, with nothing real behind it
 var source = "ABC", passedOn = 0, chosen = false, selectable = true, moment = 0.0
 let sources = InputSourceKeys(current: { source }, select: { if selectable { source = $0 }; return selectable }, clock: { moment }, byMouse: { chosen }, act: { passedOn += 1 })

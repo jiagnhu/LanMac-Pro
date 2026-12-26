@@ -7,6 +7,7 @@ using System.Net.Sockets;
 using System.Runtime.InteropServices;
 using System.Text;
 using System.Threading;
+using Microsoft.Win32;
 
 // WinHostEngine - Embeddable native Windows Remote Host module (0% GPU when idle!)
 // Compiled directly into the unified LanMacClient.exe so ONE single app acts as BOTH Controller AND Host.
@@ -47,7 +48,23 @@ internal static class WinHostEngine
     private static string _controllerAddr = "";
     private static string _pin = "";
     private static string _hostName = Environment.MachineName;
-    private static readonly string _hostId = Guid.NewGuid().ToString("N").Substring(0, 16);
+    // Identifies this computer on every network it is reachable on. Not a secret.
+    internal static readonly string HostId = LoadHostId();
+    private static string LoadHostId()
+    {
+        string made = Guid.NewGuid().ToString("N").Substring(0, 16);
+        try
+        {
+            using (RegistryKey k = Registry.CurrentUser.CreateSubKey(@"Software\LanMac"))
+            {
+                string id = k.GetValue("HostId") as string;
+                if (!string.IsNullOrEmpty(id)) return id;
+                k.SetValue("HostId", made);
+            }
+        }
+        catch (Exception) { }
+        return made;
+    }
     private static TcpListener _listener;
     private static UdpClient _udp;
     private static WinClientSession _activeSession;
@@ -192,23 +209,28 @@ internal static class WinHostEngine
     internal static void KeepToItself(Socket socket) { try { SetHandleInformation(socket.Handle, 1, 0); } catch (Exception) { } }
     [DllImport("kernel32.dll")] private static extern bool SetHandleInformation(IntPtr handle, uint mask, uint flags);
 
+    // Windows reports that an earlier answer found nobody (SIO_UDP_CONNRESET) as an error of
+    // the next Receive.
+    internal static void IgnoreUnreachable(Socket socket) { try { socket.IOControl(unchecked((int)0x9800000C), new byte[4], null); } catch (Exception) { } }
+
     private static void UdpDiscoveryLoop()
     {
         try
         {
             UdpClient udp = new UdpClient();
             KeepToItself(udp.Client);
+            IgnoreUnreachable(udp.Client);
             udp.Client.SetSocketOption(SocketOptionLevel.Socket, SocketOptionName.ReuseAddress, true);
             udp.Client.Bind(new IPEndPoint(IPAddress.Any, UdpDiscoveryPort));
             lock (_lock) { _udp = udp; }
             string safeName = (_hostName ?? "Windows").Replace('|', ' ');
-            byte[] reply = Encoding.UTF8.GetBytes("LANMAC_HOST|[Win] " + safeName + "|" + TcpPort + "|" + _hostId);
+            byte[] reply = Encoding.UTF8.GetBytes("LANMAC_HOST|[Win] " + safeName + "|" + TcpPort + "|" + HostId);
             while (_enabled)
             {
                 IPEndPoint remote = new IPEndPoint(IPAddress.Any, 0);
                 byte[] data = udp.Receive(ref remote);
                 if (Encoding.UTF8.GetString(data).StartsWith("LANMAC_DISCOVER"))
-                    udp.Send(reply, reply.Length, remote);
+                    try { udp.Send(reply, reply.Length, remote); } catch (SocketException) { } // e.g. it has left the network
             }
         }
         catch { }

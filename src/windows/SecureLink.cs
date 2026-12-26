@@ -16,7 +16,7 @@ using Microsoft.Win32;
 //   - Framing: PKT_SEALED (0x50) carrying AES-256-GCM(nonce=0x00000000||BE64(seq), plaintext=[type||payload]) || tag16
 internal static class LanProto
 {
-    public const string AppVersion = "5.2.3";
+    public const string AppVersion = "5.2.4";
 
     public const byte PKT_HELLO_REQ      = 0x01;
     public const byte PKT_HELLO_OK       = 0x02;

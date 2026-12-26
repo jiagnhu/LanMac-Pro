@@ -147,6 +147,37 @@ internal static class LinkTests
         Check(ResumedScreen.Write(new List<ResumedScreen>(), 1) == null, "nothing to go on with");
         Environment.SetEnvironmentVariable(ResumedScreen.Variable, ResumedScreen.Write(screens, LanProto.SteadyTime()));
         Check(ResumedScreen.Take().Count == 2 && ResumedScreen.Take().Count == 0 && Environment.GetEnvironmentVariable(ResumedScreen.Variable) == null, "once");
+
+        LanHost pc = LanHost.Parse("LANMAC_HOST|[Win] PC|38900|b2", "192.168.1.7");
+        Check(pc.Name == "PC" && pc.Windows && pc.Id == "b2" && LanHost.Parse("LANMAC_DISCOVER", "1.1.1.1") == null && LanHost.Parse("LANMAC_HOST|[Mac] old", "1.1.1.1").Id == "", "who answered");
+        List<LanHost> heard = new List<LanHost> { pc, LanHost.Parse("LANMAC_HOST|[Win] me|38900|me", "192.168.1.2"), LanHost.Parse("LANMAC_HOST|[Win] me|38900|me", "192.168.1.3"),
+            LanHost.Parse("LANMAC_HOST|[Mac] Air|38900|a1", "192.168.1.9"), LanHost.Parse("LANMAC_HOST|[Win] PC|38900|b2", "192.168.1.8") };
+        Func<string[], string> ips = inUse => string.Join(" ", LanHost.Others(heard, "me", "192.168.1.2", inUse).ConvertAll(h => h.Ip).ToArray());
+        Check(ips(new string[0]) == "192.168.1.9 192.168.1.7", "neither this computer nor anything twice");
+        Check(ips(new[] { "192.168.1.8" }) == "192.168.1.9 192.168.1.8", "the address in use is kept");
+        Check(KnownDevices.MeshName("My Mac/2") == "my-mac-2", "the same computer in the mesh");
+
+        KnownDevices known = new KnownDevices();
+        known.Remember(new KnownDevice { Key = "192.168.1.5", Id = "a1", Name = "书房, Air;" });
+        known.Remember(new KnownDevice { Key = "192.168.1.6", Name = "PC", Windows = true, Wan = true, Relay = true });
+        known.Remember(new KnownDevice { Key = "192.168.1.5", Name = "书房, Air;" });
+        KnownDevices again = KnownDevices.Read(known.Write());
+        Check(again.List.Count == 2 && again.List[0].Key == "192.168.1.5" && again.List[0].Id == "a1" && again.List[0].Name == "书房, Air;" && !again.List[0].Windows
+            && again.List[1].Windows && again.List[1].Wan && again.List[1].Relay, "still known after a restart, once, the latest first");
+        Check(KnownDevices.Read(null).List.Count == 0 && KnownDevices.Read("x;" + known.Write()).List.Count == 2, "nothing at first, and nothing that is damaged");
+        Check(known.Follow(heard, k => true).Count == 0, "not while it is connected");
+        List<KeyValuePair<string, KnownDevice>> moves = known.Follow(heard, k => false);
+        Check(moves.Count == 2 && moves[0].Key == "192.168.1.5" && known.List[0].Key == "192.168.1.9" && known.List[1].Key == "192.168.1.7" && known.List[1].Id == "b2", "found at its new address");
+        Check(known.Follow(heard, k => false).Count == 0 && known.Follow(new List<LanHost>(), k => false).Count == 0 && known.List.Count == 2, "stays when nothing has changed, or when it is off");
+        known = new KnownDevices();
+        known.Remember(new KnownDevice { Key = "192.168.1.9", Name = "Air" }); known.Remember(new KnownDevice { Key = "10.126.126.3", Id = "b2", Name = "PC" }); known.Remember(new KnownDevice { Key = "192.168.1.20:38901", Name = "PC", Windows = true });
+        Check(known.Follow(heard, k => false).Count == 0 && known.List[2].Id == "a1", "learns the ID, and leaves the mesh and forwarded ports alone");
+        known = new KnownDevices();
+        known.Remember(new KnownDevice { Key = "192.168.1.9", Id = "gone", Name = "Other" }); known.Remember(new KnownDevice { Key = "192.168.1.5", Id = "a1", Name = "Air" });
+        Check(known.Follow(heard, k => false).Count == 1 && known.List.Count == 1 && known.List[0].Id == "a1", "an address belongs to one");
+        for (int i = 0; i < 40; i++) known.Remember(new KnownDevice { Key = "192.168.2." + i });
+        known.Forget("192.168.2.39");
+        Check(known.List.Count == KnownDevices.Limit - 1 && known.List[0].Key == "192.168.2.38", "not without end, and forgotten");
     }
 
     // Packets that were tampered with.

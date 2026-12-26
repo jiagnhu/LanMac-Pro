@@ -1927,12 +1927,13 @@ final class MacHostServer {
     }
 
     // Identifies this Mac on every network it is reachable on. Not a secret.
-    private lazy var discoveryAnswer: Data = {
+    static let hostID: String = {
         let key = "LanMacHostID"
         let id = UserDefaults.standard.string(forKey: key) ?? UUID().uuidString
         UserDefaults.standard.set(id, forKey: key)
-        return discoveryReply(name: "[Mac] \(hostName)", port: DEFAULT_PORT, id: id)
+        return id
     }()
+    private lazy var discoveryAnswer = discoveryReply(name: "[Mac] \(hostName)", port: DEFAULT_PORT, id: Self.hostID)
 
     private func startLinkDiscovery() {
         let answer = discoveryAnswer
@@ -2481,7 +2482,11 @@ private final class VideoPerformancePanel {
 final class RemoteTileSession {
     let key: String, host: String, port: UInt16
     var pin: String
-    let wanMode: Bool, useSocks5: Bool, isWanAutoDiscovered: Bool
+    let useSocks5: Bool
+    var wanMode: Bool
+    var discovered: Bool // Found by a scan, never used. Goes away with the computer.
+    var hostID: String?  // from the local network
+    var missed: Int?     // How many scans in a row have not found it. nil if there was none.
     var startZoomed: Bool
     var qualityPending = false // chosen while the picture is paused
     var name: String, routeInfo: String
@@ -2536,13 +2541,18 @@ final class RemoteTileSession {
     private let sendQueue = DispatchQueue(label: "landesk.tile.send", qos: .userInteractive)
     weak var controller: UnifiedAppController?
 
-    init(key: String, host: String, port: UInt16, pin: String, name: String, routeInfo: String, wanMode: Bool, useSocks5: Bool, startZoomed: Bool, isWanAutoDiscovered: Bool, controller: UnifiedAppController) {
+    init(key: String, host: String, port: UInt16, pin: String, name: String, routeInfo: String, wanMode: Bool, useSocks5: Bool, startZoomed: Bool, discovered: Bool, controller: UnifiedAppController) {
         self.key = key; self.host = host; self.port = port; self.pin = pin
         self.name = name.isEmpty ? host : oneLine(name); self.routeInfo = routeInfo
         knownName = self.name
         self.wanMode = wanMode; self.useSocks5 = useSocks5; self.startZoomed = startZoomed
-        self.isWanAutoDiscovered = isWanAutoDiscovered; self.controller = controller
+        self.discovered = discovered; self.controller = controller
     }
+
+    // Scans cannot find those behind a forwarded port or a name.
+    var canBeFound: Bool { useSocks5 || (port == DEFAULT_PORT && host != "127.0.0.1" && inet_addr(host) != INADDR_NONE) }
+    var isOnline: Bool { connected || (missed ?? 3) < 3 }
+    var isOffline: Bool { !connected && !connecting && canBeFound && (missed ?? 0) >= 3 }
 
     // resuming: goes on with a connection from before an update, and is as patient as when one breaks.
     func connectWithPin(_ newPin: String, usedSavedPin: Bool = false, resuming: Bool = false) {
@@ -3051,6 +3061,7 @@ final class RemoteTileSession {
             self.containerView?.videoView.forgetModifiers()
             if let p = self.pinToRemember, p == self.pin { self.controller?.saveTrustedPin(key: self.key, name: self.knownName, pin: p) }
             self.pinToRemember = nil; self.refusedPins = []
+            self.controller?.rememberDevice(self)
             if self.controller?.focusedPopoutTile === self { self.controller?.syncLocalClipboardTo(self) }
         }
         sendLock.lock()
@@ -3396,6 +3407,11 @@ final class TileVideoView: NSView {
                 actionPill.textColor = TechTheme.crimsonText
                 actionPill.layer?.backgroundColor = TechTheme.crimsonFill.cgColor
                 actionPill.layer?.borderColor = TechTheme.crimsonBorder.cgColor
+            } else if s.isOffline {
+                actionPill.stringValue = "○ 离线 · 双击仍可尝试连接"
+                actionPill.textColor = TechTheme.textSecondary
+                actionPill.layer?.backgroundColor = TechTheme.pillBg.cgColor
+                actionPill.layer?.borderColor = TechTheme.pillBorder.cgColor
             } else if hasSaved {
                 actionPill.stringValue = "⚡ 双击直连（已记住安全密码）"
                 actionPill.textColor = TechTheme.pinText
@@ -4375,7 +4391,11 @@ final class UnifiedAppController: NSObject, NSApplicationDelegate, NSWindowDeleg
     private var etMeshSecret = ""
 
     private var wanTicks = 0
-    private var statsTimer: Timer?, wanTimer: Timer?, clipTimer: Timer?
+    private var statsTimer: Timer?, wanTimer: Timer?, clipTimer: Timer?, lanTimer: Timer?
+    private var known = KnownDevices(from: .standard)
+    private var removed = Set<String>() // by the user, until the app starts again
+    private let lanQueue = DispatchQueue(label: "landesk.lan.scan", qos: .utility)
+    private var lanFd: Int32 = -1, lanScanBusy = false // lanQueue; main thread
     private var performance: VideoPerformancePanel?
     private var lastClipCount = NSPasteboard.general.changeCount
     private var wanScanBusy = false, forceExit = false
@@ -4455,6 +4475,7 @@ final class UnifiedAppController: NSObject, NSApplicationDelegate, NSWindowDeleg
         }
         if !wanHubMode && resumed.contains(where: { isMeshAddress($0.key) }) { startManagedEasyTierAsync() }
         resumed.forEach(resume)
+        known.list.filter { wanHubMode || !isMeshAddress($0.key) }.prefix(MAX_TILES).forEach(showKnown)
 
         if wanHubMode {
             startManagedEasyTierAsync()
@@ -4468,8 +4489,13 @@ final class UnifiedAppController: NSObject, NSApplicationDelegate, NSWindowDeleg
             let wan = isMeshAddress(ip) || ip == "127.0.0.1"
             if isMeshAddress(ip) { startManagedEasyTierAsync() }
             if let t = addOrGetTile(ip: ip, name: ip, pin: defaultPin, wanMode: wan, routeInfo: wan ? "公网" : "局域网", startZoomed: true, autoConnect: true) { popOutTile(t) }
-        } else if resumed.isEmpty {
+        } else if resumed.isEmpty && known.list.isEmpty {
             showAddHostSheet()
+        }
+
+        scanLan()
+        lanTimer = Timer.scheduledTimer(withTimeInterval: 5.0, repeats: true) { [weak self] _ in
+            if let self = self, !self.isMinimized { self.scanLan() }
         }
 
         statsTimer = Timer.scheduledTimer(withTimeInterval: 1.0, repeats: true) { [weak self] _ in
@@ -4888,17 +4914,20 @@ final class UnifiedAppController: NSObject, NSApplicationDelegate, NSWindowDeleg
         if let existing = tiles.first(where: { $0.key == ip }) {
             if !name.isEmpty && existing.name == existing.host { existing.name = oneLine(name); existing.knownName = existing.name }
             if !routeInfo.isEmpty { existing.routeInfo = routeInfo }
+            if autoConnect { existing.discovered = false; removed.remove(ip) }
             if autoConnect && !existing.connected && !existing.connecting {
+                existing.wanMode = wanMode
                 setRelay(relayOnly, for: existing)
                 startConnection(existing, pin: pin)
             }
             return existing
         }
+        if autoConnect { removed.remove(ip); makeRoom() }
         guard tiles.count < MAX_TILES else { return nil }
         var host = ip; var port: UInt16 = DEFAULT_PORT
         if let colon = ip.lastIndex(of: ":"), let p = UInt16(ip[ip.index(after: colon)...]) { port = p; host = String(ip[..<colon]) }
         let useSocks5 = isMeshAddress(host)
-        let session = RemoteTileSession(key: ip, host: host, port: port, pin: pin, name: name, routeInfo: routeInfo, wanMode: wanMode, useSocks5: useSocks5, startZoomed: startZoomed, isWanAutoDiscovered: wanMode && !autoConnect, controller: self)
+        let session = RemoteTileSession(key: ip, host: host, port: port, pin: pin, name: name, routeInfo: routeInfo, wanMode: wanMode, useSocks5: useSocks5, startZoomed: startZoomed, discovered: !autoConnect, controller: self)
         let cv = TileContainerView(session: session, controller: self)
         session.containerView = cv; contentView.addSubview(cv); tiles.append(session)
         if selectedTile == nil { selectedTile = session }
@@ -4909,6 +4938,71 @@ final class UnifiedAppController: NSObject, NSApplicationDelegate, NSWindowDeleg
         }
         refreshTileUI()
         return session
+    }
+
+    // Computers that nobody has used must not keep the user from adding one.
+    private func makeRoom() {
+        guard tiles.count >= MAX_TILES else { return }
+        let idle = tiles.filter { !$0.connected && !$0.connecting }
+        if let tile = idle.last(where: { $0.discovered }) ?? idle.last(where: { $0.isOffline }) ?? idle.last { removeTile(tile) }
+    }
+    // Nor may computers that are off hide one that is on.
+    private func makeRoomForFound() {
+        if tiles.count >= MAX_TILES, let tile = tiles.last(where: { $0.isOffline }) { removeTile(tile) }
+    }
+    private func showKnown(_ device: KnownDevice) {
+        let mesh = isMeshAddress(device.key)
+        guard let tile = addOrGetTile(ip: device.key, name: device.name, pin: "", wanMode: device.wan, routeInfo: device.relay ? "公网中继" : (mesh || device.wan ? "公网" : "局域网"), startZoomed: false, autoConnect: false) else { return }
+        tile.discovered = false
+        tile.hostID = device.id
+        if device.relay && !tile.connected && !tile.connecting { setRelay(true, for: tile) }
+    }
+    // Called once a connection works.
+    func rememberDevice(_ tile: RemoteTileSession) {
+        tile.discovered = false
+        known.remember(KnownDevice(key: tile.key, id: tile.hostID, name: tile.name, windows: tile.isWindowsHost, wan: tile.wanMode, relay: tile.relayOnly))
+        known.save(to: .standard)
+    }
+    private func forgetDevice(_ tile: RemoteTileSession) {
+        removed.insert(tile.key)
+        if let id = tile.hostID { removed.insert(id) }
+        known.forget(tile.key); known.save(to: .standard)
+        removeTile(tile)
+    }
+
+    private func scanLan() {
+        guard !lanScanBusy else { return }
+        lanScanBusy = true
+        let hosts = tiles.filter { !$0.useSocks5 && $0.canBeFound }.map(\.host)
+        lanQueue.async { [weak self] in
+            guard let self = self else { return }
+            let replies = self.discoverLanHosts(also: hosts)
+            DispatchQueue.main.async { self.lanScanBusy = false; self.showLanHosts(replies) }
+        }
+    }
+    // STANDBY ONLY, like the computers in the mesh.
+    private func showLanHosts(_ replies: [LanHost]) {
+        let hosts = LanHost.others(replies, me: MacHostServer.hostID, myIP: myLocalIp, using: Set(tiles.map(\.key)))
+        let before = known
+        for (old, new) in known.follow(hosts, isMesh: isMeshAddress, busy: { key in tiles.contains { $0.key == key && ($0.connected || $0.connecting) } }) {
+            let pin = loadTrustedPin(key: old.key, name: old.name)
+            clearTrustedPin(key: old.key, name: "") // Another computer may have that address now.
+            saveTrustedPin(key: new.key, name: new.name, pin: pin)
+            if let tile = tiles.first(where: { $0.key == old.key }) { removeTile(tile); showKnown(new) }
+        }
+        if known != before { known.save(to: .standard) }
+        for host in hosts where !isMeshAddress(host.ip) && !removed.contains(host.ip) && !removed.contains(host.id ?? "") && !tiles.contains(where: { $0.key == host.ip }) {
+            makeRoomForFound()
+            addOrGetTile(ip: host.ip, name: host.name, pin: "", wanMode: false, routeInfo: "局域网", startZoomed: false, autoConnect: false)
+        }
+        for tile in tiles where !tile.useSocks5 && tile.canBeFound {
+            if let host = replies.first(where: { $0.ip == tile.host }) {
+                tile.missed = 0; tile.hostID = host.id
+                if tile.name == tile.host { tile.name = oneLine(host.name) }
+            } else { tile.missed = (tile.missed ?? 2) + 1 }
+        }
+        for tile in tiles where tile.discovered && !tile.useSocks5 && tile.isOffline { removeTile(tile) }
+        refreshTileUI()
     }
 
     private func resume(_ screen: ResumedScreen) {
@@ -5090,7 +5184,7 @@ final class UnifiedAppController: NSObject, NSApplicationDelegate, NSWindowDeleg
     }
 
     func closeAllTiles() {
-        statsTimer?.invalidate(); statsTimer = nil; wanTimer?.invalidate(); wanTimer = nil; clipTimer?.invalidate(); clipTimer = nil
+        statsTimer?.invalidate(); statsTimer = nil; wanTimer?.invalidate(); wanTimer = nil; lanTimer?.invalidate(); lanTimer = nil; clipTimer?.invalidate(); clipTimer = nil
         dockAllPopouts()
         for t in tiles { t.stop() }
         tiles.removeAll(); focusedPopoutTile = nil; selectedTile = nil
@@ -5321,7 +5415,7 @@ final class UnifiedAppController: NSObject, NSApplicationDelegate, NSWindowDeleg
                 hdr.metricPill.layer?.borderColor = TechTheme.cyanGlow.cgColor
             } else {
                 let hasSaved = !loadTrustedPin(key: t.key, name: t.knownName).isEmpty
-                hdr.metricPill.stringValue = !t.routeInfo.isEmpty ? "\(t.routeInfo)\(hasSaved ? " · ⚡" : "")" : (hasSaved ? "⚡ 已记密码" : "待连接")
+                hdr.metricPill.stringValue = t.isOffline ? "离线\(hasSaved ? " · ⚡" : "")" : !t.routeInfo.isEmpty ? "\(t.routeInfo)\(hasSaved ? " · ⚡" : "")" : (hasSaved ? "⚡ 已记密码" : "待连接")
                 hdr.metricPill.textColor = hasSaved ? TechTheme.pinText : TechTheme.textSecondary
                 hdr.metricPill.layer?.backgroundColor = (hasSaved ? TechTheme.pinFill : TechTheme.pillBg).cgColor
                 hdr.metricPill.layer?.borderColor = (hasSaved ? TechTheme.pinBorder : TechTheme.pillBorder).cgColor
@@ -5350,6 +5444,7 @@ final class UnifiedAppController: NSObject, NSApplicationDelegate, NSWindowDeleg
         if permWarnBtn.isHidden == needPerm { layoutWall() }
 
         let conn = tiles.filter { $0.connected }.count
+        let online = tiles.filter { $0.isOnline }.count, offline = tiles.filter { $0.isOffline }.count
         let pops = tiles.filter { $0.isPoppedOut }.count
         if selectedTile?.isPoppedOut == true {
             zoomToggleBtn.title = "📺 置顶大屏"
@@ -5362,8 +5457,8 @@ final class UnifiedAppController: NSObject, NSApplicationDelegate, NSWindowDeleg
         let popTag = pops > 0 ? " · \(pops)个大屏" : ""
         let wanTag = wanHubMode ? (wanGatewayOnline ? " · 🌐\(myWanIp.isEmpty ? "公网在线" : myWanIp)" : " · ⚠️重连中") : " · LAN \(myLocalIp)"
         let roleDesc = hostServer.isBeingControlled ? "🔴 正在被远程控制\(hostServer.isEncrypted ? "" : "，未加密")" : ((hostAllowed && hostServer.isEnabled) ? "🟢 可被控(PIN:\(hostServer.currentPin))" : "⚪ 仅主控")
-        window.title = "LanMac Pro 全平台监控控台（已连 \(conn)/在线 \(tiles.count)\(popTag)\(wanTag) | \(roleDesc)）"
-        statusSummary.stringValue = "在线 \(tiles.count) 台\(popTag)\(wanTag)"
+        window.title = "LanMac Pro 全平台监控控台（已连 \(conn)/在线 \(online)\(popTag)\(wanTag) | \(roleDesc)）"
+        statusSummary.stringValue = "在线 \(online) 台\(offline > 0 ? " · 离线 \(offline)" : "")\(popTag)\(wanTag)"
         layoutSeg.selectedSegment = gridLayoutMode
     }
 
@@ -5555,7 +5650,11 @@ final class UnifiedAppController: NSObject, NSApplicationDelegate, NSWindowDeleg
             guard let (localWanIp, peers) = self.queryMeshPeers() else {
                 self.wanFailStreak += 1
                 if self.wanFailStreak >= 2 { self.tryHealEasyTierMac() }
-                DispatchQueue.main.async { self.wanGatewayOnline = false; self.refreshTileUI() }
+                DispatchQueue.main.async {
+                    self.wanGatewayOnline = false
+                    for tile in self.tiles where tile.useSocks5 { tile.missed = (tile.missed ?? 2) + 1 }
+                    self.refreshTileUI()
+                }
                 return
             }
             self.wanFailStreak = 0
@@ -5564,12 +5663,20 @@ final class UnifiedAppController: NSObject, NSApplicationDelegate, NSWindowDeleg
                 self.wanGatewayOnline = true
                 if !localWanIp.isEmpty { self.myWanIp = localWanIp }
                 if self.isMinimized { return }
-                for peer in peers {
+                // One that is also on the local network is better reached there.
+                let twins = Set(peers.filter { peer in
+                    peers.filter { meshName($0.name) == meshName(peer.name) }.count == 1
+                        && self.tiles.contains { !$0.useSocks5 && $0.isOnline && meshName($0.name) == meshName(peer.name) }
+                }.map(\.ip))
+                for peer in peers where !self.removed.contains(peer.ip) {
+                    if twins.contains(peer.ip) && !self.tiles.contains(where: { $0.key == peer.ip }) { continue }
+                    if !self.tiles.contains(where: { $0.key == peer.ip }) { self.makeRoomForFound() }
                     // STANDBY ONLY (autoConnect: false): zero auto-connect, zero multi-machine storm!
                     self.addOrGetTile(ip: peer.ip, name: peer.name, pin: "", wanMode: true, routeInfo: peer.routeText, startZoomed: false, autoConnect: false)
                 }
                 let onlineIps = Set(peers.map(\.ip))
-                let offline = self.tiles.filter { $0.isWanAutoDiscovered && !$0.connected && !$0.connecting && !onlineIps.contains($0.key) }
+                for tile in self.tiles where tile.useSocks5 { tile.missed = onlineIps.contains(tile.key) ? 0 : 3 }
+                let offline = self.tiles.filter { $0.useSocks5 && $0.discovered && !$0.connected && !$0.connecting && ($0.isOffline || twins.contains($0.key)) }
                 for r in offline { self.removeTile(r) }
                 self.refreshTileUI()
             }
@@ -5603,6 +5710,11 @@ final class UnifiedAppController: NSObject, NSApplicationDelegate, NSWindowDeleg
         let routePop = NSPopUpButton(frame: NSRect(x: 70, y: 9, width: 310, height: 26), pullsDown: false)
         routePop.addItems(withTitles: ConnectionRoute.allCases.map(\.title))
         routePop.target = self; routePop.action = #selector(actionRouteChanged(_:)); box.addSubview(routePop)
+        box.frame.size.height += 28
+        for view in box.subviews { view.frame.origin.y += 28 }
+        pinField.placeholderString = "已记住密码时可留空"
+        let saveChk = NSButton(checkboxWithTitle: "记住此设备密码（下次双击免重输）", target: nil, action: nil)
+        saveChk.frame = NSRect(x: 0, y: 4, width: 380, height: 20); saveChk.state = .on; box.addSubview(saveChk)
         alert.accessoryView = box
 
         loadDialogDevices(.lan)
@@ -5611,7 +5723,8 @@ final class UnifiedAppController: NSObject, NSApplicationDelegate, NSWindowDeleg
         if resp == .alertFirstButtonReturn {
             var ip = ipField.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
             if ip.isEmpty, lanPop.indexOfSelectedItem >= 0, lanPop.indexOfSelectedItem < lanDialogIps.count { ip = lanDialogIps[lanPop.indexOfSelectedItem] }
-            let pin = pinField.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
+            let typed = pinField.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
+            let pin = typed.isEmpty ? loadTrustedPin(key: ip, name: tiles.first { $0.key == ip }?.knownName ?? "") : typed
             let route = ConnectionRoute(rawValue: routePop.indexOfSelectedItem) ?? .lan
             guard !ip.isEmpty else { return }
             if route == .relay && !isMeshAddress(ip) {
@@ -5622,8 +5735,9 @@ final class UnifiedAppController: NSObject, NSApplicationDelegate, NSWindowDeleg
                 return
             }
             let wan = route != .lan || isMeshAddress(ip)
-            addOrGetTile(ip: ip, name: ip, pin: pin, wanMode: wan, routeInfo: route == .relay ? "公网中继" : (wan ? "公网" : "局域网"),
+            let tile = addOrGetTile(ip: ip, name: ip, pin: pin, wanMode: wan, routeInfo: route == .relay ? "公网中继" : (wan ? "公网" : "局域网"),
                          startZoomed: false, autoConnect: true, relayOnly: route == .relay)
+            if let tile, !typed.isEmpty, tile.pin == typed || tile.connecting { tile.pinToRemember = saveChk.state == .on ? typed : nil }
         }
     }
 
@@ -5643,9 +5757,10 @@ final class UnifiedAppController: NSObject, NSApplicationDelegate, NSWindowDeleg
         lanDialogIps = []
         lanDialogPop?.removeAllItems()
         lanDialogPop?.addItem(withTitle: route == .lan ? "正在扫描局域网 Windows / Mac..." : "正在查询公网组网设备...")
-        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+        let using = Set(tiles.map(\.key))
+        (route == .lan ? lanQueue : DispatchQueue.global(qos: .userInitiated)).async { [weak self] in
             guard let self = self else { return }
-            let found = route == .lan ? self.discoverLanHosts()
+            let found = route == .lan ? LanHost.others(self.discoverLanHosts(), me: MacHostServer.hostID, myIP: self.myLocalIp, using: using).map { ("\($0.windows ? "[Win]" : "[Mac]") \($0.name)", $0.ip) }
                 : (self.queryMeshPeers()?.peers ?? []).map { ("\($0.name) · 当前\($0.routeText)", $0.ip) }
             DispatchQueue.main.async {
                 guard let pop = self.lanDialogPop, self.lanDialogRoute == route else { return }
@@ -5659,11 +5774,13 @@ final class UnifiedAppController: NSObject, NSApplicationDelegate, NSWindowDeleg
         }
     }
 
-    private func discoverLanHosts() -> [(String, String)] {
-        var found: [(String, String)] = []; var seen = Set<String>()
-        let fd = Darwin.socket(AF_INET, SOCK_DGRAM, 0)
+    // On lanQueue. The socket stays open: Windows hosts before 5.2.4 may never answer again
+    // after one of their answers has found it closed.
+    private func discoverLanHosts(also hosts: [String] = []) -> [LanHost] {
+        var found: [LanHost] = []; var seen = Set<String>()
+        if lanFd < 0 { lanFd = Darwin.socket(AF_INET, SOCK_DGRAM, 0) }
+        let fd = lanFd
         guard fd >= 0 else { return found }
-        defer { Darwin.close(fd) }
         var yes: Int32 = 1; setsockopt(fd, SOL_SOCKET, SO_BROADCAST, &yes, socklen_t(MemoryLayout<Int32>.size))
         var rtv = timeval(tv_sec: 0, tv_usec: 600_000); setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &rtv, socklen_t(MemoryLayout<timeval>.size))
         // VPN-Safe Multi-NIC Directed Broadcast: send to every active real LAN subnet broadcast + 255.255.255.255!
@@ -5688,6 +5805,8 @@ final class UnifiedAppController: NSObject, NSApplicationDelegate, NSWindowDeleg
             }
             freeifaddrs(ifaddr)
         }
+        // Broadcasts stay in this network. Known computers may be in another one.
+        for address in hosts.map({ inet_addr($0) }) where address != INADDR_NONE && !bcastAddrs.contains(address) { bcastAddrs.append(address) }
         let req = Data("LANMAC_DISCOVER".utf8)
         for ba in bcastAddrs {
             var baddr = sockaddr_in(); baddr.sin_len = UInt8(MemoryLayout<sockaddr_in>.size); baddr.sin_family = sa_family_t(AF_INET); baddr.sin_port = DISCOVERY_PORT.bigEndian; baddr.sin_addr.s_addr = ba
@@ -5703,10 +5822,7 @@ final class UnifiedAppController: NSObject, NSApplicationDelegate, NSWindowDeleg
                 var ipBuf = [CChar](repeating: 0, count: Int(INET_ADDRSTRLEN)); var addrCopy = src.sin_addr
                 inet_ntop(AF_INET, &addrCopy, &ipBuf, socklen_t(INET_ADDRSTRLEN))
                 let ip = String(cString: ipBuf)
-                if ip != myLocalIp && ip != "127.0.0.1" && seen.insert(ip).inserted {
-                    let parts = str.components(separatedBy: "|")
-                    found.append((parts.count > 1 ? parts[1] : ip, ip))
-                }
+                if let host = LanHost(reply: str, ip: ip), seen.insert(ip).inserted { found.append(host) }
             }
         }
         return found
@@ -5776,9 +5892,9 @@ final class UnifiedAppController: NSObject, NSApplicationDelegate, NSWindowDeleg
     @objc func menuLayoutAuto() { gridLayoutMode = 0; layoutWall(); refreshTileUI() }
     @objc func menuLayout2x2() { gridLayoutMode = 1; layoutWall(); refreshTileUI() }
     @objc func menuLayout3x3() { gridLayoutMode = 2; layoutWall(); refreshTileUI() }
-    @objc func menuRefreshWan() { if wanHubMode { refreshWanPeers() } else { showAddHostSheet() } }
+    @objc func menuRefreshWan() { scanLan(); if wanHubMode { refreshWanPeers() } else { showAddHostSheet() } }
     @objc func menuAddHost() { showAddHostSheet() }
-    @objc func menuRemoveSelected() { if let sel = selectedTile { removeTile(sel) } }
+    @objc func menuRemoveSelected() { if let sel = selectedTile { forgetDevice(sel) } }
     @objc func menuDockAllPopouts() { dockAllPopouts() }
     @objc func menuDisconnectAll() {
         dockAllPopouts()
@@ -5947,7 +6063,7 @@ final class UnifiedAppController: NSObject, NSApplicationDelegate, NSWindowDeleg
             sel.disconnectToStandby()
         }
     }
-    @objc func ctxRemove() { if let sel = selectedTile { removeTile(sel) } }
+    @objc func ctxRemove() { if let sel = selectedTile { forgetDevice(sel) } }
     @objc func menuForceQuit() { forceExit = true; hostServer.stop(restarting: comesBack); closeAllTiles(); stopManagedEasyTier(); NSApp.terminate(nil) }
 }
 

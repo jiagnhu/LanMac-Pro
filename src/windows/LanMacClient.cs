@@ -113,6 +113,7 @@ internal static partial class Program
     private const uint WM_APP_DELAYED_PASTE = 0x802C;
     private const uint WM_APP_APPLY_FILES  = 0x802D;
     private const uint WM_APP_APPLY_UPDATE = 0x802E;
+    private const uint WM_APP_LAN_SCANNED  = 0x802F;
 
     // Add-Mac Dialog Control IDs
     private const int IDC_ADD_IP   = 101;
@@ -123,6 +124,7 @@ internal static partial class Program
     private const int IDC_ADD_SCAN = 106;
     private const int IDC_ADD_LBL  = 107;
     private const int IDC_ADD_LIST = 108;
+    private const int IDC_ADD_SAVE = 109;
 
     // Pin / Password Prompt Dialog Control IDs
     private const int IDC_PIN_TITLE  = 120;
@@ -228,6 +230,7 @@ internal static partial class Program
     private static IntPtr _hWallWnd;
     private static IntPtr _hTopBar;
     private static IntPtr _hAddDlg;
+    private static IntPtr _hAddSave;
     private static IntPtr _hAddList, _hAddIp, _hAddPin, _hAddCtrl, _hAddWan, _hAddLbl;
     private static IntPtr _hPinDlg, _hPinTitle, _hPinEdit, _hPinShow, _hPinOk, _hPinRandom, _hPinCopy, _hPinSave;
     private static MacTileSession _pinDlgTile = null;
@@ -304,7 +307,6 @@ internal static partial class Program
     private static string _defaultPin = "";
     private static string _savedHostPin = "";
     private static string _lastHostSetting = "";
-    private static string _lastPinSetting = "";
     private static bool _lastWanSetting = false;
     private static string _pendingClipText = null;
     private static string _lastRemoteClip = "";
@@ -330,7 +332,13 @@ internal static partial class Program
     private struct DiscoveredPeer { public string Name, Ip, Route, Lat; }
     private static readonly object _peerLock = new object();
     private static List<DiscoveredPeer> _latestWanPeers = new List<DiscoveredPeer>();
-    private static List<DiscoveredPeer> _latestLanPeers = new List<DiscoveredPeer>();
+    private static List<LanHost> _latestLanHosts = new List<LanHost>();
+    private static List<LanHost> _dialogHosts = new List<LanHost>(); // as listed in the add dialog
+    private static bool _dialogScans = false;
+    private static KnownDevices _known = new KnownDevices();
+    private static readonly HashSet<string> _removedDevices = new HashSet<string>(); // by the user, until the app starts again
+    private static UdpClient _lanScan;
+    private static int _lanScanBusy = 0;
     private static int _wanScanBusy = 0;
 
     [STAThread]
@@ -467,6 +475,7 @@ internal static partial class Program
         ThreadPool.QueueUserWorkItem(_ => FileExchange.RemoveOldFiles());
 
         LoadSettings();
+        KeepOldPin();
         _myLocalIp = WinHostEngine.GetLocalIPv4();
         CreateWallWindow();
 
@@ -489,6 +498,7 @@ internal static partial class Program
         if (resumed.Exists(s => s.Relay)) _relayOnly = true; // The tunnel can start that way at once.
         if (!_wanHubMode && resumed.Exists(s => s.Key.StartsWith("10.126.126.") || s.Key.StartsWith("10.0.0."))) StartManagedEasyTierAsync();
         foreach (ResumedScreen s in resumed) Resume(s);
+        foreach (KnownDevice d in _known.List) if (_tiles.Count < MaxTiles && (_wanHubMode || !KnownDevices.IsMesh(d.Key))) ShowKnown(d);
 
         if (_wanHubMode)
         {
@@ -502,11 +512,14 @@ internal static partial class Program
             MacTileSession t = AddOrGetTile(directIp, directIp, _defaultPin, wan, wan ? "公网" : "局域网", true, true);
             if (t != null) PopOutTile(t);
         }
-        else if (resumed.Count == 0)
+        else if (resumed.Count == 0 && _known.List.Count == 0)
         {
             // Explicit --lan mode: show surveillance wall + quick Add-Mac dialog
             ShowAddMacDialog();
         }
+
+        StartLanDiscovery();
+        SetTimer(_hWallWnd, new IntPtr(4), 5000, IntPtr.Zero); // Computers in the local network, STANDBY ONLY as well
 
         // Silent background update check shortly after launch (never blocks startup)
         SetTimer(_hWallWnd, new IntPtr(3), 4000, IntPtr.Zero);
@@ -683,7 +696,20 @@ internal static partial class Program
         public bool UseSocks5;
         public bool StartZoomed;
         public bool IsWindowsHost;
-        public bool IsWanAutoDiscovered;
+        public bool Discovered;     // Found by a scan, never used. Goes away with the computer.
+        public string HostId = "";  // from the local network
+        public int Missed = -1;     // How many scans in a row have not found it. -1 if there was none.
+        public string PinToRemember; // once it has worked
+        public volatile bool JustConnected;
+
+        // Scans cannot find those behind a forwarded port or a name.
+        public bool CanBeFound
+        {
+            get { IPAddress a; return UseSocks5 || (Port == DefaultPort && Host != "127.0.0.1" && IPAddress.TryParse(Host, out a) && a.AddressFamily == AddressFamily.InterNetwork); }
+        }
+        public bool IsOnline { get { return Connected || (Missed >= 0 && Missed < 3); } }
+        public bool IsOffline { get { return !Connected && !Connecting && CanBeFound && Missed >= 3; } }
+        public void Miss() { Missed = Missed < 0 ? 3 : Math.Min(Missed + 1, 3); }
 
         public IntPtr HeaderHwnd;
         public IntPtr VideoHwnd;
@@ -1461,6 +1487,7 @@ internal static partial class Program
                     Connecting = false;
                     Reconnecting = false;
                     Connected = true;
+                    JustConnected = true;
                     StatusText = "在线";
                 }
                 _heard = LanProto.SteadyTime();
@@ -2708,7 +2735,7 @@ internal static partial class Program
                         else
                         {
                             bool hasSaved = !string.IsNullOrEmpty(LoadTrustedPin(tile.Key, tile.Name));
-                            metricTxt = !string.IsNullOrEmpty(tile.RouteInfo)
+                            metricTxt = tile.IsOffline ? ("离线" + (hasSaved ? " · ⚡" : "")) : !string.IsNullOrEmpty(tile.RouteInfo)
                                 ? (tile.RouteInfo + (hasSaved ? " · ⚡直连" : ""))
                                 : (hasSaved ? "⚡ 已记密码" : "待连接");
                             mFill = hasSaved ? Rgb(14, 36, 54) : Rgb(24, 32, 46);
@@ -2853,10 +2880,12 @@ internal static partial class Program
             {
                 if (!string.IsNullOrEmpty(name) && existing.Name == existing.Host) existing.Name = name;
                 if (!string.IsNullOrEmpty(routeInfo)) existing.RouteInfo = routeInfo;
-                if (autoConnect && !existing.Connected && !existing.Connecting) existing.ConnectWithPin(pin);
+                if (autoConnect) { existing.Discovered = false; _removedDevices.Remove(ip); }
+                if (autoConnect && !existing.Connected && !existing.Connecting) { existing.WanMode = wanMode; existing.ConnectWithPin(pin); }
                 return existing;
             }
         }
+        if (autoConnect) { _removedDevices.Remove(ip); MakeRoom(); }
         if (_tiles.Count >= MaxTiles) return null;
 
         string host = ip;
@@ -2879,7 +2908,7 @@ internal static partial class Program
             WanMode = wanMode,
             UseSocks5 = host.StartsWith("10.126.126.") || host.StartsWith("10.0.0."),
             StartZoomed = startZoomed,
-            IsWanAutoDiscovered = wanMode && !autoConnect,
+            Discovered = !autoConnect,
             HeaderCtrlId = _nextHeaderCtrlId++,
             StatusText = autoConnect ? "正在连接..." : "在线待连（双击输入密码连接）"
         };
@@ -2921,11 +2950,104 @@ internal static partial class Program
                 screens.Add(new ResumedScreen { Key = t.Key, Name = t.Name, Pin = t.Pin, Route = t.RouteInfo, Wan = t.WanMode, Relay = t.RelayOnly, Big = t.IsPoppedOut, Quality = t.PreferredQuality });
         return ResumedScreen.Write(screens, LanProto.SteadyTime());
     }
+    // Computers that nobody has used must not keep the user from adding one.
+    private static void MakeRoom()
+    {
+        if (_tiles.Count < MaxTiles) return;
+        List<MacTileSession> idle = _tiles.FindAll(t => !t.Connected && !t.Connecting);
+        RemoveTile(idle.FindLast(t => t.Discovered) ?? idle.FindLast(t => t.IsOffline) ?? idle.FindLast(t => true));
+    }
+    // Nor may computers that are off hide one that is on.
+    private static void MakeRoomForFound()
+    {
+        if (_tiles.Count >= MaxTiles) RemoveTile(_tiles.FindLast(t => t.IsOffline));
+    }
+    private static void ShowKnown(KnownDevice d)
+    {
+        MacTileSession t = AddOrGetTile(d.Key, d.Name, "", d.Wan, d.Relay ? "公网中继" : (d.Wan || KnownDevices.IsMesh(d.Key) ? "公网" : "局域网"), false, false);
+        if (t == null) return;
+        t.Discovered = false;
+        t.HostId = d.Id;
+        if (d.Relay && t.UseSocks5 && !t.Connected && !t.Connecting)
+        {
+            t.RelayOnly = true;
+            if (t.PreferredQuality == 0) t.PreferredQuality = 3;
+        }
+    }
+    private static void SaveKnown()
+    {
+        try { using (RegistryKey k = Registry.CurrentUser.CreateSubKey(RegPath)) if (k != null) k.SetValue("KnownDevices", _known.Write()); }
+        catch { }
+    }
+    // Called once a connection works.
+    private static void RememberDevice(MacTileSession t)
+    {
+        t.JustConnected = false;
+        t.Discovered = false;
+        if (!string.IsNullOrEmpty(t.PinToRemember) && t.PinToRemember == t.Pin) SaveTrustedPin(t.Key, t.Name, t.Pin);
+        t.PinToRemember = null;
+        _known.Remember(new KnownDevice { Key = t.Key, Id = t.HostId, Name = t.Name, Windows = t.IsWindowsHost, Wan = t.WanMode, Relay = t.RelayOnly });
+        SaveKnown();
+    }
+    private static void ForgetDevice(MacTileSession t)
+    {
+        _removedDevices.Add(t.Key);
+        if (t.HostId != "") _removedDevices.Add(t.HostId);
+        _known.Forget(t.Key);
+        SaveKnown();
+        RemoveTile(t);
+    }
+
+    // STANDBY ONLY, like the computers in the mesh.
+    private static void ShowLanHosts()
+    {
+        List<LanHost> replies;
+        lock (_peerLock) { replies = _latestLanHosts; }
+        HashSet<string> keys = new HashSet<string>();
+        foreach (MacTileSession t in _tiles) keys.Add(t.Key);
+        List<LanHost> hosts = LanHost.Others(replies, WinHostEngine.HostId, _myLocalIp, keys);
+        string before = _known.Write();
+        foreach (KeyValuePair<string, KnownDevice> move in _known.Follow(hosts, key => _tiles.Exists(t => t.Key == key && (t.Connected || t.Connecting))))
+        {
+            string pin = LoadTrustedPin(move.Key, move.Value.Name);
+            ClearTrustedPin(move.Key, ""); // Another computer may have that address now.
+            SaveTrustedPin(move.Value.Key, move.Value.Name, pin);
+            MacTileSession old = _tiles.Find(t => t.Key == move.Key);
+            if (old != null) { RemoveTile(old); ShowKnown(move.Value); }
+        }
+        if (_known.Write() != before) SaveKnown();
+        foreach (LanHost h in hosts)
+        {
+            if (KnownDevices.IsMesh(h.Ip) || _removedDevices.Contains(h.Ip) || (h.Id != "" && _removedDevices.Contains(h.Id)) || _tiles.Exists(t => t.Key == h.Ip)) continue;
+            MakeRoomForFound();
+            AddOrGetTile(h.Ip, h.Name, "", false, "局域网", false, false);
+        }
+        foreach (MacTileSession t in _tiles.ToArray())
+        {
+            if (t.UseSocks5 || !t.CanBeFound) continue;
+            LanHost h = replies.Find(o => o.Ip == t.Host);
+            if (h == null) t.Miss();
+            else
+            {
+                t.Missed = 0; t.HostId = h.Id;
+                if (t.Name == t.Host) t.Name = LanProto.OneLine(h.Name);
+            }
+            if (t.Discovered && t.IsOffline) RemoveTile(t);
+        }
+        UpdateTileHeadersAndTitle();
+        if (_dialogScans && _hAddDlg != IntPtr.Zero && IsWindow(_hAddDlg))
+        {
+            _dialogScans = false;
+            _dialogHosts = hosts;
+            SendMessage(_hAddDlg, WM_APP_LAN_FOUND, IntPtr.Zero, IntPtr.Zero);
+        }
+    }
+
     private static void Resume(ResumedScreen s)
     {
         MacTileSession t = AddOrGetTile(s.Key, s.Name, s.Pin, s.Wan, s.Route, s.Big, false);
         if (t == null) return;
-        t.IsWanAutoDiscovered = false;
+        t.Discovered = false;
         t.RelayOnly = s.Relay;
         t.PreferredQuality = s.Quality;
         t.ConnectWithPin(s.Pin, false, true);
@@ -4327,16 +4449,16 @@ internal static partial class Program
     private static void UpdateWallTitle()
     {
         if (_hWallWnd == IntPtr.Zero) return;
-        int conn = 0, pops = 0;
-        foreach (MacTileSession t in _tiles) { if (t.Connected) conn++; if (t.IsPoppedOut) pops++; }
+        int conn = 0, pops = 0, online = 0, offline = 0;
+        foreach (MacTileSession t in _tiles) { if (t.Connected) conn++; if (t.IsPoppedOut) pops++; if (t.IsOnline) online++; if (t.IsOffline) offline++; }
         string wanTag = "";
         if (_wanHubMode)
             wanTag = _wanGatewayOnline ? (" | 公网 " + (string.IsNullOrEmpty(_myWanIp) ? "在线" : _myWanIp)) : " | 公网连接中...";
         string popTag = pops > 0 ? string.Format(" | {0}个独立大屏", pops) : "";
         string roleTag = WinHostEngine.IsBeingControlled ? "正在被控"
             : ((_hostAllowed && WinHostEngine.IsEnabled) ? "本机可被控 | PIN: " + WinHostEngine.CurrentPin : "仅主控模式");
-        SetWindowText(_hWallWnd, string.Format("LanMac Pro - 全平台监控控台（已连 {0}/在线 {1}{2}{3} | {4}）",
-            conn, _tiles.Count, popTag, wanTag, roleTag));
+        SetWindowText(_hWallWnd, string.Format("LanMac Pro - 全平台监控控台（已连 {0}/在线 {1}{2}{3}{4} | {5}）",
+            conn, online, offline > 0 ? "/离线 " + offline : "", popTag, wanTag, roleTag));
     }
 
     private static IntPtr WallWndProc(IntPtr hWnd, uint msg, IntPtr wParam, IntPtr lParam)
@@ -4462,6 +4584,10 @@ internal static partial class Program
                 {
                     StartWanPeerRefresh();
                 }
+                else if (tid == 4 && !_wallMinimized)
+                {
+                    StartLanDiscovery();
+                }
                 else if (tid == 3)
                 {
                     KillTimer(hWnd, new IntPtr(3));
@@ -4469,6 +4595,10 @@ internal static partial class Program
                 }
                 return IntPtr.Zero;
             }
+
+            case WM_APP_LAN_SCANNED:
+                ShowLanHosts();
+                return IntPtr.Zero;
 
             case WM_APP_WAN_PEERS:
                 SyncWanPeersToWall();
@@ -4480,6 +4610,7 @@ internal static partial class Program
                 foreach (MacTileSession t in _tiles)
                 {
                     if (t.IsPoppedOut && !t.Connected && !t.Connecting) deadPopouts.Add(t);
+                    if (t.JustConnected && t.Connected) RememberDevice(t);
                 }
                 foreach (MacTileSession d in deadPopouts) DockTileBackToWall(d);
                 UpdateTileHeadersAndTitle();
@@ -4707,6 +4838,7 @@ internal static partial class Program
         KillTimer(hWnd, new IntPtr(1));
         KillTimer(hWnd, new IntPtr(2));
         KillTimer(hWnd, new IntPtr(3));
+        KillTimer(hWnd, new IntPtr(4));
         CloseAllTiles();
         PostQuitMessage(0);
     }
@@ -4734,8 +4866,8 @@ internal static partial class Program
         else if (id == IDM_GRID_2X2) { _gridLayoutMode = 1; LayoutWall(); RefreshWallMenu(); }
         else if (id == IDM_GRID_3X3) { _gridLayoutMode = 2; LayoutWall(); RefreshWallMenu(); }
         else if (id == IDM_ADD_MAC) ShowAddMacDialog();
-        else if (id == IDM_REFRESH_ALL) { if (_wanHubMode) StartWanPeerRefresh(); else ShowAddMacDialog(); }
-        else if (id == IDM_REMOVE_SEL && _selectedTile != null) RemoveTile(_selectedTile);
+        else if (id == IDM_REFRESH_ALL) { StartLanDiscovery(); if (_wanHubMode) StartWanPeerRefresh(); else ShowAddMacDialog(); }
+        else if (id == IDM_REMOVE_SEL && _selectedTile != null) ForgetDevice(_selectedTile);
         else if (id == IDM_DOCK_ALL) DockAllPopouts();
         else if (id == IDM_DISCONN_ALL) DisconnectAllTiles();
         else if (id == IDM_TOGGLE_HOST) ToggleLocalHost();
@@ -4769,7 +4901,7 @@ internal static partial class Program
             if (_selectedTile.IsPoppedOut) DockTileBackToWall(_selectedTile);
             _selectedTile.DisconnectToStandby();
         }
-        else if (id == IDM_CTX_REMOVE && _selectedTile != null) RemoveTile(_selectedTile);
+        else if (id == IDM_CTX_REMOVE && _selectedTile != null) ForgetDevice(_selectedTile);
         else if (id == IDM_FULLSCREEN) ToggleFullscreen(hWnd);
         else if (id == IDM_CHECK_UPDATE) HandleCheckUpdateClick(hWnd);
         else if (id == IDM_AUDIO_PLAY) TogglePlayRemoteSound();
@@ -5042,7 +5174,7 @@ internal static partial class Program
                         bool hasSaved = !string.IsNullOrEmpty(LoadTrustedPin(tile.Key, tile.Name));
                         bool isErr = tile.StatusText.IndexOf("失败") >= 0 || tile.StatusText.IndexOf("拦截") >= 0 || tile.StatusText.IndexOf("失效") >= 0;
                         string pillTxt = tile.Connecting ? "◌ 正在建立加密视频通道..."
-                            : (isErr ? tile.StatusText : (hasSaved ? "⚡ 双击直连（已记住安全密码）" : "🔑 双击输入密码连接"));
+                            : (isErr ? tile.StatusText : tile.IsOffline ? "○ 离线 · 双击仍可尝试连接" : (hasSaved ? "⚡ 双击直连（已记住安全密码）" : "🔑 双击输入密码连接"));
                         uint pFill = isErr ? Rgb(54, 18, 28) : (tile.Connecting || hasSaved ? Rgb(12, 42, 62) : Rgb(22, 31, 46));
                         uint pBdr = isErr ? Rgb(244, 63, 94) : (tile.Connecting || hasSaved ? Rgb(0, 195, 240) : Rgb(52, 70, 96));
                         uint pTxt = isErr ? Rgb(253, 164, 175) : (tile.Connecting || hasSaved ? Rgb(125, 224, 255) : Rgb(190, 206, 226));
@@ -5282,7 +5414,7 @@ internal static partial class Program
                         _pinDlgTile = null;
                         ShowWindow(hWnd, 0);
                         SetForegroundWindow(_hWallWnd);
-                        if (savePin) SaveTrustedPin(target.Key, target.Name, pin);
+                        target.PinToRemember = savePin ? pin : null;
                         target.ConnectWithPin(pin, false);
                     }
                     else
@@ -5704,6 +5836,7 @@ internal static partial class Program
                 }
                 if (!cliOk)
                 {
+                    lock (_peerLock) { _latestWanPeers = new List<DiscoveredPeer>(); }
                     _wanGatewayOnline = false;
                     if (++_wanFailStreak >= 2) TryHealEasyTierCore();
                     if (_hWallWnd != IntPtr.Zero) PostMessage(_hWallWnd, WM_APP_WAN_PEERS, IntPtr.Zero, IntPtr.Zero);
@@ -5753,10 +5886,20 @@ internal static partial class Program
     {
         List<DiscoveredPeer> snap;
         lock (_peerLock) { snap = new List<DiscoveredPeer>(_latestWanPeers); }
-        HashSet<string> onlineIps = new HashSet<string>();
+        // One that is also on the local network is better reached there.
+        HashSet<string> onlineIps = new HashSet<string>(), twins = new HashSet<string>();
+        foreach (DiscoveredPeer p in snap)
+        {
+            string name = KnownDevices.MeshName(p.Name);
+            if (snap.FindAll(o => KnownDevices.MeshName(o.Name) == name).Count == 1
+                && _tiles.Exists(t => !t.UseSocks5 && t.IsOnline && KnownDevices.MeshName(t.Name) == name)) twins.Add(p.Ip);
+        }
         foreach (DiscoveredPeer p in snap)
         {
             onlineIps.Add(p.Ip);
+            bool shown = _tiles.Exists(t => t.Key == p.Ip);
+            if (_removedDevices.Contains(p.Ip) || (!shown && twins.Contains(p.Ip))) continue;
+            if (!shown) MakeRoomForFound();
             // STANDBY ONLY (autoConnect = false): show online card, connect ONLY when user manually enters password!
             AddOrGetTile(p.Ip, p.Name, "", true, p.Route + " " + p.Lat + "ms", false, false);
         }
@@ -5764,8 +5907,11 @@ internal static partial class Program
         List<MacTileSession> toRemove = new List<MacTileSession>();
         foreach (MacTileSession t in _tiles)
         {
-            if (t.IsWanAutoDiscovered && !t.Connected && !t.Connecting && !onlineIps.Contains(t.Key))
-                toRemove.Add(t);
+            if (!t.UseSocks5) continue;
+            if (onlineIps.Contains(t.Key)) t.Missed = 0;
+            else if (_wanGatewayOnline) t.Missed = 3;
+            else t.Miss();
+            if (t.Discovered && !t.Connected && !t.Connecting && (t.IsOffline || twins.Contains(t.Key))) toRemove.Add(t);
         }
         foreach (MacTileSession r in toRemove) RemoveTile(r);
         UpdateTileHeadersAndTitle();
@@ -5783,12 +5929,13 @@ internal static partial class Program
         {
             ShowWindow(_hAddDlg, 5);
             SetForegroundWindow(_hAddDlg);
+            _dialogScans = true;
             StartLanDiscovery();
             return;
         }
         RECT wa;
         SystemParametersInfo(0x0030, 0, out wa, 0);
-        int w = 440, h = 368;
+        int w = 440, h = 396;
         int x = (wa.Left + wa.Right - w) / 2;
         int y = (wa.Top + wa.Bottom - h) / 2;
 
@@ -5809,29 +5956,35 @@ internal static partial class Program
         SendMessage(_hAddIp, WM_SETFONT, _hFont, new IntPtr(1));
         ImmAssociateContext(_hAddIp, IntPtr.Zero); // Pure ASCII input for IP address!
 
-        AddStatic(_hAddDlg, "连接密码 (PIN)：", 226, 146, 180, 20);
-        _hAddPin = CreateWindowEx(0x00000200, "EDIT", string.IsNullOrEmpty(_defaultPin) ? _lastPinSetting : _defaultPin,
+        AddStatic(_hAddDlg, "PIN（已记住可留空）：", 226, 146, 186, 20);
+        _hAddPin = CreateWindowEx(0x00000200, "EDIT", _defaultPin ?? "",
             0x50010080, 226, 168, 186, 26, _hAddDlg, new IntPtr(IDC_ADD_PIN), _hInst, IntPtr.Zero);
         SendMessage(_hAddPin, WM_SETFONT, _hFont, new IntPtr(1));
         ImmAssociateContext(_hAddPin, IntPtr.Zero); // Pure ASCII input for PIN!
 
+        _hAddSave = CreateWindowEx(0, "BUTTON", "记住此设备密码（下次双击免重输）",
+            0x50010003, 18, 204, 394, 24, _hAddDlg, new IntPtr(IDC_ADD_SAVE), _hInst, IntPtr.Zero);
+        SendMessage(_hAddSave, WM_SETFONT, _hFont, new IntPtr(1));
+        SendMessage(_hAddSave, 0x00F1, new IntPtr(1), IntPtr.Zero);
+
         _hAddCtrl = CreateWindowEx(0, "BUTTON", "控制 Mac 时 Ctrl 映射为 ⌘（控制 Windows 自动保持原键位）",
-            0x50010003, 18, 206, 394, 24, _hAddDlg, new IntPtr(IDC_ADD_CTRL), _hInst, IntPtr.Zero);
+            0x50010003, 18, 232, 394, 24, _hAddDlg, new IntPtr(IDC_ADD_CTRL), _hInst, IntPtr.Zero);
         SendMessage(_hAddCtrl, WM_SETFONT, _hFont, new IntPtr(1));
         SendMessage(_hAddCtrl, 0x00F1, new IntPtr(_ctrlAsCmd ? 1 : 0), IntPtr.Zero);
 
         _hAddWan = CreateWindowEx(0, "BUTTON", "公网省流模式（外网/热点推荐）",
-            0x50010003, 18, 234, 394, 24, _hAddDlg, new IntPtr(IDC_ADD_WAN), _hInst, IntPtr.Zero);
+            0x50010003, 18, 260, 394, 24, _hAddDlg, new IntPtr(IDC_ADD_WAN), _hInst, IntPtr.Zero);
         SendMessage(_hAddWan, WM_SETFONT, _hFont, new IntPtr(1));
         SendMessage(_hAddWan, 0x00F1, new IntPtr((_wanHubMode || _lastWanSetting) ? 1 : 0), IntPtr.Zero);
 
-        IntPtr bOk = CreateWindowEx(0, "BUTTON", "添加到监控墙并连接 (Enter)", 0x5001000B, 18, 268, 394, 34, _hAddDlg, new IntPtr(IDC_ADD_OK), _hInst, IntPtr.Zero);
+        IntPtr bOk = CreateWindowEx(0, "BUTTON", "添加到监控墙并连接 (Enter)", 0x5001000B, 18, 294, 394, 34, _hAddDlg, new IntPtr(IDC_ADD_OK), _hInst, IntPtr.Zero);
         SendMessage(bOk, WM_SETFONT, _hFontBold, new IntPtr(1));
 
-        _hAddLbl = AddStatic(_hAddDlg, "正在扫描局域网设备 (Win/Mac)...", 18, 310, 394, 20);
+        _hAddLbl = AddStatic(_hAddDlg, "正在扫描局域网设备 (Win/Mac)...", 18, 336, 394, 20);
         ShowWindow(_hAddDlg, 5);
         SetForegroundWindow(_hAddDlg);
         SetFocus(_hAddIp);
+        _dialogScans = true;
         StartLanDiscovery();
     }
 
@@ -5844,68 +5997,73 @@ internal static partial class Program
 
     private static void StartLanDiscovery()
     {
+        if (Interlocked.CompareExchange(ref _lanScanBusy, 1, 0) != 0) return;
+        List<string> known = new List<string>();
+        foreach (MacTileSession t in _tiles) if (!t.UseSocks5 && t.CanBeFound) known.Add(t.Host);
         ThreadPool.QueueUserWorkItem(_ =>
         {
-            List<DiscoveredPeer> found = new List<DiscoveredPeer>();
+            List<LanHost> found = new List<LanHost>();
             HashSet<string> seen = new HashSet<string>();
             try
             {
-                using (UdpClient udp = new UdpClient())
+                // It stays open: hosts before 5.2.4 may never answer again after one of their answers
+                // has found it closed.
+                if (_lanScan == null)
                 {
-                    udp.EnableBroadcast = true;
-                    udp.Client.ReceiveTimeout = 600;
-                    byte[] req = Encoding.UTF8.GetBytes("LANMAC_DISCOVER");
-                    // VPN-Safe Multi-NIC Discovery: broadcast on EVERY active real LAN subnet + global broadcast!
-                    HashSet<string> bcastTargets = new HashSet<string> { "255.255.255.255" };
+                    _lanScan = new UdpClient(new IPEndPoint(IPAddress.Any, 0));
+                    WinHostEngine.KeepToItself(_lanScan.Client);
+                    WinHostEngine.IgnoreUnreachable(_lanScan.Client);
+                }
+                UdpClient udp = _lanScan;
+                udp.EnableBroadcast = true;
+                udp.Client.ReceiveTimeout = 600;
+                byte[] req = Encoding.UTF8.GetBytes("LANMAC_DISCOVER");
+                // VPN-Safe Multi-NIC Discovery: broadcast on EVERY active real LAN subnet + global broadcast!
+                HashSet<string> bcastTargets = new HashSet<string> { "255.255.255.255" };
+                try
+                {
+                    foreach (NetworkInterface ni in NetworkInterface.GetAllNetworkInterfaces())
+                    {
+                        if (ni.OperationalStatus != OperationalStatus.Up) continue;
+                        if (ni.NetworkInterfaceType == NetworkInterfaceType.Loopback) continue;
+                        foreach (UnicastIPAddressInformation ua in ni.GetIPProperties().UnicastAddresses)
+                        {
+                            if (ua.Address.AddressFamily != AddressFamily.InterNetwork || ua.IPv4Mask == null) continue;
+                            byte[] ipb = ua.Address.GetAddressBytes();
+                            byte[] mb = ua.IPv4Mask.GetAddressBytes();
+                            // Skip Clash/TUN fake-IP range (198.18.x.x) & loopback
+                            if (ipb[0] == 127 || (ipb[0] == 198 && ipb[1] == 18)) continue;
+                            byte[] bc = new byte[4];
+                            for (int i = 0; i < 4; i++) bc[i] = (byte)(ipb[i] | ~mb[i]);
+                            bcastTargets.Add(new IPAddress(bc).ToString());
+                        }
+                    }
+                }
+                catch { }
+                // Broadcasts stay in this network. Known computers may be in another one.
+                foreach (string ip in known) bcastTargets.Add(ip);
+                foreach (string bt in bcastTargets)
+                {
+                    try { udp.Send(req, req.Length, new IPEndPoint(IPAddress.Parse(bt), DiscoveryPort)); } catch { }
+                }
+                long deadline = Stopwatch.GetTimestamp() + Stopwatch.Frequency * 12 / 10;
+                while (Stopwatch.GetTimestamp() < deadline)
+                {
                     try
                     {
-                        foreach (NetworkInterface ni in NetworkInterface.GetAllNetworkInterfaces())
-                        {
-                            if (ni.OperationalStatus != OperationalStatus.Up) continue;
-                            if (ni.NetworkInterfaceType == NetworkInterfaceType.Loopback) continue;
-                            foreach (UnicastIPAddressInformation ua in ni.GetIPProperties().UnicastAddresses)
-                            {
-                                if (ua.Address.AddressFamily != AddressFamily.InterNetwork || ua.IPv4Mask == null) continue;
-                                byte[] ipb = ua.Address.GetAddressBytes();
-                                byte[] mb = ua.IPv4Mask.GetAddressBytes();
-                                // Skip Clash/TUN fake-IP range (198.18.x.x) & loopback
-                                if (ipb[0] == 127 || (ipb[0] == 198 && ipb[1] == 18)) continue;
-                                byte[] bc = new byte[4];
-                                for (int i = 0; i < 4; i++) bc[i] = (byte)(ipb[i] | ~mb[i]);
-                                bcastTargets.Add(new IPAddress(bc).ToString());
-                            }
-                        }
+                        IPEndPoint remote = new IPEndPoint(IPAddress.Any, 0);
+                        byte[] resp = udp.Receive(ref remote);
+                        string ip = remote.Address.ToString();
+                        LanHost host = LanHost.Parse(Encoding.UTF8.GetString(resp), ip);
+                        if (host != null && seen.Add(ip)) found.Add(host);
                     }
-                    catch { }
-                    foreach (string bt in bcastTargets)
-                    {
-                        try { udp.Send(req, req.Length, new IPEndPoint(IPAddress.Parse(bt), DiscoveryPort)); } catch { }
-                    }
-                    long deadline = Stopwatch.GetTimestamp() + Stopwatch.Frequency * 12 / 10;
-                    while (Stopwatch.GetTimestamp() < deadline)
-                    {
-                        try
-                        {
-                            IPEndPoint remote = new IPEndPoint(IPAddress.Any, 0);
-                            byte[] resp = udp.Receive(ref remote);
-                            string text = Encoding.UTF8.GetString(resp);
-                            if (text.StartsWith("LANMAC_HOST|"))
-                            {
-                                string ip = remote.Address.ToString();
-                                if (ip != _myLocalIp && ip != "127.0.0.1" && seen.Add(ip))
-                                {
-                                    string[] parts = text.Split('|');
-                                    found.Add(new DiscoveredPeer { Name = parts.Length > 1 ? parts[1] : "Mac", Ip = ip, Route = "局域网", Lat = "<5ms" });
-                                }
-                            }
-                        }
-                        catch { break; }
-                    }
+                    catch { break; }
                 }
             }
             catch { }
-            lock (_peerLock) { _latestLanPeers = found; }
-            if (_hAddDlg != IntPtr.Zero && IsWindow(_hAddDlg)) PostMessage(_hAddDlg, WM_APP_LAN_FOUND, IntPtr.Zero, IntPtr.Zero);
+            lock (_peerLock) { _latestLanHosts = found; }
+            Interlocked.Exchange(ref _lanScanBusy, 0);
+            if (_hWallWnd != IntPtr.Zero) PostMessage(_hWallWnd, WM_APP_LAN_SCANNED, IntPtr.Zero, IntPtr.Zero);
         });
     }
 
@@ -5934,11 +6092,10 @@ internal static partial class Program
 
             case WM_APP_LAN_FOUND:
             {
-                List<DiscoveredPeer> snap;
-                lock (_peerLock) { snap = new List<DiscoveredPeer>(_latestLanPeers); }
+                List<LanHost> snap = _dialogHosts;
                 SendMessage(_hAddList, 0x0184, IntPtr.Zero, IntPtr.Zero);
-                foreach (DiscoveredPeer p in snap)
-                    SendMessage(_hAddList, 0x0180, IntPtr.Zero, string.Format("  {0}   ({1})   |  局域网", p.Name, p.Ip));
+                foreach (LanHost p in snap)
+                    SendMessage(_hAddList, 0x0180, IntPtr.Zero, string.Format("  [{0}] {1}   ({2})   |  局域网", p.Windows ? "Win" : "Mac", p.Name, p.Ip));
                 if (snap.Count > 0)
                 {
                     SendMessage(_hAddList, 0x0186, IntPtr.Zero, IntPtr.Zero);
@@ -5956,15 +6113,13 @@ internal static partial class Program
                 if (id == IDC_ADD_LIST && (notif == 1 || notif == 2))
                 {
                     int idx = SendMessage(_hAddList, 0x0188, IntPtr.Zero, IntPtr.Zero).ToInt32();
-                    lock (_peerLock)
-                    {
-                        if (idx >= 0 && idx < _latestLanPeers.Count) SetWindowText(_hAddIp, _latestLanPeers[idx].Ip);
-                    }
+                    if (idx >= 0 && idx < _dialogHosts.Count) SetWindowText(_hAddIp, _dialogHosts[idx].Ip);
                     if (notif == 2) SendMessage(hWnd, WM_COMMAND, new IntPtr(IDC_ADD_OK), IntPtr.Zero);
                 }
                 else if (id == IDC_ADD_SCAN)
                 {
                     SetWindowText(_hAddLbl, "正在扫描局域网...");
+                    _dialogScans = true;
                     StartLanDiscovery();
                 }
                 else if (id == IDC_ADD_OK)
@@ -5974,14 +6129,17 @@ internal static partial class Program
                     _ctrlAsCmd = SendMessage(_hAddCtrl, 0x00F0, IntPtr.Zero, IntPtr.Zero).ToInt32() == 1;
                     bool wan = SendMessage(_hAddWan, 0x00F0, IntPtr.Zero, IntPtr.Zero).ToInt32() == 1;
                     if (string.IsNullOrEmpty(ip)) { SetWindowText(_hAddLbl, "请输入 Mac IP 地址！"); return IntPtr.Zero; }
-                    _lastHostSetting = ip; _lastPinSetting = pin; _lastWanSetting = wan;
+                    _lastHostSetting = ip; _lastWanSetting = wan;
                     SaveSettings();
-                    string dispName = ip;
-                    lock (_peerLock)
-                    {
-                        foreach (DiscoveredPeer p in _latestLanPeers) if (p.Ip == ip) { dispName = p.Name; break; }
-                    }
-                    AddOrGetTile(ip, dispName, pin, wan, wan ? "公网" : "局域网", false, true);
+                    LanHost listed = _dialogHosts.Find(p => p.Ip == ip);
+                    MacTileSession shown = _tiles.Find(t => t.Key == ip);
+                    string dispName = listed != null ? listed.Name : ip;
+                    bool typed = pin != "";
+                    if (!typed) pin = LoadTrustedPin(ip, shown != null ? shown.Name : listed != null ? listed.Name : "");
+                    bool save = SendMessage(_hAddSave, 0x00F0, IntPtr.Zero, IntPtr.Zero).ToInt32() == 1;
+                    MacTileSession added = AddOrGetTile(ip, dispName, pin, wan, wan ? "公网" : "局域网", false, true);
+                    if (added != null && typed) added.PinToRemember = save ? pin : null;
+                    SetWindowText(_hAddPin, ""); // It belongs to this device only.
                     ShowWindow(hWnd, 0);
                     SetForegroundWindow(_hWallWnd);
                 }
@@ -6415,7 +6573,7 @@ internal static partial class Program
                 if (k != null)
                 {
                     _lastHostSetting = (k.GetValue("LastHost") as string) ?? "";
-                    _lastPinSetting = (k.GetValue("LastPin") as string) ?? "";
+                    _known = KnownDevices.Read(k.GetValue("KnownDevices") as string);
                     _savedHostPin = (k.GetValue("HostPin") as string) ?? "";
                     object cc = k.GetValue("CtrlAsCmd"); if (cc is int) _ctrlAsCmd = ((int)cc) != 0;
                     object wm = k.GetValue("WanMode"); if (wm is int) _lastWanSetting = ((int)wm) != 0;
@@ -6423,6 +6581,22 @@ internal static partial class Program
                     object ms = k.GetValue("MuteRemoteSpeaker"); if (ms is int) _muteRemoteSpeaker = ((int)ms) != 0;
                     object fs = k.GetValue("ForwardShortcuts"); if (fs is int) _forwardShortcuts = ((int)fs) != 0;
                 }
+            }
+        }
+        catch { }
+    }
+
+    // Before 5.2.4 the add dialog kept the last PIN in the clear.
+    private static void KeepOldPin()
+    {
+        try
+        {
+            using (RegistryKey k = Registry.CurrentUser.OpenSubKey(RegPath, true))
+            {
+                string pin = k == null ? null : k.GetValue("LastPin") as string;
+                if (pin == null) return;
+                if (_lastHostSetting != "" && LoadTrustedPin(_lastHostSetting, "") == "") SaveTrustedPin(_lastHostSetting, "", pin);
+                k.DeleteValue("LastPin", false);
             }
         }
         catch { }
@@ -6437,7 +6611,6 @@ internal static partial class Program
                 if (k != null)
                 {
                     k.SetValue("LastHost", _lastHostSetting ?? "");
-                    k.SetValue("LastPin", _lastPinSetting ?? "");
                     if (!string.IsNullOrEmpty(_savedHostPin)) k.SetValue("HostPin", _savedHostPin);
                     k.SetValue("CtrlAsCmd", _ctrlAsCmd ? 1 : 0, RegistryValueKind.DWord);
                     k.SetValue("WanMode", _lastWanSetting ? 1 : 0, RegistryValueKind.DWord);

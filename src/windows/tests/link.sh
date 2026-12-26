@@ -29,5 +29,5 @@ refs="-r:System.Runtime.Serialization.dll -r:System.Drawing.dll -r:System.IO.Com
 docker run --rm --pull never -v "$PWD:/src:ro" -v "$out/cs:/cs:ro" mono:6.12 sh -c "
     csc -nologo -platform:x64 -resource:/src/WinUpdater.cs -out:/tmp/new.exe /cs/5.2.7.txt &&
     csc -nologo -platform:x64 -resource:/src/WinUpdater.cs -out:/tmp/other.exe /cs/5.2.6.txt &&
-    csc -nologo -warn:4 -nowarn:CS1701 -out:/tmp/tests.exe $refs /cs/*.cs /src/VideoMetrics.cs /src/WinUpdater.cs /src/tests/*.cs &&
+    csc -nologo -warn:4 -nowarn:CS1701 -out:/tmp/tests.exe $refs /cs/*.cs /src/VideoMetrics.cs /src/WinUpdater.cs /src/KnownDevices.cs /src/tests/*.cs &&
     mono /tmp/tests.exe host.docker.internal $(cat "$out/port")"

@@ -112,16 +112,16 @@ func meshConfig(hostname: String, network: String, secret: String, relayOnly: Bo
     // cannot make, and so gets ahead of the real one. With UDP only a server that answers counts.
     let servers = ["43.228.79.100", "183.230.36.171", "47.103.35.100", "121.41.118.2"]
         .flatMap { host in ["tcp", "udp"].map { "[[peer]]\nuri = \"\($0)://\(host):11010\"" } }.joined(separator: "\n\n")
+    // They tell the public address, which a direct way needs. The first two are always asked and one of the
+    // others, and two have to answer. Addresses, as a proxy may make up what a name stands for.
+    let lookup = ["43.136.19.48:8000", "211.159.178.231:8489", "162.159.207.0:3478", "46.225.95.169:443", "111.206.174.3:3478", "106.12.251.193:3478"]
+        .map { "\"\($0)\"" }.joined(separator: ", ")
     return """
     hostname = "\(hostname)"
     dhcp = true
     listeners = ["udp://0.0.0.0:0", "tcp://0.0.0.0:0"]
     socks5_proxy = "socks5://127.0.0.1:10880"
-    stun_servers = [
-        "111.206.174.3:3478",
-        "106.12.251.193:3478",
-        "111.8.4.248:3478",
-    ]
+    stun_servers = [\(lookup)]
 
     [network_identity]
     network_name = "\(network)"

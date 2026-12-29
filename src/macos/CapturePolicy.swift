@@ -1,5 +1,6 @@
 import CoreGraphics
 import Foundation
+import IOKit.pwr_mgt
 
 struct DisplayCandidate {
     let id: UInt32
@@ -26,6 +27,28 @@ enum DisplayMode: Int, CaseIterable {
         case .virtual: return true
         case .system: return false
         }
+    }
+}
+
+// The display turns off soon after the Mac is locked. Then there is no picture of it, it may not even
+// count as a display, and posted mouse events do not turn it on. Typing the password needs it.
+enum DisplayPower {
+    private static let lock = NSLock()
+    private static var activity = IOPMAssertionID(0), last = -10.0
+
+    static var isAsleep: Bool { CGDisplayIsAsleep(CGMainDisplayID()) != 0 }
+
+    // Turns it on as a key press on this Mac would, and waits for it, if there is a limit.
+    static func wake(waiting limit: TimeInterval = 0) {
+        guard isAsleep else { return }
+        let start = ProcessInfo.processInfo.systemUptime
+        lock.lock()
+        if start - last >= 1 {
+            last = start
+            IOPMAssertionDeclareUserActivity("LanMac Pro remote control" as CFString, kIOPMUserActiveLocal, &activity)
+        }
+        lock.unlock()
+        while isAsleep, ProcessInfo.processInfo.systemUptime - start < limit { usleep(50_000) }
     }
 }
 

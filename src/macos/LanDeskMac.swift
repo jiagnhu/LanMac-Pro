@@ -556,6 +556,8 @@ private struct HostDisplays {
 
     // Called from the background accept loop. The controller allows 5s for HELLO.
     static func prepare() throws -> HostDisplays {
+        let start = ProcessInfo.processInfo.systemUptime
+        DisplayPower.wake(waiting: 1.5)
         let ready = DispatchSemaphore(value: 0)
         var result: Result<HostDisplays, Error>?
         let task = Task {
@@ -563,7 +565,7 @@ private struct HostDisplays {
             do { result = .success(try await resolve(mode: .current)) }
             catch { result = .failure(error) }
         }
-        guard ready.wait(timeout: .now() + 4) == .success, let value = result else {
+        guard ready.wait(timeout: .now() + 4 - (ProcessInfo.processInfo.systemUptime - start)) == .success, let value = result else {
             task.cancel()
             throw HostDisplayError.timedOut
         }
@@ -1001,6 +1003,7 @@ private final class MacHostSession: NSObject, SCStreamOutput, SCStreamDelegate {
     private var lastRemoteClip = ""
     private var clipTimer: DispatchSourceTimer?
     private var sleepActivity: NSObjectProtocol?
+    private var lastWakeCheck: TimeInterval = 0
     private let channel: PacketChannel
     // Only on encrypted connections. Set before the receive loop starts.
     private var copies: FileExchange?, drops: FileExchange?
@@ -1406,7 +1409,14 @@ private final class MacHostSession: NSObject, SCStreamOutput, SCStreamDelegate {
     }
 
     private func noteInput() {
-        locked { if !videoPaused { watchdog.input(ProcessInfo.processInfo.systemUptime) } }
+        let now = ProcessInfo.processInfo.systemUptime
+        let isDue = locked { () -> Bool in
+            if !videoPaused { watchdog.input(now) }
+            guard now - lastWakeCheck >= 0.5 else { return false }
+            lastWakeCheck = now
+            return true
+        }
+        if isDue { DisplayPower.wake() }
     }
 
     private func checkCapture() {
@@ -1436,6 +1446,7 @@ private final class MacHostSession: NSObject, SCStreamOutput, SCStreamDelegate {
         guard CGPreflightScreenCaptureAccess() else { stop(); return }
         let recentSample = locked { lastSampleTime > 0 && now - lastSampleTime < 3 }
         NSLog("LanMac: restarting capture (%@, recent sample %d)", why.rawValue, recentSample ? 1 : 0)
+        DisplayPower.wake()
         reconfigureStream(SwitchRequest(refresh: true, recovery: true))
     }
 
@@ -5765,6 +5776,10 @@ final class UnifiedAppController: NSObject, NSApplicationDelegate, NSWindowDeleg
         proc.arguments = ["-c", tomlPath, "-r", "127.0.0.1:15888", "--tcp-whitelist", "38900", "--console-log-level", "off"]
         proc.standardOutput = FileHandle.nullDevice
         proc.standardError = FileHandle.nullDevice
+        let socketLibrary = binDir + "/libmeshsocket.dylib" // see MeshSocket.c
+        if FileManager.default.fileExists(atPath: socketLibrary) {
+            proc.environment = ProcessInfo.processInfo.environment.merging(["DYLD_INSERT_LIBRARIES": socketLibrary]) { $1 }
+        }
         do {
             try proc.run()
             etProcess = proc

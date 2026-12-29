@@ -5640,11 +5640,9 @@ internal static partial class Program
         sb.AppendLine("dhcp = true");
         sb.AppendLine("listeners = [\"udp://0.0.0.0:0\", \"tcp://0.0.0.0:0\"]");
         sb.AppendLine("socks5_proxy = \"socks5://127.0.0.1:10880\"");
-        sb.AppendLine("stun_servers = [");
-        sb.AppendLine("    \"111.206.174.3:3478\",");
-        sb.AppendLine("    \"106.12.251.193:3478\",");
-        sb.AppendLine("    \"111.8.4.248:3478\",");
-        sb.AppendLine("]");
+        // They tell the public address, which a direct way needs. The first two are always asked and one of the
+        // others, and two have to answer. Addresses, as a proxy may make up what a name stands for.
+        sb.AppendLine("stun_servers = [\"43.136.19.48:8000\", \"211.159.178.231:8489\", \"162.159.207.0:3478\", \"46.225.95.169:443\", \"111.206.174.3:3478\", \"106.12.251.193:3478\"]");
         sb.AppendLine();
         sb.AppendLine("[network_identity]");
         sb.AppendLine("network_name = \"" + mesh.Name + "\"");

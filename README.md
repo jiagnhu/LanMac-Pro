@@ -48,6 +48,7 @@ LanMac-Pro/
 │       ├── FileExchange.swift     # 剪贴板图片、文件与拖放传送
 │       ├── RemoteAudio.swift      # 远端声音采集与播放
 │       ├── Reconnect.swift        # 断线重连策略
+│       ├── MeshSocket.c           # 让组网的探测和打洞绕过代理的虚拟网卡
 │       ├── TrackpadGestures.swift # 触控板手势的转发与还原
 │       ├── AppInstall.swift       # 安装到「应用程序」、应用内更新、登录时自动打开
 │       ├── build_mac_app.command  # 一键编译并安装到 /Applications/LanMac Pro.app

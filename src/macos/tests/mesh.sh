@@ -20,19 +20,23 @@ if args[1] == "sees" { // the output of easytier-cli
     }
 }
 SWIFT
+clang -O2 -Wall -Werror -dynamiclib MeshSocket.c -o "$dir/libmeshsocket.dylib"
 swiftc -module-cache-path "$dir/modules" MeshRoute.swift "$dir/main.swift" -o "$dir/tool"
 sees() { "$tools/easytier-cli" -p "127.0.0.1:2389$1" -o json peer 2>/dev/null | "$dir/tool" sees || true; }
 for way in direct relay; do
     "$dir/tool" "$dir" $way
     pids=()
-    for i in 0 1 2; do "$tools/easytier-core" -c "$dir/$i.toml" -r "127.0.0.1:2389$i" --tcp-whitelist 38900 --console-log-level off > /dev/null 2>&1 & pids+=($!); done
+    for i in 0 1 2; do DYLD_INSERT_LIBRARIES="$dir/libmeshsocket.dylib" "$tools/easytier-core" -c "$dir/$i.toml" -r "127.0.0.1:2389$i" --tcp-whitelist 38900 --console-log-level off > /dev/null 2>&1 & pids+=($!); done
     state="${way/%relay/relayed}"; found=
     for _ in $(seq 25); do
         sleep 2; one="$(sees 0)"; two="$(sees 1)"
         if [[ "$one" == *"test-1 at"*"$state"* && "$two" == *"test-0 at"*"$state"* ]]; then found=1; break; fi
     done
     other="$(sees 2)"
-    printf '%s\n' "$way: $one" "$way: $two" "$way, another code: $other"
+    for _ in $(seq 8); do nat="$("$tools/easytier-cli" -p 127.0.0.1:23890 -o json node 2>/dev/null | grep -oE '"udp_nat_type": *[0-9]+' | grep -oE '[0-9]+$' || true)"; [ "${nat:-0}" = 0 ] || break; sleep 1; done
+    # 1 to 5 can be reached directly, 6 and up only by some. 0 means that the lookup servers did not answer.
+    [ "${nat:-0}" != 0 ] || { echo "FAIL $way: the public address is unknown" >&2; exit 1; }
+    printf '%s\n' "$way: $one" "$way: $two" "$way, another code: $other" "$way: kind of network $nat"
     [ -n "$found" ] && [[ "$other" != *test-* && "$other" == *sees* ]] || { echo "FAIL $way" >&2; exit 1; }
     kill "${pids[@]}"; for p in "${pids[@]}"; do for _ in 1 2 3 4 5 6; do kill -0 "$p" 2>/dev/null || break; sleep 0.5; done; kill -9 "$p" 2>/dev/null || true; done
 done

@@ -13,7 +13,7 @@ internal static partial class Program
 {
     private const byte PKT_GESTURE = LanProto.PKT_GESTURE;
     private const int IDM_SPACE_EXPOSE = 270, IDM_SPACE_DESKTOP = 271, IDM_SPACE_APPS = 272, IDM_PERFORMANCE = 273, IDM_PROBE = 274,
-        IDM_SHORTCUTS = 275, IDM_LOGIN = 276, IDM_LICENSE = 277, IDM_CTX_RELAY = 278;
+        IDM_SHORTCUTS = 275, IDM_LOGIN = 276, IDM_LICENSE = 277, IDM_CTX_RELAY = 278, IDM_MESH = 279;
     private static readonly Guid MF_MT_YUV_MATRIX = new Guid("3e23d450-2c75-4d25-a00e-b91670d12327");
     private const int PINCH_TIMER = 1; // of a picture's window
     private static bool _forwardShortcuts = true, _atLogin;
@@ -57,6 +57,7 @@ internal static partial class Program
                 try { LoginItem.IsOn = !LoginItem.IsOn; } catch (Exception e) { MessageBox(owner, "没能更改登录时自动打开：" + e.Message, AppTitle, 0x30); }
                 break;
             case IDM_LICENSE: ShowLicense(owner); return true;
+            case IDM_MESH: ShowMeshDialog(); return true;
             case IDM_CTX_RELAY:
                 if (t == null || t.Connected || t.Connecting || !t.UseSocks5) return true;
                 t.RelayOnly = !t.RelayOnly;
@@ -172,7 +173,7 @@ internal static partial class Program
     // only, which is enough to keep both directions on the relay. Returns what went wrong.
     private static string SwitchTunnel(bool relay, string host, Func<bool> wanted)
     {
-        if (!ResolveMeshIdentity()) return "连接失败：未配置公网组网（缺少 mesh.conf）";
+        if (_mesh == null) return "连接失败：还没有设置公网组网";
         lock (_etLock)
         {
             _relayOnly = relay;
@@ -188,6 +189,223 @@ internal static partial class Program
             lock (_peerLock) if (_latestWanPeers.Exists(p => p.Ip == host && (!relay || p.Route.StartsWith("relay")))) return null;
         }
         return "连接失败：公网组网中找不到对方";
+    }
+    #endregion
+
+    #region Mesh
+    private const int IDC_ADD_MESH = 110, IDC_MESH_CODE = 140, IDC_MESH_OK = 141, IDC_MESH_OTHER = 142, IDC_MESH_CLOSE = 143;
+    private static volatile MeshIdentity _mesh; // null without one. Changes on the window's thread.
+    private static int _meshGeneration, _meshSwitching; // protected by _peerLock
+    private static double _meshSince = LanProto.SteadyTime();
+    private static IntPtr _hMeshDlg, _hMeshText, _hMeshCode, _hMeshStatus, _hMeshOk, _hMeshOther, _hMeshClose;
+    private static WndProcDelegate _meshDlgProcDel;
+    private static RECT _netPill;
+
+    private static bool IsOnNetPill(int x, int y) { return x >= _netPill.Left && x < _netPill.Right && y >= _netPill.Top && y < _netPill.Bottom; }
+
+    private static string MeshFolder { get { return Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "LanMac"); } }
+    private static MeshIdentity MeshFromEnvironment()
+    {
+        return MeshIdentity.From((Environment.GetEnvironmentVariable("LANMAC_MESH_NAME") ?? "").Trim(), (Environment.GetEnvironmentVariable("LANMAC_MESH_SECRET") ?? "").Trim());
+    }
+    // What the user did here last: 1 left, 0 joined, -1 neither.
+    private static int MeshChoice()
+    {
+        try
+        {
+            using (RegistryKey k = Registry.CurrentUser.OpenSubKey(RegPath))
+            {
+                object left = k == null ? null : k.GetValue("MeshLeft");
+                return left is int ? (int)left : -1;
+            }
+        }
+        catch (Exception) { return -1; }
+    }
+    // What the user has set up here comes first. Who never did keeps the order there was before.
+    private static MeshIdentity FindMesh()
+    {
+        MeshIdentity found = MeshFromEnvironment();
+        if (found != null) return found;
+        int choice = MeshChoice();
+        string own = Path.Combine(MeshFolder, "mesh.conf"), beside = Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "mesh.conf");
+        foreach (string file in choice == 1 ? new string[] { own } : choice == 0 ? new string[] { own, beside } : new string[] { beside, own })
+        {
+            try { if (File.Exists(file)) found = MeshIdentity.Read(File.ReadAllText(file)); } catch (Exception) { }
+            if (found != null) return found;
+        }
+        if (choice == 1) return null;
+        try
+        {
+            using (Stream s = Assembly.GetExecutingAssembly().GetManifestResourceStream(EtMeshRes))
+                if (s != null) using (StreamReader r = new StreamReader(s)) return MeshIdentity.Read(r.ReadToEnd());
+        }
+        catch (Exception) { }
+        return null;
+    }
+
+    // Joins a mesh, or leaves it with null. Connections through the old one end.
+    private static void UseMesh(MeshIdentity mesh)
+    {
+        string file = Path.Combine(MeshFolder, "mesh.conf");
+        if (mesh != null)
+        {
+            Directory.CreateDirectory(MeshFolder);
+            File.WriteAllText(file + ".tmp", mesh.Write());
+            File.Copy(file + ".tmp", file, true);
+            File.Delete(file + ".tmp");
+        }
+        else if (File.Exists(file)) File.Delete(file);
+        using (RegistryKey k = Registry.CurrentUser.CreateSubKey(RegPath)) k.SetValue("MeshLeft", mesh == null ? 1 : 0, RegistryValueKind.DWord);
+
+        foreach (MacTileSession t in _tiles.ToArray()) if (t.UseSocks5) RemoveTile(t);
+        lock (_peerLock) // What was true in the old one must not show up any more.
+        {
+            _mesh = mesh; _meshGeneration++; _meshSwitching++;
+            _latestWanPeers = new List<DiscoveredPeer>();
+            _wanGatewayOnline = false; _myWanIp = "";
+        }
+        _wanHubMode = mesh != null;
+        _relayOnly = false;
+        _meshSince = LanProto.SteadyTime();
+        if (mesh != null)
+        {
+            foreach (KnownDevice d in _known.List) if (_tiles.Count < MaxTiles && KnownDevices.IsMesh(d.Key)) ShowKnown(d);
+            SetTimer(_hWallWnd, new IntPtr(2), 3000, IntPtr.Zero);
+        }
+        ThreadPool.QueueUserWorkItem(_ =>
+        {
+            lock (_etLock)
+            {
+                StopManagedEasyTier();
+                lock (_peerLock) _meshSwitching--;
+                StartManagedEasyTier();
+                if (_mesh == null && !string.IsNullOrEmpty(_etDir)) try { File.Delete(Path.Combine(_etDir, "win_unified_wan.toml")); } catch (Exception) { }
+            }
+        });
+        UpdateTileHeadersAndTitle();
+        RefreshWallMenu();
+    }
+
+    private static string MeshStatus()
+    {
+        if (Assembly.GetExecutingAssembly().GetManifestResourceInfo(EtBundleRes) == null && !File.Exists(Path.Combine(AppDomain.CurrentDomain.BaseDirectory, @"easytier\easytier-core.exe")))
+            return "这份 LanMac Pro 缺少组网组件，请重新下载安装。";
+        if (!_wanHubMode) return "这次以纯局域网方式打开，没有启动组网。";
+        lock (_peerLock)
+        {
+            if (!_wanGatewayOnline || string.IsNullOrEmpty(_myWanIp))
+                return LanProto.SteadyTime() - _meshSince < 30 ? "正在启动组网，通常需要几秒…" : "组网还没有启动。请检查网络，代理或安全软件也可能拦截了它。";
+            int others = _latestWanPeers.Count;
+            return "组网已启动，本机地址 " + _myWanIp + "。" + (others == 0 ? "还没有发现其他在线的电脑。" : "其他在线的电脑：" + others + " 台。");
+        }
+    }
+    private static void ShowMeshStatus()
+    {
+        if (_hMeshDlg == IntPtr.Zero || !IsWindowVisible(_hMeshDlg) || _mesh == null) return;
+        string status = MeshStatus();
+        if (GetCtrlText(_hMeshStatus) != status) SetWindowText(_hMeshStatus, status);
+    }
+
+    private static void ShowMeshDialog()
+    {
+        if (MeshFromEnvironment() != null)
+        {
+            MessageBox(_hWallWnd, "公网组网由环境变量设置。要在这里更改，请先去掉 LANMAC_MESH_NAME 和 LANMAC_MESH_SECRET，再重新打开 LanMac Pro。", AppTitle, 0x40);
+            return;
+        }
+        if (_hMeshDlg == IntPtr.Zero || !IsWindow(_hMeshDlg))
+        {
+            RECT wa;
+            SystemParametersInfo(0x0030, 0, out wa, 0);
+            const int w = 446, h = 372;
+            _hMeshDlg = CreateWindowEx(0, "LanMacMeshDlgClass", "公网组网设置", 0x00CA0000, (wa.Left + wa.Right - w) / 2, (wa.Top + wa.Bottom - h) / 2, w, h, _hWallWnd, IntPtr.Zero, _hInst, IntPtr.Zero);
+            EnableDarkTitleBar(_hMeshDlg);
+            ApplyWindowIcons(_hMeshDlg);
+            _hMeshText = AddStatic(_hMeshDlg, "", 18, 14, 404, 146);
+            // Several lines, only for what a pairing code is made of
+            _hMeshCode = CreateWindowEx(0x00000200, "EDIT", "", 0x50010044, 18, 166, 404, 50, _hMeshDlg, new IntPtr(IDC_MESH_CODE), _hInst, IntPtr.Zero);
+            SendMessage(_hMeshCode, WM_SETFONT, _hFont, new IntPtr(1));
+            ImmAssociateContext(_hMeshCode, IntPtr.Zero);
+            _hMeshStatus = AddStatic(_hMeshDlg, "", 18, 226, 404, 42);
+            _hMeshOk = AddMeshButton(IDC_MESH_OK, 18, 160);
+            _hMeshOther = AddMeshButton(IDC_MESH_OTHER, 188, 130);
+            _hMeshClose = AddMeshButton(IDC_MESH_CLOSE, 328, 94);
+        }
+        FillMeshDialog("", "");
+        ShowWindow(_hMeshDlg, 5);
+        SetForegroundWindow(_hMeshDlg);
+        SetFocus(_hMeshCode);
+    }
+    private static IntPtr AddMeshButton(int id, int x, int w)
+    {
+        IntPtr button = CreateWindowEx(0, "BUTTON", "", 0x5001000B, x, 280, w, 34, _hMeshDlg, new IntPtr(id), _hInst, IntPtr.Zero);
+        SendMessage(button, WM_SETFONT, _hFontBold, new IntPtr(1));
+        return button;
+    }
+    // Without a mesh the field takes the code of another computer, otherwise it shows ours.
+    private static void FillMeshDialog(string typed, string note)
+    {
+        MeshIdentity mesh = _mesh;
+        SetWindowText(_hMeshText, mesh == null
+            ? "让不在同一个局域网里的电脑也能互相找到。\n\n第一台电脑：点「创建新组网」，会得到一个配对码。\n其他电脑：把配对码粘贴到下面，点「加入」。\n\n所有电脑要用同一个配对码，不要各自创建。"
+            : "公网组网已设置。在其他电脑上打开「公网组网设置」，粘贴下面的配对码，它们就会互相出现在监控墙上。\n\n配对码相当于组网的钥匙，只用在自己的电脑上，不要发到公开的地方。连接时仍然需要对方的密码 (PIN)。");
+        SendMessage(_hMeshCode, 0x00CF, new IntPtr(mesh == null ? 0 : 1), IntPtr.Zero); // EM_SETREADONLY
+        SetWindowText(_hMeshCode, mesh == null ? typed : mesh.Code);
+        SetWindowText(_hMeshStatus, mesh == null ? note : MeshStatus());
+        SetWindowText(_hMeshOk, mesh == null ? "加入 (Enter)" : "📋 复制配对码");
+        SetWindowText(_hMeshOther, mesh == null ? "创建新组网" : "退出组网…");
+        SetWindowText(_hMeshClose, mesh == null ? "取消" : "完成");
+        InvalidateRect(_hMeshDlg, IntPtr.Zero, true);
+    }
+    private static void ChangeMesh(MeshIdentity mesh)
+    {
+        try { UseMesh(mesh); }
+        catch (Exception e) { MessageBox(_hMeshDlg, "没能保存公网组网设置：" + e.Message, AppTitle, 0x30); return; }
+        FillMeshDialog("", "");
+    }
+
+    private static IntPtr MeshDlgWndProc(IntPtr hWnd, uint msg, IntPtr wParam, IntPtr lParam)
+    {
+        switch (msg)
+        {
+            case WM_DRAWITEM:
+                HandleOwnerDrawButton(lParam);
+                return new IntPtr(1);
+            case WM_CTLCOLORSTATIC: // also of the field while it is read-only
+                bool isCode = lParam == _hMeshCode;
+                SetTextColor(wParam, isCode ? Rgb(125, 224, 255) : lParam == _hMeshStatus ? (_mesh == null ? Rgb(253, 186, 116) : Rgb(125, 211, 252)) : Rgb(226, 232, 240));
+                SetBkColor(wParam, isCode ? Rgb(24, 33, 49) : Rgb(17, 22, 33));
+                return isCode ? _hEditBrush : _hDlgBrush;
+            case WM_CTLCOLOREDIT:
+                SetTextColor(wParam, Rgb(125, 224, 255));
+                SetBkColor(wParam, Rgb(24, 33, 49));
+                return _hEditBrush;
+            case WM_COMMAND:
+                int id = wParam.ToInt32() & 0xFFFF;
+                MeshIdentity mesh = _mesh;
+                if (id == IDC_MESH_CLOSE) SendMessage(hWnd, WM_CLOSE, IntPtr.Zero, IntPtr.Zero);
+                else if (id == IDC_MESH_OK && mesh != null)
+                {
+                    SetWindowsClipboardText(hWnd, mesh.Code);
+                    SetWindowText(_hMeshOk, "✓ 已复制");
+                    InvalidateRect(_hMeshOk, IntPtr.Zero, false);
+                }
+                else if (id == IDC_MESH_OK)
+                {
+                    string typed = GetCtrlText(_hMeshCode);
+                    MeshIdentity found = MeshIdentity.FromCode(typed);
+                    if (found != null) ChangeMesh(found);
+                    else FillMeshDialog(typed, typed.Trim() == "" ? "请先粘贴其他电脑上的配对码。如果这是第一台，请点「创建新组网」。" : "配对码不完整或有误，请在另一台电脑上重新复制。");
+                }
+                else if (id == IDC_MESH_OTHER && mesh == null) ChangeMesh(MeshIdentity.Create());
+                else if (id == IDC_MESH_OTHER && MessageBox(hWnd, "退出公网组网？\n\n经公网的连接会断开，本机不再出现在其他电脑上。本机保存的配对码会删除，要重新加入，需要从其他电脑复制。局域网不受影响。", AppTitle, 0x134) == 6) ChangeMesh(null);
+                return IntPtr.Zero;
+            case WM_CLOSE:
+                ShowWindow(hWnd, 0);
+                SetForegroundWindow(_hWallWnd);
+                return IntPtr.Zero;
+        }
+        return DefWindowProc(hWnd, msg, wParam, lParam);
     }
     #endregion
 

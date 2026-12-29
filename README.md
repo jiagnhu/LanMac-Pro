@@ -15,7 +15,7 @@ Ultra-lightweight, native **Windows ↔ macOS** all-in-one multi-device surveill
 - **桌面独立应用，无黑框终端**：
   - **Windows**：支持编译为真正单文件独立 `LanMacPro.exe`（内置高分图标 + 内置 EasyTier 组件 + Win32 Job Object 自动清理子进程，无 `.cmd`、无 `.ico`、无残留）。
   - **macOS**：一键打包生成桌面原生 `LanMac Pro.app`（带 `AppIcon.icns` 与内置 EasyTier 生命周期管理）。
-- **局域网 + 公网穿透（兼容增强模式 VPN）**：局域网支持多网卡定向广播自动发现；可选配置私有 EasyTier 加密组网（AES-256-GCM + `no_tun` + `use_smoltcp` + 本地 SOCKS5 网关），在增强模式 VPN 环境下依然毫秒级直连。
+- **局域网 + 公网穿透（兼容增强模式 VPN）**：局域网支持多网卡定向广播自动发现；可在应用内设置私有 EasyTier 加密组网，用配对码加入（5.2.5 起，AES-256-GCM + `no_tun` + `use_smoltcp` + 本地 SOCKS5 网关），在增强模式 VPN 环境下依然毫秒级直连。
 - **全平台 v5.1 完整互联（Win ↔ Mac / Win ↔ Win / Mac ↔ Mac）**：全程端到端加密（X25519 + AES-256-GCM + 60 万次 PBKDF2-SHA256 双向 PIN 证明，密码永不明文传输），防降级记忆，断线自动重连，剪贴板文字/图片/文件双向同步，拖放文件进大窗直达对方「下载」，48 kHz Opus 远端声音同步与被控端扬声器防崩溃自动静音，**双端隐私保护屏保**（物理屏幕覆盖暗色幕布防偷窥且拦截本机键鼠篡改，远端画面不受影响，支持本机 `Ctrl+Alt+Esc` / `⌃⌥Esc` 紧急解除与断连自动撤销），**Windows & macOS 双端应用内自动更新与启动异常自动回滚**，支持 `2560 2K` 与 `原生 4K` 高清画质。
 - **触控板手势（5.2 起）**：在远端大窗里捏合缩放、三指轻扫切换桌面、打开调度中心等，按被控端系统对应执行；还可查看实时性能、改走公网中继、登录 Windows 时自动打开。
 - **防死机与安全机制**：
@@ -38,7 +38,8 @@ LanMac-Pro/
 │   │   ├── RemoteAudio.cs         # 48 kHz Opus 远端声音编解码、WASAPI Loopback 采集与被控端防崩溃静音
 │   │   ├── PrivacyShield.cs       # Windows 10 2004+ 捕获排除隐私保护屏保与物理输入拦截
 │   │   ├── WinUpdater.cs          # Windows 应用内自动更新（SHA-256/版本校验、私有组网保留、崩溃自动回滚）
-│   │   ├── Features.cs            # 触控板手势、实时性能、公网中继与登录时自动打开
+│   │   ├── Features.cs            # 触控板手势、实时性能、公网组网设置、公网中继与登录时自动打开
+│   │   ├── MeshIdentity.cs        # 公网组网的配对码与 mesh.conf
 │   │   ├── VideoMetrics.cs        # 视频耗时统计
 │   │   └── tests/                 # 编译检查，以及与 macOS 代码的互通测试（需要 Docker）
 │   └── macos/
@@ -67,7 +68,14 @@ LanMac-Pro/
 ## 快速构建与运行 (Build & Run)
 
 ### 1. 配置公网私有组网（可选，纯局域网可跳过）
-如需跨公网/跨 VPN 自动发现并加密直连多台电脑，请复制模板并填入你自己的随机网络名与密钥：
+如需跨公网/跨 VPN 自动发现并加密直连多台电脑，在应用里设置即可（5.2.5 起）：点击顶栏的「公网未设置」，或菜单里的「公网组网设置…」。
+
+1. 在第一台电脑上点「创建新组网」，复制生成的配对码。
+2. 在其他电脑上粘贴这个配对码，点「加入」。
+
+配对码相当于组网的钥匙，不要发到公开的地方。连接时仍然需要对方的 PIN。
+
+也可以用配置文件设置：复制模板并填入你自己的随机网络名与密钥。
 
 ```bash
 cp mesh.example.conf mesh.conf

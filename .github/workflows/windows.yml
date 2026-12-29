@@ -39,7 +39,29 @@ jobs:
             [Drawing.Graphics]::FromImage($picture).CopyFromScreen($area.Location, [Drawing.Point]::Empty, $area.Size)
             $picture.Save("$PWD\dist\$name.png")
           }
-          function Start-Once($exe, $name) {
+          # Creates a network for the internet in the settings, as a user would.
+          function Try-Mesh($app) {
+            $win = Add-Type -Name Win -Namespace Test -PassThru -MemberDefinition @'
+              [DllImport("user32.dll", CharSet = CharSet.Unicode)] public static extern IntPtr FindWindow(string name, IntPtr title);
+              [DllImport("user32.dll")] public static extern bool PostMessage(IntPtr window, uint message, IntPtr w, IntPtr l);
+          '@
+            $win::PostMessage($win::FindWindow('LanMacWallClass', [IntPtr]::Zero), 0x111, [IntPtr]279, [IntPtr]::Zero) | Out-Null
+            Start-Sleep 2
+            $dialog = $win::FindWindow('LanMacMeshDlgClass', [IntPtr]::Zero)
+            if ($dialog -eq [IntPtr]::Zero) { throw "The settings do not open" }
+            Save-Screen 'mesh-settings'
+            $win::PostMessage($dialog, 0x111, [IntPtr]142, [IntPtr]::Zero) | Out-Null
+            for ($i = 0; $i -lt 40 -and $app.MainWindowTitle -notmatch '10\.126\.126\.\d'; $i++) { Start-Sleep 1; $app.Refresh() }
+            Start-Sleep 3
+            Save-Screen 'mesh-created'
+            $file = "$env:LOCALAPPDATA\LanMac\mesh.conf"
+            if (-not (Test-Path $file)) { throw "The network is not saved" }
+            if (-not (Get-Process easytier-core -ErrorAction SilentlyContinue)) { throw "The tunnel does not run" }
+            if ($app.MainWindowTitle -match '10\.126\.126\.\d') { Write-Host "The network is up: '$($app.MainWindowTitle)'" }
+            else { Write-Host "::warning::The public servers could not be reached from here" }
+            Remove-Item $file
+          }
+          function Start-Once($exe, $name, [switch]$mesh) {
             $app = Start-Process $exe '--lan' -PassThru
             Start-Sleep 12
             Save-Screen $name
@@ -47,6 +69,7 @@ jobs:
             if ($app.HasExited) { throw "$name ended with exit code $($app.ExitCode)" }
             Write-Host "$name shows '$($app.MainWindowTitle)', responding: $($app.Responding)"
             if (-not $app.Responding -or -not $app.MainWindowTitle) { throw "$name has no working window" }
+            if ($mesh) { Try-Mesh $app }
             $listens = [bool](Get-NetTCPConnection -State Listen -LocalPort 38900 -ErrorAction SilentlyContinue)
             Stop-Process -Id $app.Id -Force
             $app.WaitForExit()
@@ -60,8 +83,8 @@ jobs:
           $changed = $text.Replace('if (!gpuOk)', 'if (false)')
           if ($changed -eq $text) { throw "The check for a graphics card has moved" }
           [IO.File]::WriteAllText($source, $changed, (New-Object Text.UTF8Encoding $true))
-          .\build_windows.ps1 -MeshConfig ''
-          if (-not (Start-Once "$PWD\dist\LanMacPro.exe" 'without-graphics-card')) { throw "The app does not wait for connections" }
+          .\build_windows.ps1 -BundleEasyTier -MeshConfig ''
+          if (-not (Start-Once "$PWD\dist\LanMacPro.exe" 'without-graphics-card' -mesh)) { throw "The app does not wait for connections" }
           "Waiting for connections on port 38900"
 
           # An update, from the moment the old version quits. The new one takes its place and

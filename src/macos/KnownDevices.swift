@@ -63,21 +63,39 @@ struct KnownDevices: Equatable {
     mutating func forget(_ key: String) { list.removeAll { $0.key == key } }
 
     // Routers hand out new addresses now and then. Returns the devices that have moved.
-    mutating func follow(_ hosts: [LanHost], isMesh: (String) -> Bool, busy: (String) -> Bool) -> [(from: KnownDevice, to: KnownDevice)] {
-        var moved: [(from: KnownDevice, to: KnownDevice)] = []
-        for device in list where !isMesh(device.key) && !device.key.contains(":") && !busy(device.key) {
-            guard let i = list.firstIndex(of: device) else { continue } // replaced by one that has moved
+    mutating func follow(_ hosts: [LanHost], isMesh: (String) -> Bool, busy: (String) -> Bool) -> [Move] {
+        var targets: [String: (key: String, id: String?)] = [:]
+        for (i, device) in list.enumerated() where !isMesh(device.key) && !device.key.contains(":") && !busy(device.key) {
             if let there = hosts.first(where: { $0.ip == device.key }), device.id == nil || device.isSame(as: there) {
                 if let id = there.id { list[i].id = id }
                 continue
             }
-            guard let host = hosts.first(where: device.isSame), !busy(host.ip) else { continue }
-            var new = device
-            new.key = host.ip; new.id = host.id ?? device.id
-            list[i] = new
-            list = list.enumerated().filter { $0.offset == i || $0.element.key != new.key }.map(\.element)
-            moved.append((device, new))
+            if let host = hosts.first(where: device.isSame), !busy(host.ip) { targets[device.key] = (host.ip, host.id) }
         }
-        return moved
+        return move(targets)
+    }
+    // The mesh does so whenever computers come back in another order, but has no ID for them.
+    mutating func followMesh(_ peers: [MeshPeer], busy: (String) -> Bool) -> [Move] {
+        var targets: [String: (key: String, id: String?)] = [:]
+        for device in list where isMeshAddress(device.key) && device.name != device.key && !busy(device.key) {
+            let same = peers.filter { meshName($0.name) == meshName(device.name) }
+            // Two may have the same name.
+            if same.count == 1, same[0].ip != device.key, !busy(same[0].ip), !list.contains(where: { $0.key == same[0].ip && meshName($0.name) == meshName(device.name) }) { targets[device.key] = (same[0].ip, nil) }
+        }
+        return move(targets)
+    }
+
+    typealias Move = (from: KnownDevice, to: KnownDevice)
+    // All at once, since two may have changed places.
+    private mutating func move(_ targets: [String: (key: String, id: String?)]) -> [Move] {
+        var moves: [Move] = [], taken = Set<String>()
+        for device in list {
+            guard let target = targets[device.key], taken.insert(target.key).inserted else { continue }
+            var new = device
+            new.key = target.key; new.id = target.id ?? device.id
+            moves.append((device, new))
+        }
+        list = list.compactMap { device in moves.first { $0.from == device }?.to ?? (taken.contains(device.key) ? nil : device) }
+        return moves
     }
 }

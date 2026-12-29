@@ -108,10 +108,10 @@ internal sealed class KnownDevices
     // Routers hand out new addresses now and then. Returns the old address of each device that has moved.
     public List<KeyValuePair<string, KnownDevice>> Follow(List<LanHost> hosts, Predicate<string> busy)
     {
-        List<KeyValuePair<string, KnownDevice>> moved = new List<KeyValuePair<string, KnownDevice>>();
-        foreach (KnownDevice d in new List<KnownDevice>(List))
+        Dictionary<string, LanHost> targets = new Dictionary<string, LanHost>();
+        foreach (KnownDevice d in List)
         {
-            if (IsMesh(d.Key) || d.Key.IndexOf(':') >= 0 || busy(d.Key) || !List.Contains(d)) continue;
+            if (IsMesh(d.Key) || d.Key.IndexOf(':') >= 0 || busy(d.Key)) continue;
             LanHost there = hosts.Find(h => h.Ip == d.Key);
             if (there != null && (d.Id == "" || d.IsSame(there)))
             {
@@ -119,13 +119,40 @@ internal sealed class KnownDevices
                 continue;
             }
             LanHost host = hosts.Find(h => d.IsSame(h));
-            if (host == null || busy(host.Ip)) continue;
-            string old = d.Key;
-            d.Key = host.Ip;
-            if (host.Id != "") d.Id = host.Id;
-            List.RemoveAll(o => o != d && o.Key == d.Key);
-            moved.Add(new KeyValuePair<string, KnownDevice>(old, d));
+            if (host != null && !busy(host.Ip)) targets[d.Key] = host;
         }
-        return moved;
+        return Move(targets);
+    }
+    // The mesh does so whenever computers come back in another order, but has no ID for them.
+    public List<KeyValuePair<string, KnownDevice>> FollowMesh(List<LanHost> peers, Predicate<string> busy)
+    {
+        Dictionary<string, LanHost> targets = new Dictionary<string, LanHost>();
+        foreach (KnownDevice d in List)
+        {
+            if (!IsMesh(d.Key) || d.Name == d.Key || busy(d.Key)) continue;
+            List<LanHost> same = peers.FindAll(p => MeshName(p.Name) == MeshName(d.Name));
+            // Two may have the same name.
+            if (same.Count == 1 && same[0].Ip != d.Key && !busy(same[0].Ip) && !List.Exists(o => o.Key == same[0].Ip && MeshName(o.Name) == MeshName(d.Name))) targets[d.Key] = same[0];
+        }
+        return Move(targets);
+    }
+    // All at once, since two may have changed places.
+    private List<KeyValuePair<string, KnownDevice>> Move(Dictionary<string, LanHost> targets)
+    {
+        List<KeyValuePair<string, KnownDevice>> moves = new List<KeyValuePair<string, KnownDevice>>();
+        HashSet<string> taken = new HashSet<string>();
+        foreach (KnownDevice d in List)
+        {
+            LanHost to;
+            if (targets.TryGetValue(d.Key, out to) && taken.Add(to.Ip)) moves.Add(new KeyValuePair<string, KnownDevice>(d.Key, d));
+        }
+        foreach (KeyValuePair<string, KnownDevice> move in moves)
+        {
+            LanHost to = targets[move.Key];
+            move.Value.Key = to.Ip;
+            if (to.Id != "") move.Value.Id = to.Id;
+        }
+        List.RemoveAll(d => taken.Contains(d.Key) && !moves.Exists(m => m.Value == d));
+        return moves;
     }
 }

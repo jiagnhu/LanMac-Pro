@@ -299,10 +299,25 @@ check(mesh?.local == "10.126.126.1" && mesh?.peers.count == 2, "local address, n
 check(mesh?.peers.first { $0.name == "mini" }?.routeText == "公网中继 157ms", "relayed peer")
 check(mesh?.peers.first { $0.ip == "10.126.126.2" } == MeshPeer(ip: "10.126.126.2", name: "设备-10.126.126.2", relayed: false, latencyMs: nil), "direct peer without a name")
 check(MeshPeer.parse(Data("error".utf8)) == nil, "tunnel not running")
+let undecided = MeshPeer.parse(Data(table.replacingOccurrences(of: "10.126.126.3", with: "10.126.126.1").utf8)), twice = MeshPeer.parse(Data(table.replacingOccurrences(of: "10.126.126.3", with: "10.126.126.2").utf8))
+check(undecided?.peers.map(\.ip) == ["10.126.126.2"] && twice?.local == "10.126.126.1" && twice?.peers.isEmpty == true, "an address that two have is nobody's yet")
 check(isMeshAddress("10.126.126.2") && !isMeshAddress("192.168.1.20"), "LAN addresses are not on the mesh")
 for relay in [true, false] {
     check(meshConfig(hostname: "a", network: "n", secret: "s", relayOnly: relay).contains("\ndisable_p2p = \(relay)\n"), "relay flag")
+    for way in ["tcp", "udp"] { check(meshConfig(hostname: "a", network: "n", secret: "s", relayOnly: relay).components(separatedBy: "\n[[peer]]\nuri = \"\(way)://").count == 5, "every server by \(way)") }
 }
+
+let identity = MeshIdentity(name: "lanmac-1a2b3c4d", secret: "00112233445566778899aabbccddeeff")!
+let pairing = "LMESH-bGFubWFjLTFhMmIzYzRkCjAwMTEyMjMzNDQ1NTY2Nzc4ODk5YWFiYmNjZGRlZWZm5thOwg" // the same in LinkTests.cs
+check(identity.code == pairing && MeshIdentity(code: pairing) == identity, "the pairing code that Windows makes and reads")
+check(MeshIdentity(code: "配对码：\(pairing)，发给你了") == identity && MeshIdentity(code: "LMESH-bGFubWFjLTFhMmIzYzRkCjAwMTEyMjMzND\n  Q1NTY2Nzc4ODk5YWFiYmNjZGRlZWZm5thOwg\n") == identity, "in a message, or broken into lines")
+for bad in ["", "LMESH-", String(pairing.dropLast()), String(pairing.dropFirst()), pairing.replacingOccurrences(of: "bGFu", with: "bGFv"), pairing + "A"] { check(MeshIdentity(code: bad) == nil, "damaged code \(bad.count)") }
+let fresh = (0..<50).map { _ in MeshIdentity.create() }
+check(Set(fresh.map(\.secret)).count == 50 && fresh.allSatisfy { $0.secret.count == 32 && $0.name.count == 15 && MeshIdentity(code: $0.code) == $0 && MeshIdentity(conf: $0.conf) == $0 }, "every new mesh is another one")
+check(MeshIdentity(conf: "# mine\r\nNETWORK_NAME = \"home\"\r\n net_secret='a b=c'\r\n") == MeshIdentity(name: "home", secret: "a b=c"), "mesh.conf written by hand")
+check(MeshIdentity(conf: "network_name = YOUR_NAME\nnetwork_secret = x") == nil && MeshIdentity(conf: "network_name = x") == nil, "not the example, nor half of it")
+for bad in ["", "a\"\n[flags]", "a\\", "a\nb", String(repeating: "x", count: 257)] { check(MeshIdentity(name: "x", secret: bad) == nil && MeshIdentity(name: bad, secret: "x") == nil, "nothing that would change the settings of the tunnel") }
+
 var systemCalls: [Bool] = [], systemWorks = true
 let shortcuts = SystemShortcuts { systemCalls.append($0); return systemWorks }
 shortcuts.forward(false)
@@ -447,6 +462,14 @@ known = KnownDevices(); known.remember(device("192.168.1.9", nil, "Air")); known
 check(known.follow(heard, isMesh: inMesh, busy: { _ in false }).isEmpty && known.list.last?.id == "a1", "learns the ID, and leaves the mesh and forwarded ports alone")
 known = KnownDevices(); known.remember(device("192.168.1.9", "gone", "Other")); known.remember(device("192.168.1.5", "a1", "Air"))
 check(known.follow(heard, isMesh: inMesh, busy: { _ in false }).count == 1 && known.list == [device("192.168.1.9", "a1", "Air")], "an address belongs to one")
+func peer(_ ip: String, _ name: String) -> MeshPeer { MeshPeer(ip: ip, name: name, relayed: false, latencyMs: nil) }
+known = KnownDevices(); known.remember(device("10.126.126.2", "a1", "My Air")); known.remember(device("10.126.126.3", "b2", "PC", windows: true)); known.remember(device("192.168.1.5", nil, "mini"))
+let swapped = [peer("10.126.126.3", "My-Air"), peer("10.126.126.2", "PC"), peer("10.126.126.4", "mini")]
+check(known.followMesh(swapped, busy: { $0 == "10.126.126.3" }).isEmpty, "not while one of them is connected")
+check(known.followMesh(swapped, busy: { _ in false }).count == 2 && known.list == [device("192.168.1.5", nil, "mini"), device("10.126.126.2", "b2", "PC", windows: true), device("10.126.126.3", "a1", "My Air")], "two have changed places in the mesh")
+check(known.followMesh(swapped, busy: { _ in false }).isEmpty && known.followMesh([], busy: { _ in false }).isEmpty && known.list.count == 3, "and stay there")
+known.remember(device("10.126.126.7", "a2", "My Air"))
+check(known.followMesh([peer("10.126.126.3", "My-Air")], busy: { _ in false }).isEmpty && known.followMesh([peer("10.126.126.8", "My-Air"), peer("10.126.126.9", "My-Air")], busy: { _ in false }).isEmpty && known.list.count == 4, "two of the same name are not mixed up")
 for i in 0..<40 { known.remember(device("192.168.2.\(i)", nil, "x")) }
 check(known.list.count == KnownDevices.limit && known.list[0].key == "192.168.2.39", "not without end")
 known.forget("192.168.2.39")

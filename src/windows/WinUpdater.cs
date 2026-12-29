@@ -705,7 +705,7 @@ internal sealed class WinUpdater
     }
 
     // Preserves private EasyTier credentials from a personal pre-configured EXE across public GitHub updates:
-    // ResolveMeshIdentity() reads %LOCALAPPDATA%\LanMac\mesh.conf before embedded resources.
+    // FindMesh() reads %LOCALAPPDATA%\LanMac\mesh.conf before embedded resources.
     public bool ExportEmbeddedMeshIfNeeded(Assembly asm = null)
     {
         string confPath = Path.Combine(DataRootDir, "mesh.conf");

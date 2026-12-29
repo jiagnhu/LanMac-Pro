@@ -201,8 +201,6 @@ internal static partial class Program
     // Embedded Single-File EasyTier Mesh Runtime (loads private mesh credentials from build resource, mesh.conf, or env vars)
     private const string EtMeshRes    = "LanMac.mesh";
     private const string EtBundleRes  = "LanMac.easytier";
-    private static string _etMeshName = "";
-    private static string _etMeshSecret = "";
     private static string _etDir = "";
     private static Process _etProcess = null;
     private static IntPtr _hEtJob = IntPtr.Zero;
@@ -455,6 +453,7 @@ internal static partial class Program
         _fsBarProcDel = FsBarWndProc;
         _addDlgProcDel = AddDlgWndProc;
         _pinDlgProcDel = PinDlgWndProc;
+        _meshDlgProcDel = MeshDlgWndProc;
         _kbHookDel = KeyboardHookProc;
 
         RegisterWindowClass("LanMacWallClass", _wallProcDel, _hBgDark, 0x0003);
@@ -468,6 +467,7 @@ internal static partial class Program
         RegisterWindowClass("LanMacPopoutSlotClass", _placeholderProcDel, _hSlotBrush, 0x000B); // Wall Placeholder while Popped Out
         RegisterWindowClass("LanMacFsBarClass", _fsBarProcDel, _hBgDark, 0x000B);          // Auto-Hide Floating Fullscreen Control Pill
         RegisterWindowClass("LanMacAddDlgClass", _addDlgProcDel, _hDlgBrush, 0);
+        RegisterWindowClass("LanMacMeshDlgClass", _meshDlgProcDel, _hDlgBrush, 0);
         RegisterWindowClass("LanMacPinDlgClass", _pinDlgProcDel, _hDlgBrush, 0);
 
         // Crash-safe startup recovery: restore any speaker silenced before a crash + prune stale clipboard transfers
@@ -496,6 +496,9 @@ internal static partial class Program
         UpdateWallTitle();
 
         if (resumed.Exists(s => s.Relay)) _relayOnly = true; // The tunnel can start that way at once.
+        _mesh = FindMesh();
+        bool isHub = _wanHubMode;
+        if (_mesh == null) _wanHubMode = false;
         if (!_wanHubMode && resumed.Exists(s => s.Key.StartsWith("10.126.126.") || s.Key.StartsWith("10.0.0."))) StartManagedEasyTierAsync();
         foreach (ResumedScreen s in resumed) Resume(s);
         foreach (KnownDevice d in _known.List) if (_tiles.Count < MaxTiles && (_wanHubMode || !KnownDevices.IsMesh(d.Key))) ShowKnown(d);
@@ -512,7 +515,7 @@ internal static partial class Program
             MacTileSession t = AddOrGetTile(directIp, directIp, _defaultPin, wan, wan ? "公网" : "局域网", true, true);
             if (t != null) PopOutTile(t);
         }
-        else if (resumed.Count == 0 && _known.List.Count == 0)
+        else if (!isHub && resumed.Count == 0 && _known.List.Count == 0)
         {
             // Explicit --lan mode: show surveillance wall + quick Add-Mac dialog
             ShowAddMacDialog();
@@ -529,6 +532,12 @@ internal static partial class Program
         MSG msg;
         while (GetMessage(out msg, IntPtr.Zero, 0, 0) > 0)
         {
+            if (_hMeshDlg != IntPtr.Zero && msg.message == WM_KEYDOWN && GetAncestor(msg.hwnd, 2) == _hMeshDlg)
+            {
+                int k = msg.wParam.ToInt32();
+                if (k == 0x0D) { SendMessage(_hMeshDlg, WM_COMMAND, new IntPtr(IDC_MESH_OK), IntPtr.Zero); continue; }
+                if (k == 0x1B) { SendMessage(_hMeshDlg, WM_CLOSE, IntPtr.Zero, IntPtr.Zero); continue; }
+            }
             if (_hPinDlg != IntPtr.Zero && IsWindowVisible(_hPinDlg) && msg.message == WM_KEYDOWN)
             {
                 int k = msg.wParam.ToInt32();
@@ -2213,6 +2222,7 @@ internal static partial class Program
         AppendMenu(_hGridMenu, 0x0000, new IntPtr(IDM_GRID_3X3), "3×3 监控墙 (9 画面)");
         AppendMenu(_hGridMenu, 0x0800, IntPtr.Zero, null);
         AppendMenu(_hGridMenu, 0x0000, new IntPtr(IDM_REFRESH_ALL), "立即扫描上线的新设备 (Win/Mac)");
+        AppendMenu(_hGridMenu, 0x0000, new IntPtr(IDM_MESH), "🌐 公网组网设置…");
         AppendMenu(_hGridMenu, 0x0000, new IntPtr(IDM_ADD_MAC), "+ 手动添加局域网设备 (输入 IP/PIN)...");
         AppendMenu(_hGridMenu, 0x0000, new IntPtr(IDM_REMOVE_SEL), "移除当前选中设备");
         AppendMenu(_hGridMenu, 0x0000, new IntPtr(IDM_DOCK_ALL), "⊞ 将所有独立大屏缩回宫格");
@@ -2445,7 +2455,7 @@ internal static partial class Program
         {
             case WM_ERASEBKGND: return new IntPtr(1);
             case WM_SETCURSOR:
-                SetCursor(_hoverTopBtn >= 0 ? _hCurHand : _hCurArrow);
+                SetCursor(_hoverTopBtn != -1 ? _hCurHand : _hCurArrow);
                 return new IntPtr(1);
             case WM_MOUSEMOVE:
             {
@@ -2463,6 +2473,7 @@ internal static partial class Program
                     RECT r = _topBtns[i].Rect;
                     if (mx >= r.Left && mx <= r.Right && my >= r.Top && my <= r.Bottom) { hit = i; break; }
                 }
+                if (hit < 0 && IsOnNetPill(mx, my)) hit = -2;
                 if (hit != _hoverTopBtn) { _hoverTopBtn = hit; InvalidateRect(hWnd, IntPtr.Zero, false); }
                 return IntPtr.Zero;
             }
@@ -2496,6 +2507,7 @@ internal static partial class Program
                         return IntPtr.Zero;
                     }
                 }
+                if (IsOnNetPill(mx, my)) ShowMeshDialog();
                 return IntPtr.Zero;
             }
             case WM_RBUTTONDOWN:
@@ -2563,6 +2575,7 @@ internal static partial class Program
                         RECT proR = new RECT { Left = 102, Top = 14, Right = 138, Bottom = 33 };
                         DrawText(memDc, "PRO", -1, ref proR, 0x0025);
 
+                        _netPill = new RECT();
                         if (maxLeftX > 250)
                         {
                             string netTxt;
@@ -2581,13 +2594,14 @@ internal static partial class Program
                             }
                             else
                             {
-                                netTxt = "局域网直连 · " + _myLocalIp + popSuffix;
+                                netTxt = (_mesh == null ? "公网未设置，点此设置 · 局域网 " : "局域网直连 · ") + _myLocalIp + popSuffix;
                                 nFill = Rgb(18, 28, 42); nBorder = Rgb(42, 62, 92); nText = Rgb(165, 185, 210); nDot = Rgb(56, 189, 248);
                             }
                             int nw = Math.Min(maxLeftX - 150, MeasureTextWidth(memDc, _hFontSmall, netTxt) + 30);
                             if (nw > 80)
                             {
-                                FillRoundPill(memDc, 148, 12, 148 + nw, 36, 10, nFill, nBorder, 1);
+                                _netPill = new RECT { Left = 148, Top = 12, Right = 148 + nw, Bottom = 36 };
+                                FillRoundPill(memDc, 148, 12, 148 + nw, 36, 10, nFill, _hoverTopBtn == -2 ? Rgb(56, 224, 255) : nBorder, 1);
                                 DrawDot(memDc, 160, 24, 3, nDot);
                                 SelectObject(memDc, _hFontSmall);
                                 SetTextColor(memDc, nText);
@@ -2984,7 +2998,8 @@ internal static partial class Program
     {
         t.JustConnected = false;
         t.Discovered = false;
-        if (!string.IsNullOrEmpty(t.PinToRemember) && t.PinToRemember == t.Pin) SaveTrustedPin(t.Key, t.Name, t.Pin);
+        // Now it is certain who this is, so the PIN is also found when it is reached another way.
+        if (!string.IsNullOrEmpty(t.Pin) && (t.PinToRemember == t.Pin || (t.IsEncrypted && LoadTrustedPin(t.Key, t.Name) == t.Pin))) SaveTrustedPin(t.Key, t.Name, t.Pin);
         t.PinToRemember = null;
         _known.Remember(new KnownDevice { Key = t.Key, Id = t.HostId, Name = t.Name, Windows = t.IsWindowsHost, Wan = t.WanMode, Relay = t.RelayOnly });
         SaveKnown();
@@ -2998,6 +3013,37 @@ internal static partial class Program
         RemoveTile(t);
     }
 
+    private static bool IsBusy(string key) { return _tiles.Exists(t => t.Key == key && (t.Connected || t.Connecting)); }
+    private static void Relocate(List<KeyValuePair<string, KnownDevice>> moves)
+    {
+        List<string> pins = moves.ConvertAll(m => LoadTrustedPin(m.Key, m.Value.Name));
+        List<KeyValuePair<string, KnownDevice>> shown = moves.FindAll(m => _tiles.Exists(t => t.Key == m.Key));
+        foreach (KeyValuePair<string, KnownDevice> m in moves) ClearTrustedPin(m.Key, ""); // Another computer may have that address now.
+        foreach (KeyValuePair<string, KnownDevice> m in shown) RemoveTile(_tiles.Find(t => t.Key == m.Key));
+        for (int i = 0; i < moves.Count; i++) SaveTrustedPin(moves[i].Value.Key, moves[i].Value.Name, pins[i]);
+        foreach (KeyValuePair<string, KnownDevice> m in shown)
+        {
+            RemoveTile(_tiles.Find(t => t.Key == m.Value.Key));
+            ShowKnown(m.Value);
+        }
+    }
+    // Before the peers get their tiles.
+    private static void FollowMesh(List<DiscoveredPeer> peers)
+    {
+        string before = _known.Write();
+        Relocate(_known.FollowMesh(peers.ConvertAll(p => new LanHost { Ip = p.Ip, Name = p.Name }), IsBusy));
+        if (_known.Write() != before) SaveKnown();
+        foreach (MacTileSession t in _tiles.ToArray())
+        {
+            int i = peers.FindIndex(p => p.Ip == t.Key);
+            if (i < 0 || !t.UseSocks5 || t.Name == t.Host || IsBusy(t.Key)) continue;
+            string there = peers[i].Name, nameless = "设备-" + t.Key; // It has not told its name yet.
+            if (there == nameless || t.Name == nameless || KnownDevices.MeshName(there) == KnownDevices.MeshName(t.Name)) continue;
+            ClearTrustedPin(t.Key, "");
+            RemoveTile(t);
+        }
+    }
+
     // STANDBY ONLY, like the computers in the mesh.
     private static void ShowLanHosts()
     {
@@ -3007,14 +3053,7 @@ internal static partial class Program
         foreach (MacTileSession t in _tiles) keys.Add(t.Key);
         List<LanHost> hosts = LanHost.Others(replies, WinHostEngine.HostId, _myLocalIp, keys);
         string before = _known.Write();
-        foreach (KeyValuePair<string, KnownDevice> move in _known.Follow(hosts, key => _tiles.Exists(t => t.Key == key && (t.Connected || t.Connecting))))
-        {
-            string pin = LoadTrustedPin(move.Key, move.Value.Name);
-            ClearTrustedPin(move.Key, ""); // Another computer may have that address now.
-            SaveTrustedPin(move.Value.Key, move.Value.Name, pin);
-            MacTileSession old = _tiles.Find(t => t.Key == move.Key);
-            if (old != null) { RemoveTile(old); ShowKnown(move.Value); }
-        }
+        Relocate(_known.Follow(hosts, IsBusy));
         if (_known.Write() != before) SaveKnown();
         foreach (LanHost h in hosts)
         {
@@ -4451,7 +4490,7 @@ internal static partial class Program
         if (_hWallWnd == IntPtr.Zero) return;
         int conn = 0, pops = 0, online = 0, offline = 0;
         foreach (MacTileSession t in _tiles) { if (t.Connected) conn++; if (t.IsPoppedOut) pops++; if (t.IsOnline) online++; if (t.IsOffline) offline++; }
-        string wanTag = "";
+        string wanTag = _mesh == null ? " | 公网未设置" : "";
         if (_wanHubMode)
             wanTag = _wanGatewayOnline ? (" | 公网 " + (string.IsNullOrEmpty(_myWanIp) ? "在线" : _myWanIp)) : " | 公网连接中...";
         string popTag = pops > 0 ? string.Format(" | {0}个独立大屏", pops) : "";
@@ -4739,7 +4778,7 @@ internal static partial class Program
                 if (string.IsNullOrEmpty(staged)) return IntPtr.Zero;
                 try
                 {
-                    _winUpdater.ExportEmbeddedMeshIfNeeded();
+                    if (MeshChoice() != 1) _winUpdater.ExportEmbeddedMeshIfNeeded();
                     _pendingSwapScript = _winUpdater.PrepareSwapScript(Process.GetCurrentProcess().Id, staged, _launchArgs, 8);
                     _updatingRestart = true;
                     _resumeNote = NoteConnections();
@@ -5334,7 +5373,7 @@ internal static partial class Program
         int id = (int)dis.CtlID;
         bool pressed = (dis.itemState & 0x0001u) != 0;
         bool focused = (dis.itemState & 0x0010u) != 0;
-        bool primary = (id == IDC_PIN_OK || id == IDC_ADD_OK);
+        bool primary = (id == IDC_PIN_OK || id == IDC_ADD_OK || id == IDC_MESH_OK);
 
         // Erase button background cleanly to match dark obsidian dialog canvas
         RECT r = dis.rcItem;
@@ -5592,83 +5631,7 @@ internal static partial class Program
         }
     }
 
-    private static bool LoadMeshConfigText(string text, out string netName, out string netSecret)
-    {
-        netName = ""; netSecret = "";
-        if (string.IsNullOrEmpty(text)) return false;
-        foreach (string rawLine in text.Split(new char[] { '\r', '\n' }, StringSplitOptions.RemoveEmptyEntries))
-        {
-            string line = rawLine.Trim();
-            if (line.Length == 0 || line.StartsWith("#")) continue;
-            int eq = line.IndexOf('=');
-            if (eq <= 0) continue;
-            string k = line.Substring(0, eq).Trim().ToLowerInvariant();
-            string v = line.Substring(eq + 1).Trim().Trim('"', '\'');
-            if (k == "network_name" || k == "net_name") netName = v;
-            else if (k == "network_secret" || k == "net_secret") netSecret = v;
-        }
-        return !string.IsNullOrEmpty(netName) && !string.IsNullOrEmpty(netSecret) &&
-               !netName.StartsWith("YOUR_") && !netSecret.StartsWith("YOUR_");
-    }
-
-    private static bool ResolveMeshIdentity()
-    {
-        if (!string.IsNullOrEmpty(_etMeshName) && !string.IsNullOrEmpty(_etMeshSecret)) return true;
-
-        // 1. Environment variables (highest priority)
-        string en = Environment.GetEnvironmentVariable("LANMAC_MESH_NAME") ?? "";
-        string es = Environment.GetEnvironmentVariable("LANMAC_MESH_SECRET") ?? "";
-        if (!string.IsNullOrEmpty(en) && !string.IsNullOrEmpty(es))
-        {
-            _etMeshName = en.Trim(); _etMeshSecret = es.Trim(); return true;
-        }
-
-        // 2. External mesh.conf (next to EXE or in %LOCALAPPDATA%\LanMac\mesh.conf)
-        string[] confPaths = new string[]
-        {
-            Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "mesh.conf"),
-            Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), @"LanMac\mesh.conf")
-        };
-        foreach (string p in confPaths)
-        {
-            try
-            {
-                if (File.Exists(p))
-                {
-                    string n, s;
-                    if (LoadMeshConfigText(File.ReadAllText(p, Encoding.UTF8), out n, out s))
-                    {
-                        _etMeshName = n; _etMeshSecret = s; return true;
-                    }
-                }
-            }
-            catch { }
-        }
-
-        // 3. Optional build-time embedded resource "LanMac.mesh" (packed by build_windows.ps1 from gitignored mesh.conf)
-        try
-        {
-            using (Stream ms = Assembly.GetExecutingAssembly().GetManifestResourceStream(EtMeshRes))
-            {
-                if (ms != null)
-                {
-                    using (StreamReader sr = new StreamReader(ms, Encoding.UTF8))
-                    {
-                        string n, s;
-                        if (LoadMeshConfigText(sr.ReadToEnd(), out n, out s))
-                        {
-                            _etMeshName = n; _etMeshSecret = s; return true;
-                        }
-                    }
-                }
-            }
-        }
-        catch { }
-
-        return false;
-    }
-
-    private static string WriteEasyTierConfig(string dir)
+    private static string WriteEasyTierConfig(string dir, MeshIdentity mesh)
     {
         string tomlPath = Path.Combine(dir, "win_unified_wan.toml");
         string safeHost = (Environment.MachineName ?? "WinPC").Replace("\\", "").Replace("\"", "");
@@ -5684,21 +5647,20 @@ internal static partial class Program
         sb.AppendLine("]");
         sb.AppendLine();
         sb.AppendLine("[network_identity]");
-        sb.AppendLine("network_name = \"" + _etMeshName + "\"");
-        sb.AppendLine("network_secret = \"" + _etMeshSecret + "\"");
+        sb.AppendLine("network_name = \"" + mesh.Name + "\"");
+        sb.AppendLine("network_secret = \"" + mesh.Secret + "\"");
         sb.AppendLine();
-        sb.AppendLine("[[peer]]");
-        sb.AppendLine("uri = \"tcp://43.228.79.100:11010\"");
-        sb.AppendLine();
-        sb.AppendLine("[[peer]]");
-        sb.AppendLine("uri = \"tcp://183.230.36.171:11010\"");
-        sb.AppendLine();
-        sb.AppendLine("[[peer]]");
-        sb.AppendLine("uri = \"tcp://47.103.35.100:11010\"");
-        sb.AppendLine();
-        sb.AppendLine("[[peer]]");
-        sb.AppendLine("uri = \"tcp://121.41.118.2:11010\"");
-        sb.AppendLine();
+        // The virtual network card of a proxy accepts every TCP connection at once, also one that it
+        // cannot make, and so gets ahead of the real one. With UDP only a server that answers counts.
+        foreach (string server in new string[] { "43.228.79.100", "183.230.36.171", "47.103.35.100", "121.41.118.2" })
+        {
+            foreach (string protocol in new string[] { "tcp", "udp" })
+            {
+                sb.AppendLine("[[peer]]");
+                sb.AppendLine("uri = \"" + protocol + "://" + server + ":11010\"");
+                sb.AppendLine();
+            }
+        }
         sb.AppendLine("[flags]");
         sb.AppendLine("no_tun = true");
         sb.AppendLine("disable_p2p = " + (_relayOnly ? "true" : "false"));
@@ -5708,19 +5670,14 @@ internal static partial class Program
         sb.AppendLine("private_mode = true");
         sb.AppendLine("bind_device = true");
         sb.AppendLine("accept_dns = false");
-        sb.AppendLine("relay_network_whitelist = \"" + _etMeshName + "\"");
+        sb.AppendLine("relay_network_whitelist = \"" + mesh.Name + "\"");
         File.WriteAllText(tomlPath, sb.ToString(), new UTF8Encoding(false));
         return tomlPath;
     }
 
     private static void StartManagedEasyTierAsync()
     {
-        if (!ResolveMeshIdentity())
-        {
-            _wanHubMode = false;
-            if (_hWallWnd != IntPtr.Zero) PostMessage(_hWallWnd, WM_APP_TILE_CHANGED, IntPtr.Zero, IntPtr.Zero);
-            return;
-        }
+        if (_mesh == null) return;
         ThreadPool.QueueUserWorkItem(_ =>
         {
             StartManagedEasyTier();
@@ -5736,7 +5693,8 @@ internal static partial class Program
     {
         lock (_etLock)
         {
-            if (!_running || !ResolveMeshIdentity()) return;
+            MeshIdentity mesh = _mesh;
+            if (!_running || mesh == null) return;
             try
             {
                 if (_etProcess != null && !_etProcess.HasExited) return;
@@ -5751,7 +5709,7 @@ internal static partial class Program
             try
             {
                 KillOrphanEasyTier();
-                string tomlPath = WriteEasyTierConfig(dir);
+                string tomlPath = WriteEasyTierConfig(dir, mesh);
 
                 if (_hEtJob == IntPtr.Zero)
                 {
@@ -5812,6 +5770,12 @@ internal static partial class Program
         {
             try
             {
+                int generation;
+                lock (_peerLock)
+                {
+                    if (_mesh == null || _meshSwitching > 0) return; // The old one still answers.
+                    generation = _meshGeneration;
+                }
                 string dir = EnsureEmbeddedEasyTier();
                 if (string.IsNullOrEmpty(dir)) return;
                 string cli = Path.Combine(dir, "easytier-cli.exe");
@@ -5836,14 +5800,18 @@ internal static partial class Program
                 }
                 if (!cliOk)
                 {
-                    lock (_peerLock) { _latestWanPeers = new List<DiscoveredPeer>(); }
-                    _wanGatewayOnline = false;
+                    lock (_peerLock)
+                    {
+                        if (generation != _meshGeneration) return;
+                        _latestWanPeers = new List<DiscoveredPeer>();
+                        _wanGatewayOnline = false;
+                    }
                     if (++_wanFailStreak >= 2) TryHealEasyTierCore();
                     if (_hWallWnd != IntPtr.Zero) PostMessage(_hWallWnd, WM_APP_WAN_PEERS, IntPtr.Zero, IntPtr.Zero);
                     return;
                 }
                 _wanFailStreak = 0;
-                _wanGatewayOnline = true;
+                string myIp = "";
                 List<DiscoveredPeer> found = new List<DiscoveredPeer>();
                 foreach (Match m in Regex.Matches(json, @"\{[^{}]+\}"))
                 {
@@ -5855,12 +5823,20 @@ internal static partial class Program
                     if (string.IsNullOrEmpty(ip)) continue;
                     int slash = ip.IndexOf('/');
                     if (slash > 0) ip = ip.Substring(0, slash);
-                    if (cost == "Local") { _myWanIp = ip; continue; }
+                    if (cost == "Local") { myIp = ip; continue; }
                     if (string.IsNullOrEmpty(host)) host = "设备-" + ip;
                     found.Add(new DiscoveredPeer { Name = host, Ip = ip, Route = cost, Lat = lat });
                 }
+                // Until they have agreed on who has which address, some have the same.
+                found = found.FindAll(p => p.Ip != myIp && found.FindAll(o => o.Ip == p.Ip).Count == 1);
                 found.Sort((a, b) => string.Compare(a.Name, b.Name, StringComparison.OrdinalIgnoreCase));
-                lock (_peerLock) { _latestWanPeers = found; }
+                lock (_peerLock)
+                {
+                    if (generation != _meshGeneration) return;
+                    _latestWanPeers = found;
+                    _wanGatewayOnline = true;
+                    if (myIp != "") _myWanIp = myIp;
+                }
                 if (_hWallWnd != IntPtr.Zero) PostMessage(_hWallWnd, WM_APP_WAN_PEERS, IntPtr.Zero, IntPtr.Zero);
             }
             catch { }
@@ -5886,6 +5862,7 @@ internal static partial class Program
     {
         List<DiscoveredPeer> snap;
         lock (_peerLock) { snap = new List<DiscoveredPeer>(_latestWanPeers); }
+        FollowMesh(snap);
         // One that is also on the local network is better reached there.
         HashSet<string> onlineIps = new HashSet<string>(), twins = new HashSet<string>();
         foreach (DiscoveredPeer p in snap)
@@ -5915,6 +5892,7 @@ internal static partial class Program
         }
         foreach (MacTileSession r in toRemove) RemoveTile(r);
         UpdateTileHeadersAndTitle();
+        ShowMeshStatus();
     }
 
     private static string ExtractJsonStr(string obj, string key)
@@ -5977,8 +5955,10 @@ internal static partial class Program
         SendMessage(_hAddWan, WM_SETFONT, _hFont, new IntPtr(1));
         SendMessage(_hAddWan, 0x00F1, new IntPtr((_wanHubMode || _lastWanSetting) ? 1 : 0), IntPtr.Zero);
 
-        IntPtr bOk = CreateWindowEx(0, "BUTTON", "添加到监控墙并连接 (Enter)", 0x5001000B, 18, 294, 394, 34, _hAddDlg, new IntPtr(IDC_ADD_OK), _hInst, IntPtr.Zero);
+        IntPtr bOk = CreateWindowEx(0, "BUTTON", "添加到监控墙并连接 (Enter)", 0x5001000B, 18, 294, 258, 34, _hAddDlg, new IntPtr(IDC_ADD_OK), _hInst, IntPtr.Zero);
         SendMessage(bOk, WM_SETFONT, _hFontBold, new IntPtr(1));
+        IntPtr bMesh = CreateWindowEx(0, "BUTTON", "公网组网设置…", 0x5001000B, 284, 294, 128, 34, _hAddDlg, new IntPtr(IDC_ADD_MESH), _hInst, IntPtr.Zero);
+        SendMessage(bMesh, WM_SETFONT, _hFontBold, new IntPtr(1));
 
         _hAddLbl = AddStatic(_hAddDlg, "正在扫描局域网设备 (Win/Mac)...", 18, 336, 394, 20);
         ShowWindow(_hAddDlg, 5);
@@ -6116,6 +6096,7 @@ internal static partial class Program
                     if (idx >= 0 && idx < _dialogHosts.Count) SetWindowText(_hAddIp, _dialogHosts[idx].Ip);
                     if (notif == 2) SendMessage(hWnd, WM_COMMAND, new IntPtr(IDC_ADD_OK), IntPtr.Zero);
                 }
+                else if (id == IDC_ADD_MESH) { ShowWindow(hWnd, 0); ShowMeshDialog(); }
                 else if (id == IDC_ADD_SCAN)
                 {
                     SetWindowText(_hAddLbl, "正在扫描局域网...");
@@ -6464,6 +6445,13 @@ internal static partial class Program
         catch { return ""; }
     }
 
+    // The mesh spells some names differently.
+    private static string[] PinNames(string name)
+    {
+        name = (name ?? "").Trim();
+        return name == "" ? new string[0] : new string[] { "name:" + name.ToLowerInvariant(), "name:" + KnownDevices.MeshName(name) };
+    }
+
     private static void SaveTrustedPin(string key, string name, string pin)
     {
         if (string.IsNullOrEmpty(pin)) return;
@@ -6474,7 +6462,7 @@ internal static partial class Program
             using (RegistryKey k = Registry.CurrentUser.CreateSubKey(RegPath + @"\DevicePins"))
             {
                 if (k == null) return;
-                if (!string.IsNullOrEmpty(name)) k.SetValue("name:" + name.Trim().ToLowerInvariant(), enc);
+                foreach (string n in PinNames(name)) k.SetValue(n, enc);
                 if (!string.IsNullOrEmpty(key)) k.SetValue("ip:" + key.Trim().ToLowerInvariant(), enc);
             }
         }
@@ -6488,9 +6476,9 @@ internal static partial class Program
             using (RegistryKey k = Registry.CurrentUser.OpenSubKey(RegPath + @"\DevicePins"))
             {
                 if (k == null) return "";
-                if (!string.IsNullOrEmpty(name))
+                foreach (string n in PinNames(name))
                 {
-                    string v = k.GetValue("name:" + name.Trim().ToLowerInvariant()) as string;
+                    string v = k.GetValue(n) as string;
                     string p = UnprotectPinBase64(v);
                     if (!string.IsNullOrEmpty(p)) return p;
                 }
@@ -6513,7 +6501,7 @@ internal static partial class Program
             using (RegistryKey k = Registry.CurrentUser.OpenSubKey(RegPath + @"\DevicePins", true))
             {
                 if (k == null) return;
-                if (!string.IsNullOrEmpty(name)) try { k.DeleteValue("name:" + name.Trim().ToLowerInvariant(), false); } catch { }
+                foreach (string n in PinNames(name)) try { k.DeleteValue(n, false); } catch { }
                 if (!string.IsNullOrEmpty(key)) try { k.DeleteValue("ip:" + key.Trim().ToLowerInvariant(), false); } catch { }
             }
         }

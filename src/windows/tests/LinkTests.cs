@@ -17,7 +17,7 @@ internal static class LinkTests
 
     private static int Main(string[] args)
     {
-        Curve(); Memory(); Policy(); Channel(); Chain();
+        Curve(); Memory(); Policy(); Mesh(); Channel(); Chain();
         if (args.Length > 1) SwiftChain(args[0], int.Parse(args[1]));
         if (args.Length > 1) Swift(args[0], int.Parse(args[1]));
         if (args.Length > 1) { Metrics(args[0], int.Parse(args[1])); Status(args[0], int.Parse(args[1])); }
@@ -175,9 +175,38 @@ internal static class LinkTests
         known = new KnownDevices();
         known.Remember(new KnownDevice { Key = "192.168.1.9", Id = "gone", Name = "Other" }); known.Remember(new KnownDevice { Key = "192.168.1.5", Id = "a1", Name = "Air" });
         Check(known.Follow(heard, k => false).Count == 1 && known.List.Count == 1 && known.List[0].Id == "a1", "an address belongs to one");
+        Func<string, string, LanHost> peer = (ip, name) => new LanHost { Ip = ip, Name = name };
+        known = new KnownDevices();
+        known.Remember(new KnownDevice { Key = "10.126.126.2", Id = "a1", Name = "My Air" }); known.Remember(new KnownDevice { Key = "10.126.126.3", Id = "b2", Name = "PC", Windows = true }); known.Remember(new KnownDevice { Key = "192.168.1.5", Name = "mini" });
+        List<LanHost> swapped = new List<LanHost> { peer("10.126.126.3", "My-Air"), peer("10.126.126.2", "PC"), peer("10.126.126.4", "mini") };
+        Check(known.FollowMesh(swapped, k => k == "10.126.126.3").Count == 0, "not while one of them is connected");
+        moves = known.FollowMesh(swapped, k => false);
+        Check(moves.Count == 2 && moves[0].Key == "10.126.126.3" && known.List.Count == 3 && known.List[0].Key == "192.168.1.5" && known.List[1].Key == "10.126.126.2" && known.List[1].Id == "b2" && known.List[2].Key == "10.126.126.3" && known.List[2].Id == "a1", "two have changed places in the mesh");
+        Check(known.FollowMesh(swapped, k => false).Count == 0 && known.FollowMesh(new List<LanHost>(), k => false).Count == 0 && known.List.Count == 3, "and stay there");
+        known.Remember(new KnownDevice { Key = "10.126.126.7", Id = "a2", Name = "My Air" });
+        Check(known.FollowMesh(new List<LanHost> { peer("10.126.126.3", "My-Air") }, k => false).Count == 0 && known.FollowMesh(new List<LanHost> { peer("10.126.126.8", "My-Air"), peer("10.126.126.9", "My-Air") }, k => false).Count == 0 && known.List.Count == 4, "two of the same name are not mixed up");
         for (int i = 0; i < 40; i++) known.Remember(new KnownDevice { Key = "192.168.2." + i });
         known.Forget("192.168.2.39");
         Check(known.List.Count == KnownDevices.Limit - 1 && known.List[0].Key == "192.168.2.38", "not without end, and forgotten");
+    }
+
+    private static void Mesh()
+    {
+        const string pairing = "LMESH-bGFubWFjLTFhMmIzYzRkCjAwMTEyMjMzNDQ1NTY2Nzc4ODk5YWFiYmNjZGRlZWZm5thOwg"; // the same in main.swift of the Mac
+        Func<MeshIdentity, string> both = m => m == null ? null : m.Name + "/" + m.Secret;
+        const string known = "lanmac-1a2b3c4d/00112233445566778899aabbccddeeff";
+        Check(MeshIdentity.From("lanmac-1a2b3c4d", "00112233445566778899aabbccddeeff").Code == pairing && both(MeshIdentity.FromCode(pairing)) == known, "the pairing code that the Mac makes and reads");
+        Check(both(MeshIdentity.FromCode("配对码：" + pairing + "，发给你了")) == known && both(MeshIdentity.FromCode("LMESH-bGFubWFjLTFhMmIzYzRkCjAwMTEyMjMzND\r\n  Q1NTY2Nzc4ODk5YWFiYmNjZGRlZWZm5thOwg\r\n")) == known, "in a message, or broken into lines");
+        foreach (string bad in new[] { null, "", "LMESH-", pairing.Substring(0, pairing.Length - 1), pairing.Substring(1), pairing.Replace("bGFu", "bGFv"), pairing + "A" }) Check(MeshIdentity.FromCode(bad) == null, "damaged code");
+        HashSet<string> secrets = new HashSet<string>();
+        for (int i = 0; i < 50; i++)
+        {
+            MeshIdentity m = MeshIdentity.Create();
+            Check(secrets.Add(m.Secret) && m.Secret.Length == 32 && m.Name.Length == 15 && both(MeshIdentity.FromCode(m.Code)) == both(m) && both(MeshIdentity.Read(m.Write())) == both(m), "every new mesh is another one");
+        }
+        Check(both(MeshIdentity.Read("# mine\r\nNETWORK_NAME = \"home\"\r\n net_secret='a b=c'\r\n")) == "home/a b=c", "mesh.conf written by hand");
+        Check(MeshIdentity.Read("network_name = YOUR_NAME\nnetwork_secret = x") == null && MeshIdentity.Read("network_name = x") == null && MeshIdentity.Read(null) == null, "not the example, nor half of it");
+        foreach (string bad in new[] { "", "a\"\n[flags]", "a\\", "a\nb", new string('x', 257) }) Check(MeshIdentity.From("x", bad) == null && MeshIdentity.From(bad, "x") == null, "nothing that would change the settings of the tunnel");
     }
 
     // Packets that were tampered with.

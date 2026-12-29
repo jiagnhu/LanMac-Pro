@@ -4325,6 +4325,16 @@ final class WallContentView: NSView {
     }
 }
 
+// There is no Edit menu, since ⌘C and ⌘V belong to the remote computer.
+final class PasteField: NSTextField {
+    override func performKeyEquivalent(with event: NSEvent) -> Bool {
+        let actions = ["v": #selector(NSText.paste(_:)), "c": #selector(NSText.copy(_:)), "x": #selector(NSText.cut(_:)), "a": #selector(NSText.selectAll(_:))]
+        guard let editor = currentEditor(), event.modifierFlags.intersection([.command, .control, .option, .shift]) == .command,
+              let action = actions[event.charactersIgnoringModifiers ?? ""] else { return super.performKeyEquivalent(with: event) }
+        return NSApp.sendAction(action, to: editor, from: self)
+    }
+}
+
 // MARK: - Unified App Controller (Auto-Role Switching Host + Controller!)
 final class UnifiedAppController: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMenuItemValidation {
     let hostServer = MacHostServer()
@@ -4385,10 +4395,14 @@ final class UnifiedAppController: NSObject, NSApplicationDelegate, NSWindowDeleg
     private var popoutCascadeIdx = 0
     private var etProcess: Process? = nil
     private let etLock = NSLock()
-    private var etMeshName = ""
+    private var etIdentity: MeshIdentity?, etGeneration = 0, etSwitching = 0 // protected by etLock
+    private var mesh: MeshIdentity?, meshPeerCount = 0, meshSince = ProcessInfo.processInfo.systemUptime // main thread
+    static var meshFolder: URL {
+        FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library/Application Support/LanMac", isDirectory: true)
+    }
+    private static let meshOffKey = "LanMacMeshOff"
     private var etRelayOnly = false // protected by etLock
     private var relayRouteActive = false // last requested route, main thread
-    private var etMeshSecret = ""
 
     private var wanTicks = 0
     private var statsTimer: Timer?, wanTimer: Timer?, clipTimer: Timer?, lanTimer: Timer?
@@ -4473,23 +4487,21 @@ final class UnifiedAppController: NSObject, NSApplicationDelegate, NSWindowDeleg
             relayRouteActive = true
             etLock.lock(); etRelayOnly = true; etLock.unlock()
         }
+        mesh = findMesh()
+        let isHub = wanHubMode
+        if mesh == nil { wanHubMode = false }
         if !wanHubMode && resumed.contains(where: { isMeshAddress($0.key) }) { startManagedEasyTierAsync() }
         resumed.forEach(resume)
         known.list.filter { wanHubMode || !isMeshAddress($0.key) }.prefix(MAX_TILES).forEach(showKnown)
 
         if wanHubMode {
             startManagedEasyTierAsync()
-            wanTimer = Timer.scheduledTimer(withTimeInterval: 3.0, repeats: true) { [weak self] _ in
-                guard let self = self else { return }
-                // A Mac that nobody sits at must stay reachable, so only look less often.
-                self.wanTicks += 1
-                if !self.isMinimized || self.wanTicks % 5 == 0 { self.refreshWanPeers() }
-            }
+            startWanTimer()
         } else if let ip = directIp, !ip.isEmpty {
             let wan = isMeshAddress(ip) || ip == "127.0.0.1"
             if isMeshAddress(ip) { startManagedEasyTierAsync() }
             if let t = addOrGetTile(ip: ip, name: ip, pin: defaultPin, wanMode: wan, routeInfo: wan ? "公网" : "局域网", startZoomed: true, autoConnect: true) { popOutTile(t) }
-        } else if resumed.isEmpty && known.list.isEmpty {
+        } else if !isHub && resumed.isEmpty && known.list.isEmpty {
             showAddHostSheet()
         }
 
@@ -4517,6 +4529,16 @@ final class UnifiedAppController: NSObject, NSApplicationDelegate, NSWindowDeleg
     }
 
     // MARK: - Installing and updating
+
+    private func startWanTimer() {
+        wanTimer?.invalidate()
+        wanTimer = Timer.scheduledTimer(withTimeInterval: 3.0, repeats: true) { [weak self] _ in
+            guard let self = self else { return }
+            // A Mac that nobody sits at must stay reachable, so only look less often.
+            self.wanTicks += 1
+            if !self.isMinimized || self.wanTicks % 5 == 0 { self.refreshWanPeers() }
+        }
+    }
 
     // An alert opened from the main queue would hold back everything else sent there,
     // such as a viewer connecting to this Mac. From the run loop it does not.
@@ -4793,6 +4815,7 @@ final class UnifiedAppController: NSObject, NSApplicationDelegate, NSWindowDeleg
         gridMenu.addItem(withTitle: "3x3 监控墙 (9 画面)", action: #selector(menuLayout3x3), keyEquivalent: "")
         gridMenu.addItem(.separator())
         gridMenu.addItem(withTitle: "立即扫描公网在线设备 (Win/Mac)", action: #selector(menuRefreshWan), keyEquivalent: "")
+        gridMenu.addItem(withTitle: "🌐 公网组网设置…", action: #selector(menuMeshSettings), keyEquivalent: "")
         gridMenu.addItem(withTitle: "+ 手动添加局域网设备 (Win/Mac)...", action: #selector(menuAddHost), keyEquivalent: "")
         gridMenu.addItem(withTitle: "断开并移除当前选中设备", action: #selector(menuRemoveSelected), keyEquivalent: "")
         gridMenu.addItem(withTitle: "⊞ 将所有独立大屏缩回宫格", action: #selector(menuDockAllPopouts), keyEquivalent: "")
@@ -4903,6 +4926,8 @@ final class UnifiedAppController: NSObject, NSApplicationDelegate, NSWindowDeleg
 
         statusSummary = NSTextField(labelWithString: "全平台加密网就绪")
         statusSummary.textColor = TechTheme.pinText; statusSummary.font = NSFont.monospacedSystemFont(ofSize: 11.5, weight: .semibold); statusSummary.alignment = .right
+        statusSummary.toolTip = "点此打开公网组网设置"
+        statusSummary.addGestureRecognizer(NSClickGestureRecognizer(target: self, action: #selector(menuMeshSettings)))
         topBar.addSubview(statusSummary)
 
         for i in 0..<MAX_TILES { let slot = EmptySlotView(index: i, controller: self); emptySlots.append(slot); contentView.addSubview(slot) }
@@ -4960,6 +4985,8 @@ final class UnifiedAppController: NSObject, NSApplicationDelegate, NSWindowDeleg
     // Called once a connection works.
     func rememberDevice(_ tile: RemoteTileSession) {
         tile.discovered = false
+        // Now it is certain who this is, so the PIN is also found when it is reached another way.
+        if tile.isEncrypted, !tile.pin.isEmpty, loadTrustedPin(key: tile.key, name: tile.knownName) == tile.pin { saveTrustedPin(key: tile.key, name: tile.name, pin: tile.pin) }
         known.remember(KnownDevice(key: tile.key, id: tile.hostID, name: tile.name, windows: tile.isWindowsHost, wan: tile.wanMode, relay: tile.relayOnly))
         known.save(to: .standard)
     }
@@ -4980,16 +5007,35 @@ final class UnifiedAppController: NSObject, NSApplicationDelegate, NSWindowDeleg
             DispatchQueue.main.async { self.lanScanBusy = false; self.showLanHosts(replies) }
         }
     }
+    private func isBusy(_ key: String) -> Bool { tiles.contains { $0.key == key && ($0.connected || $0.connecting) } }
+    private func relocate(_ moves: [KnownDevices.Move]) {
+        let pins = moves.map { loadTrustedPin(key: $0.from.key, name: $0.from.name) }
+        let shown = moves.filter { move in tiles.contains { $0.key == move.from.key } }
+        for move in moves { clearTrustedPin(key: move.from.key, name: "") } // Another computer may have that address now.
+        for tile in tiles where shown.contains(where: { $0.from.key == tile.key }) { removeTile(tile) }
+        for (move, pin) in zip(moves, pins) { saveTrustedPin(key: move.to.key, name: move.to.name, pin: pin) }
+        for move in shown {
+            if let tile = tiles.first(where: { $0.key == move.to.key }) { removeTile(tile) }
+            showKnown(move.to)
+        }
+    }
+    // Before the peers get their tiles.
+    private func followMesh(_ peers: [MeshPeer]) {
+        let before = known
+        relocate(known.followMesh(peers, busy: isBusy))
+        if known != before { known.save(to: .standard) }
+        for tile in tiles where tile.useSocks5 && tile.name != tile.host && !isBusy(tile.key) {
+            guard let peer = peers.first(where: { $0.ip == tile.key }), ![peer.name, tile.name].contains(MeshPeer.nameless(tile.key)), meshName(peer.name) != meshName(tile.name) else { continue }
+            clearTrustedPin(key: tile.key, name: "")
+            removeTile(tile)
+        }
+    }
+
     // STANDBY ONLY, like the computers in the mesh.
     private func showLanHosts(_ replies: [LanHost]) {
         let hosts = LanHost.others(replies, me: MacHostServer.hostID, myIP: myLocalIp, using: Set(tiles.map(\.key)))
         let before = known
-        for (old, new) in known.follow(hosts, isMesh: isMeshAddress, busy: { key in tiles.contains { $0.key == key && ($0.connected || $0.connecting) } }) {
-            let pin = loadTrustedPin(key: old.key, name: old.name)
-            clearTrustedPin(key: old.key, name: "") // Another computer may have that address now.
-            saveTrustedPin(key: new.key, name: new.name, pin: pin)
-            if let tile = tiles.first(where: { $0.key == old.key }) { removeTile(tile); showKnown(new) }
-        }
+        relocate(known.follow(hosts, isMesh: isMeshAddress, busy: isBusy))
         if known != before { known.save(to: .standard) }
         for host in hosts where !isMeshAddress(host.ip) && !removed.contains(host.ip) && !removed.contains(host.id ?? "") && !tiles.contains(where: { $0.key == host.ip }) {
             makeRoomForFound()
@@ -5020,22 +5066,27 @@ final class UnifiedAppController: NSObject, NSApplicationDelegate, NSWindowDeleg
         guard let dict = UserDefaults.standard.dictionary(forKey: savedPinsKey) as? [String: String] else { return "" }
         let iKey = "ip:" + key.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         if !key.isEmpty, let p = dict[iKey], !p.isEmpty, !refused.contains(p) { return p }
-        let nKey = "name:" + name.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        if !name.isEmpty, let p = dict[nKey], !p.isEmpty, !refused.contains(p) { return p }
+        for n in pinNames(name) { if let p = dict[n], !p.isEmpty, !refused.contains(p) { return p } }
         return ""
+    }
+
+    // The mesh spells some names differently.
+    private func pinNames(_ name: String) -> [String] {
+        let name = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        return name.isEmpty ? [] : ["name:" + name.lowercased(), "name:" + meshName(name)]
     }
 
     func saveTrustedPin(key: String, name: String, pin: String) {
         guard !pin.isEmpty else { return }
         var dict = (UserDefaults.standard.dictionary(forKey: savedPinsKey) as? [String: String]) ?? [:]
-        if !name.isEmpty { dict["name:" + name.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()] = pin }
+        for n in pinNames(name) { dict[n] = pin }
         if !key.isEmpty { dict["ip:" + key.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()] = pin }
         UserDefaults.standard.set(dict, forKey: savedPinsKey)
     }
 
     func clearTrustedPin(key: String, name: String) {
         var dict = (UserDefaults.standard.dictionary(forKey: savedPinsKey) as? [String: String]) ?? [:]
-        if !name.isEmpty { dict.removeValue(forKey: "name:" + name.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()) }
+        for n in pinNames(name) { dict.removeValue(forKey: n) }
         if !key.isEmpty { dict.removeValue(forKey: "ip:" + key.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()) }
         UserDefaults.standard.set(dict, forKey: savedPinsKey)
     }
@@ -5455,7 +5506,7 @@ final class UnifiedAppController: NSObject, NSApplicationDelegate, NSWindowDeleg
         }
         if let sel = selectedTile { qualPop.selectItem(withTag: Int(sel.preferredQuality)) }
         let popTag = pops > 0 ? " · \(pops)个大屏" : ""
-        let wanTag = wanHubMode ? (wanGatewayOnline ? " · 🌐\(myWanIp.isEmpty ? "公网在线" : myWanIp)" : " · ⚠️重连中") : " · LAN \(myLocalIp)"
+        let wanTag = wanHubMode ? (wanGatewayOnline ? " · 🌐\(myWanIp.isEmpty ? "公网在线" : myWanIp)" : " · ⚠️重连中") : (mesh == nil ? " · 公网未设置" : "") + " · LAN \(myLocalIp)"
         let roleDesc = hostServer.isBeingControlled ? "🔴 正在被远程控制\(hostServer.isEncrypted ? "" : "，未加密")" : ((hostAllowed && hostServer.isEnabled) ? "🟢 可被控(PIN:\(hostServer.currentPin))" : "⚪ 仅主控")
         window.title = "LanMac Pro 全平台监控控台（已连 \(conn)/在线 \(online)\(popTag)\(wanTag) | \(roleDesc)）"
         statusSummary.stringValue = "在线 \(online) 台\(offline > 0 ? " · 离线 \(offline)" : "")\(popTag)\(wanTag)"
@@ -5505,62 +5556,163 @@ final class UnifiedAppController: NSObject, NSApplicationDelegate, NSWindowDeleg
     }
 
     private func writeEasyTierMacConfig() -> String? {
-        guard let appSup = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first else { return nil }
-        let dir = appSup.appendingPathComponent("LanMac", isDirectory: true)
+        guard let identity = etIdentity else { return nil }
+        let dir = Self.meshFolder
         try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         let tomlUrl = dir.appendingPathComponent("mac_unified_wan.toml")
         let rawName = Host.current().localizedName ?? ProcessInfo.processInfo.hostName
         let cleanChars = rawName.map { ($0 == " " || $0 == "/" || $0 == ":" || $0 == "@" || $0 == "\"" || $0 == "\\") ? Character("-") : $0 }
         var macName = String(cleanChars.prefix(30))
         if macName.isEmpty { macName = "Mac-Host" }
-        let toml = meshConfig(hostname: macName, network: etMeshName, secret: etMeshSecret, relayOnly: etRelayOnly)
+        let toml = meshConfig(hostname: macName, network: identity.name, secret: identity.secret, relayOnly: etRelayOnly)
         do {
             try toml.write(to: tomlUrl, atomically: true, encoding: .utf8)
+            try? FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: tomlUrl.path)
             return tomlUrl.path
         } catch { return nil }
     }
 
-    private func parseMeshConf(_ text: String) -> (String, String)? {
-        var n = "", s = ""
-        for raw in text.components(separatedBy: .newlines) {
-            let line = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-            if line.isEmpty || line.hasPrefix("#") { continue }
-            guard let eq = line.firstIndex(of: "=") else { continue }
-            let k = line[..<eq].trimmingCharacters(in: .whitespaces).lowercased()
-            let v = line[line.index(after: eq)...].trimmingCharacters(in: CharacterSet(charactersIn: " \t\"'"))
-            if k == "network_name" || k == "net_name" { n = v }
-            else if k == "network_secret" || k == "net_secret" { s = v }
+    private var meshFile: URL { Self.meshFolder.appendingPathComponent("mesh.conf") }
+    private static var meshFromEnvironment: MeshIdentity? {
+        let env = ProcessInfo.processInfo.environment
+        return MeshIdentity(name: env["LANMAC_MESH_NAME"] ?? "", secret: env["LANMAC_MESH_SECRET"] ?? "")
+    }
+    // What the user has set up here comes first. Who never did keeps the order there was before.
+    private func findMesh() -> MeshIdentity? {
+        if let found = Self.meshFromEnvironment { return found }
+        let left = UserDefaults.standard.object(forKey: Self.meshOffKey) as? Bool
+        let others = left == true ? [] : [Bundle.main.resourcePath, easyTierBinaryDir(), FileManager.default.currentDirectoryPath].compactMap { $0 }
+        let folders = left == nil ? others + [Self.meshFolder.path] : [Self.meshFolder.path] + others
+        for folder in folders {
+            if let found = (try? String(contentsOfFile: folder + "/mesh.conf", encoding: .utf8)).flatMap(MeshIdentity.init(conf:)) { return found }
         }
-        guard !n.isEmpty, !s.isEmpty, !n.hasPrefix("YOUR_"), !s.hasPrefix("YOUR_") else { return nil }
-        return (n, s)
+        return nil
+    }
+    // With etLock.
+    private func resolveMeshIdentity() -> Bool {
+        if etIdentity == nil { etIdentity = findMesh() }
+        return etIdentity != nil
     }
 
-    private func resolveMeshIdentity() -> Bool {
-        if !etMeshName.isEmpty && !etMeshSecret.isEmpty { return true }
-        let env = ProcessInfo.processInfo.environment
-        if let en = env["LANMAC_MESH_NAME"], let es = env["LANMAC_MESH_SECRET"], !en.isEmpty, !es.isEmpty {
-            etMeshName = en; etMeshSecret = es; return true
+    // Joins a mesh, or leaves it with nil. Connections through the old one end.
+    private func useMesh(_ identity: MeshIdentity?) throws {
+        if let identity {
+            try FileManager.default.createDirectory(at: Self.meshFolder, withIntermediateDirectories: true)
+            try identity.conf.write(to: meshFile, atomically: true, encoding: .utf8)
+            try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: meshFile.path)
+        } else {
+            if FileManager.default.fileExists(atPath: meshFile.path) { try FileManager.default.removeItem(at: meshFile) }
+            try? FileManager.default.removeItem(at: Self.meshFolder.appendingPathComponent("mac_unified_wan.toml"))
         }
-        var candidates: [String] = []
-        if let resPath = Bundle.main.resourcePath { candidates.append(resPath + "/mesh.conf") }
-        candidates.append(easyTierBinaryDir() + "/mesh.conf")
-        candidates.append(FileManager.default.currentDirectoryPath + "/mesh.conf")
-        if let appSup = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first {
-            candidates.append(appSup.appendingPathComponent("LanMac/mesh.conf").path)
+        UserDefaults.standard.set(identity == nil, forKey: Self.meshOffKey)
+        for tile in tiles where tile.useSocks5 { removeTile(tile) }
+        mesh = identity; wanHubMode = identity != nil
+        relayRouteActive = false; wanGatewayOnline = false; myWanIp = ""; meshPeerCount = 0; meshSince = ProcessInfo.processInfo.systemUptime
+        // What was true in the old one must not show up any more.
+        etLock.lock(); etGeneration += 1; etSwitching += 1; etIdentity = identity; etRelayOnly = false; etLock.unlock()
+        if identity != nil {
+            for device in known.list where isMeshAddress(device.key) && tiles.count < MAX_TILES { showKnown(device) }
+            startWanTimer()
+        } else { wanTimer?.invalidate(); wanTimer = nil }
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            guard let self = self else { return }
+            self.etLock.lock()
+            if let old = self.etProcess, old.isRunning { old.terminate(); old.waitUntilExit() }
+            self.etProcess = nil
+            self.etSwitching -= 1
+            if self.etIdentity != nil { self.launchEasyTierLocked() }
+            self.etLock.unlock()
         }
-        for p in candidates {
-            if let txt = try? String(contentsOfFile: p, encoding: .utf8), let (n, s) = parseMeshConf(txt) {
-                etMeshName = n; etMeshSecret = s; return true
+        refreshTileUI()
+    }
+
+    private var meshStatus: String {
+        guard FileManager.default.isExecutableFile(atPath: easyTierBinaryDir() + "/easytier-core") else { return "这份 LanMac Pro 缺少组网组件，请重新下载安装。" }
+        guard wanHubMode else { return "这次以纯局域网方式打开，没有启动组网。" }
+        guard wanGatewayOnline, !myWanIp.isEmpty else {
+            return ProcessInfo.processInfo.systemUptime - meshSince < 30 ? "正在启动组网，通常需要几秒…" : "组网还没有启动。请检查网络，代理或安全软件也可能拦截了它。"
+        }
+        return "组网已启动，本机地址 \(myWanIp)。" + (meshPeerCount == 0 ? "还没有发现其他在线的电脑。" : "其他在线的电脑：\(meshPeerCount) 台。")
+    }
+
+    // Without a mesh the field takes the code of another computer, otherwise it shows ours.
+    private func meshAlert(_ field: PasteField, note: String) -> (alert: NSAlert, status: NSTextField) {
+        let alert = NSAlert()
+        let box = NSView(frame: NSRect(x: 0, y: 0, width: 400, height: 116))
+        let status = NSTextField(wrappingLabelWithString: mesh == nil ? note : meshStatus)
+        status.frame = NSRect(x: 0, y: mesh == nil ? 80 : 84, width: 400, height: 32)
+        status.textColor = mesh == nil ? .systemRed : .labelColor
+        field.frame = NSRect(x: 0, y: mesh == nil ? 14 : 34, width: 400, height: 44)
+        field.usesSingleLineMode = false; field.cell?.wraps = true; field.cell?.isScrollable = false; field.lineBreakMode = .byCharWrapping
+        field.font = .monospacedSystemFont(ofSize: 11.5, weight: .regular)
+        box.addSubview(status); box.addSubview(field)
+        if let mesh {
+            alert.messageText = "公网组网已设置"
+            alert.informativeText = "在其他电脑上打开「公网组网设置」，粘贴下面的配对码，它们就会互相出现在监控墙上。\n\n配对码相当于组网的钥匙，只用在自己的电脑上，不要发到公开的地方。连接时仍然需要对方的密码 (PIN)。"
+            alert.addButton(withTitle: "完成"); alert.addButton(withTitle: "退出组网…")
+            field.stringValue = mesh.code; field.isEditable = false; field.isSelectable = true
+            let copy = NSButton(title: "📋 复制配对码", target: self, action: #selector(copyMeshCode(_:)))
+            copy.frame = NSRect(x: -4, y: 0, width: 150, height: 28); box.addSubview(copy)
+        } else {
+            alert.messageText = "设置公网组网"
+            alert.informativeText = "让不在同一个局域网里的电脑也能互相找到。\n\n• 第一台电脑：点「创建新组网」，会得到一个配对码。\n• 其他电脑：把配对码粘贴到下面，点「加入」。所有电脑要用同一个配对码，不要各自创建。"
+            alert.addButton(withTitle: "加入"); alert.addButton(withTitle: "创建新组网"); alert.addButton(withTitle: "取消")
+            field.placeholderString = "粘贴配对码，以 LMESH- 开头"
+            alert.window.initialFirstResponder = field
+        }
+        alert.accessoryView = box
+        return (alert, status)
+    }
+    @objc private func copyMeshCode(_ sender: NSButton) {
+        guard let mesh else { return }
+        NSPasteboard.general.clearContents()
+        NSPasteboard.general.setString(mesh.code, forType: .string)
+        sender.title = "✓ 已复制"
+    }
+
+    @objc func menuMeshSettings() {
+        if Self.meshFromEnvironment != nil {
+            showMessage("公网组网由环境变量设置", "要在这里更改，请先去掉 LANMAC_MESH_NAME 和 LANMAC_MESH_SECRET，再重新打开 LanMac Pro。")
+            return
+        }
+        var typed = "", note = ""
+        while true {
+            let field = PasteField(string: typed), wasSet = mesh != nil
+            let (alert, status) = meshAlert(field, note: note)
+            note = ""
+            // The usual timer waits until the window is closed.
+            let timer = Timer(timeInterval: 1.5, repeats: true) { [weak self] _ in
+                guard wasSet, let self = self else { return }
+                self.refreshWanPeers()
+                status.stringValue = self.meshStatus
+            }
+            RunLoop.main.add(timer, forMode: .common)
+            let answer = alert.runModal()
+            timer.invalidate()
+            do {
+                if wasSet {
+                    guard answer == .alertSecondButtonReturn else { return }
+                    let sure = NSAlert()
+                    sure.messageText = "退出公网组网？"
+                    sure.informativeText = "经公网的连接会断开，本机不再出现在其他电脑上。本机保存的配对码会删除，要重新加入，需要从其他电脑复制。局域网不受影响。"
+                    sure.addButton(withTitle: "退出组网"); sure.addButton(withTitle: "取消")
+                    if sure.runModal() == .alertFirstButtonReturn { try useMesh(nil); return }
+                } else if answer == .alertFirstButtonReturn {
+                    typed = field.stringValue
+                    if let found = MeshIdentity(code: typed) { try useMesh(found); typed = "" }
+                    else { note = typed.isEmpty ? "请先粘贴其他电脑上的配对码。如果这是第一台，请点「创建新组网」。" : "配对码不完整或有误，请在另一台电脑上重新复制。" }
+                } else if answer == .alertSecondButtonReturn {
+                    try useMesh(.create())
+                } else { return }
+            } catch {
+                showMessage("没能保存公网组网设置", error.localizedDescription)
+                return
             }
         }
-        return false
     }
 
     func startManagedEasyTierAsync() {
-        guard resolveMeshIdentity() else {
-            DispatchQueue.main.async { [weak self] in self?.wanHubMode = false; self?.refreshTileUI() }
-            return
-        }
+        guard mesh != nil else { return }
         DispatchQueue.global(qos: .utility).async { [weak self] in
             self?.startManagedEasyTier()
             Thread.sleep(forTimeInterval: 1.0)
@@ -5577,7 +5729,8 @@ final class UnifiedAppController: NSObject, NSApplicationDelegate, NSWindowDeleg
     // Blocking. Direct tunnels are turned off on this Mac only, which is enough
     // to keep both directions on the relay. Returns a message on failure.
     private func switchTunnel(relayOnly: Bool, waitingFor host: String) -> String? {
-        guard resolveMeshIdentity() else { return "连接失败：未配置公网组网（缺少 mesh.conf）" }
+        etLock.lock(); let isSet = resolveMeshIdentity(); etLock.unlock()
+        guard isSet else { return "连接失败：还没有设置公网组网" }
         etLock.lock()
         etRelayOnly = relayOnly
         if let old = etProcess, old.isRunning { old.terminate(); old.waitUntilExit() }
@@ -5646,11 +5799,15 @@ final class UnifiedAppController: NSObject, NSApplicationDelegate, NSWindowDeleg
         DispatchQueue.global(qos: .utility).async { [weak self] in
             defer { self?.wanScanBusy = false }
             guard let self = self else { return }
+            self.etLock.lock(); let generation = self.etGeneration, isReady = self.etIdentity != nil && self.etSwitching == 0; self.etLock.unlock()
+            guard isReady else { return } // The old one may still answer.
+            let isCurrent = { () -> Bool in self.etLock.lock(); defer { self.etLock.unlock() }; return self.etGeneration == generation }
             guard FileManager.default.isExecutableFile(atPath: self.easyTierBinaryDir() + "/easytier-cli") else { return }
             guard let (localWanIp, peers) = self.queryMeshPeers() else {
                 self.wanFailStreak += 1
                 if self.wanFailStreak >= 2 { self.tryHealEasyTierMac() }
                 DispatchQueue.main.async {
+                    guard isCurrent() else { return }
                     self.wanGatewayOnline = false
                     for tile in self.tiles where tile.useSocks5 { tile.missed = (tile.missed ?? 2) + 1 }
                     self.refreshTileUI()
@@ -5659,10 +5816,12 @@ final class UnifiedAppController: NSObject, NSApplicationDelegate, NSWindowDeleg
             }
             self.wanFailStreak = 0
             DispatchQueue.main.async { [weak self] in
-                guard let self = self else { return }
+                guard let self = self, isCurrent() else { return }
                 self.wanGatewayOnline = true
+                self.meshPeerCount = peers.count
                 if !localWanIp.isEmpty { self.myWanIp = localWanIp }
                 if self.isMinimized { return }
+                self.followMesh(peers)
                 // One that is also on the local network is better reached there.
                 let twins = Set(peers.filter { peer in
                     peers.filter { meshName($0.name) == meshName(peer.name) }.count == 1
@@ -5695,7 +5854,7 @@ final class UnifiedAppController: NSObject, NSApplicationDelegate, NSWindowDeleg
         let alert = NSAlert()
         alert.messageText = "添加 Windows / Mac 设备到监控墙"
         alert.informativeText = "选择连接线路后会自动列出可用设备，也可以手动输入 IP 与密码 (PIN)："
-        alert.addButton(withTitle: "添加到监控墙并连接"); alert.addButton(withTitle: "取消")
+        alert.addButton(withTitle: "添加到监控墙并连接"); alert.addButton(withTitle: "取消"); alert.addButton(withTitle: "公网组网设置…")
 
         let box = NSView(frame: NSRect(x: 0, y: 0, width: 380, height: 148))
         let scanLbl = NSTextField(labelWithString: "可用设备（选择自动填入 IP）："); scanLbl.frame = NSRect(x: 0, y: 126, width: 380, height: 18); box.addSubview(scanLbl)
@@ -5720,6 +5879,7 @@ final class UnifiedAppController: NSObject, NSApplicationDelegate, NSWindowDeleg
         loadDialogDevices(.lan)
         let resp = alert.runModal()
         self.lanDialogIpField = nil
+        if resp == .alertThirdButtonReturn { menuMeshSettings(); return }
         if resp == .alertFirstButtonReturn {
             var ip = ipField.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
             if ip.isEmpty, lanPop.indexOfSelectedItem >= 0, lanPop.indexOfSelectedItem < lanDialogIps.count { ip = lanDialogIps[lanPop.indexOfSelectedItem] }
@@ -5730,7 +5890,7 @@ final class UnifiedAppController: NSObject, NSApplicationDelegate, NSWindowDeleg
             if route == .relay && !isMeshAddress(ip) {
                 let info = NSAlert()
                 info.messageText = "公网中继需要选择组网中的设备"
-                info.informativeText = "「\(ip)」不是组网地址（10.126.126.x）。请确认对方电脑正在运行 LanMac Pro，并且两台电脑使用同一份 mesh.conf，然后从设备列表中选择。"
+                info.informativeText = "「\(ip)」不是组网地址（10.126.126.x）。请确认两台电脑都打开了 LanMac Pro，并且在「公网组网设置」里加入了同一个组网，然后从设备列表中选择。"
                 info.runModal()
                 return
             }
@@ -5758,6 +5918,7 @@ final class UnifiedAppController: NSObject, NSApplicationDelegate, NSWindowDeleg
         lanDialogPop?.removeAllItems()
         lanDialogPop?.addItem(withTitle: route == .lan ? "正在扫描局域网 Windows / Mac..." : "正在查询公网组网设备...")
         let using = Set(tiles.map(\.key))
+        let noPeers = mesh == nil ? "还没有设置公网组网，请点「公网组网设置…」" : "组网中没有其他在线设备，请检查对方是否已加入"
         (route == .lan ? lanQueue : DispatchQueue.global(qos: .userInitiated)).async { [weak self] in
             guard let self = self else { return }
             let found = route == .lan ? LanHost.others(self.discoverLanHosts(), me: MacHostServer.hostID, myIP: self.myLocalIp, using: using).map { ("\($0.windows ? "[Win]" : "[Mac]") \($0.name)", $0.ip) }
@@ -5766,7 +5927,7 @@ final class UnifiedAppController: NSObject, NSApplicationDelegate, NSWindowDeleg
                 guard let pop = self.lanDialogPop, self.lanDialogRoute == route else { return }
                 pop.removeAllItems()
                 if found.isEmpty {
-                    pop.addItem(withTitle: route == .lan ? "未扫描到其他局域网设备，请手动输入 IP" : "组网中没有其他设备，请检查对方 App 与 mesh.conf")
+                    pop.addItem(withTitle: route == .lan ? "未扫描到其他局域网设备，请手动输入 IP" : noPeers)
                 }
                 for (name, ip) in found { pop.addItem(withTitle: "\(name)  (\(ip))"); self.lanDialogIps.append(ip) }
                 if let field = self.lanDialogIpField, field.stringValue.isEmpty, let first = self.lanDialogIps.first { field.stringValue = first }
@@ -5892,7 +6053,7 @@ final class UnifiedAppController: NSObject, NSApplicationDelegate, NSWindowDeleg
     @objc func menuLayoutAuto() { gridLayoutMode = 0; layoutWall(); refreshTileUI() }
     @objc func menuLayout2x2() { gridLayoutMode = 1; layoutWall(); refreshTileUI() }
     @objc func menuLayout3x3() { gridLayoutMode = 2; layoutWall(); refreshTileUI() }
-    @objc func menuRefreshWan() { scanLan(); if wanHubMode { refreshWanPeers() } else { showAddHostSheet() } }
+    @objc func menuRefreshWan() { scanLan(); if wanHubMode { refreshWanPeers() } else if mesh == nil { menuMeshSettings() } else { showAddHostSheet() } }
     @objc func menuAddHost() { showAddHostSheet() }
     @objc func menuRemoveSelected() { if let sel = selectedTile { forgetDevice(sel) } }
     @objc func menuDockAllPopouts() { dockAllPopouts() }

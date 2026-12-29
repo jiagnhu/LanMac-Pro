@@ -288,6 +288,39 @@ for size in [0, 12_000] {
     check(stalled.lostFeedback(at: 14), "a dead direct link still ends the session, \(size) bytes")
 }
 
+// A public relay: 150 kbit/s, 100 ms there and back. Pictures of 18 kB take a second each.
+func relay(kbps: Double, bytes: Int, seconds: Int = 20) -> (flow: VideoFlowControl, sent: Int, worst: Double) {
+    var f = VideoFlowControl(), due: [(Double, UInt32, Double)] = [], seq: UInt32 = 0, free = 0.0, worst = 0.0
+    f.enableFeedback()
+    for tick in 0..<(seconds * 60) {
+        let now = Double(tick) / 60
+        while let first = due.first, first.0 <= now { f.acknowledge(first.1, at: first.0); worst = max(worst, first.0 - first.2); due.removeFirst() }
+        if f.canEncode(encoding: 0, sending: 0, now: now) {
+            f.queued(at: now, bytes: bytes); seq &+= 1
+            free = max(free, now) + Double(bytes * 8) / kbps / 1000
+            due.append((free + 0.1, seq, now))
+        }
+    }
+    return (f, Int(seq), worst)
+}
+for kbps in [150.0, 300, 800] {
+    let big = relay(kbps: kbps, bytes: 18_000), each = 18_000 * 8 / kbps / 1000
+    check(big.worst < each * 2 + 0.25, "nothing waits behind more than one picture at \(kbps) kbps, \(big.worst) s")
+    check(Double(big.sent) > 20 / (each + 0.15) * 0.8, "the link is used at \(kbps) kbps, \(big.sent) pictures")
+    check(abs((big.flow.throughput ?? 0) / kbps / 1000 - 1) < 0.35, "throughput at \(kbps) kbps, \(big.flow.throughput ?? 0)")
+}
+check(relay(kbps: 150, bytes: 400).sent > 200, "small changes go through at once on a narrow link")
+for bytes in [4_000, 18_000] {
+    let wide = relay(kbps: 20_000, bytes: bytes)
+    check(wide.sent > 900 && wide.worst < 0.2, "a wide way through the internet stays smooth, \(wide.sent) pictures of \(bytes) bytes, \(wide.worst) s")
+}
+var firstPicture = VideoFlowControl()
+firstPicture.enableFeedback()
+firstPicture.queued(at: 0, bytes: 45_000)
+check(!firstPicture.canEncode(encoding: 0, sending: 0, now: 2) && !firstPicture.hasRoom, "the first picture has the way for itself")
+check(firstPicture.canEncode(encoding: 0, sending: 0, now: 6), "but not for ever")
+check(VideoFlowControl(direct: true).hasRoom && slow.throughput == nil, "a local network is not affected")
+
 let table = """
 [{"ipv4":"10.126.126.1/24","hostname":"MacBook-Pro","cost":"Local","lat_ms":"-"},
  {"ipv4":"","hostname":"PublicServer_x","cost":"p2p","lat_ms":"171.58"},

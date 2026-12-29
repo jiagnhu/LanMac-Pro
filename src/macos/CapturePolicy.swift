@@ -185,6 +185,19 @@ struct VideoFlowControl {
     private var deliveries: [(time: TimeInterval, bytes: Int)] = []
     private var budget = 0
     private var budgetTime: TimeInterval = 0
+    // Through the internet only. A public relay may carry less than one picture per second, so
+    // counting frames is not enough. Bits per second, nil until a large enough frame has arrived.
+    private(set) var throughput: Double?
+    private(set) var throughputTime: TimeInterval = 0
+    private var lastAckTime: TimeInterval = 0
+    private var quickOnes = 0
+    private var quickest: (old: Double, new: Double, since: TimeInterval) = (.infinity, .infinity, 0)
+    // The round trip without what waits on the way: the quickest ACK of the last half to one minute.
+    // A large frame takes longer, so until a small one has made the trip assume a usual relay.
+    var idleMs: Double {
+        let known = min(quickest.old, quickest.new)
+        return known.isFinite ? min(300, known) : 100
+    }
 
     init(sequence: UInt32 = 0, direct: Bool = false) {
         sent = sequence; acked = sequence
@@ -212,13 +225,26 @@ struct VideoFlowControl {
         return bytes > budget ? min(3, window) : window
     }
 
+    // A frame that waits behind others is old when it arrives. Later ones replace it as long as it
+    // has not been encoded, so only encode what goes through in about a round trip.
+    var hasRoom: Bool {
+        guard !direct, feedback, outstanding > 0 else { return true }
+        let bytes = history.reduce(0) { $0 + $1.bytes }
+        guard let rate = throughput else { return bytes < 8000 }
+        return Double(bytes * 8) < rate * (idleMs + 100) / 1000
+    }
+
     func canEncode(encoding: Int, sending: Int, now: TimeInterval) -> Bool {
         guard encoding + sending < 2 else { return false }
         guard feedback else { return true }
-        if outstanding + encoding < limit { return true }
+        // How large the frame in the encoder gets is not known yet, so on a narrow link wait for it.
+        let isWide = direct || throughput ?? 0 > 2_000_000
+        if outstanding + encoding < limit && hasRoom && (encoding == 0 || isWide) { return true }
         // Allow a sparse recovery frame, never an unbounded stream of probes.
+        var patience = 1.2
+        if !direct { patience += Double(history.reduce(0) { $0 + $1.bytes } * 8) / max(100_000, throughput ?? 0) }
         return outstanding < 8 && encoding == 0 && sending == 0 &&
-            now - (history.last?.time ?? now) >= 1.2
+            now - (history.last?.time ?? now) >= patience
     }
 
     mutating func queued(at time: TimeInterval, bytes: Int = 0) {
@@ -238,7 +264,9 @@ struct VideoFlowControl {
             let sample = max(0, (now - history[index].time) * 1000)
             lastAckMs = sample
             smoothedMs = 0.8 * (smoothedMs ?? sample) + 0.2 * sample
-            measure(history[...index].reduce(0) { $0 + $1.bytes }, at: now)
+            let bytes = history[...index].reduce(0) { $0 + $1.bytes }
+            measure(bytes, at: now)
+            if !direct { measureThroughput(bytes, sent: history[0].time, sample, at: now) }
             history.removeFirst(index + 1)
         }
         return true
@@ -251,6 +279,24 @@ struct VideoFlowControl {
         deliveries.append((now, bytes))
         let total = deliveries.reduce(0) { $0 + $1.bytes }
         if total >= budget || now - budgetTime > 3 { budget = total; budgetTime = now }
+    }
+
+    private mutating func measureThroughput(_ bytes: Int, sent: TimeInterval, _ sample: Double, at now: TimeInterval) {
+        if now - quickest.since > 30 { quickest = (quickest.new, .infinity, now) }
+        if bytes < 3000 || sample < 100 { quickest.new = min(quickest.new, sample) }
+        // It was on its way since it was sent, or since the one before it had arrived.
+        let took = now - max(sent + idleMs / 1000, lastAckTime), bits = Double(bytes * 8)
+        lastAckTime = now
+        guard bytes >= 3000 else { return }
+        if took >= 0.08 {
+            throughput = throughput.map { 0.6 * $0 + 0.4 * bits / took } ?? bits / took
+            quickOnes = 0
+        } else { // Too quick to tell, but at least this. Two ACKs of a narrow link may also come together.
+            quickOnes += 1
+            let least = max(bits / 0.08, quickOnes > 2 ? Double(budget * 8) / 0.1 : 0)
+            if throughput == nil || quickOnes > 1 { throughput = max(throughput ?? 0, least) }
+        }
+        throughputTime = now
     }
 
     func lostFeedback(at now: TimeInterval) -> Bool {

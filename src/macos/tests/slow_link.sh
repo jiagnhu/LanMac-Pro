@@ -32,7 +32,7 @@ sed -n '/^private var testID:/,/^private extension MacHostSession/p' "$tests/Str
     sed -e '/^private extension MacHostSession/d' \
         -e 's/window.backgroundColor = NSColor(calibratedHue:.*$/window.backgroundColor = phaseColor()/' \
         -e 's/window.orderFrontRegardless()/window.ignoresMouseEvents = true; window.orderFrontRegardless()/' >> "$dir/main.swift"
-cat "$tests/H264Decoder.swift" "$tests/SlowLink.swift" >> "$dir/main.swift"
+cat "$tests/H264Decoder.swift" "$tests/${LANMAC_PROBE:-SlowLink}.swift" >> "$dir/main.swift"
 if grep -En 'excludingWindows:|NSPasteboard|\.post\(tap:|Darwin\.(connect|socket)\(|cfg.showsCursor = true' "$dir/main.swift"; then
     echo "Refusing to run an unrestricted probe" >&2
     exit 1

@@ -617,7 +617,9 @@ final class MacHostH264Encoder {
         let rateLimits: [NSNumber] = [NSNumber(value: Double(bitrate) / 8.0 * (isWan ? 1.35 : 1.5)), NSNumber(value: 1.0)]
         VTSessionSetProperty(s, key: kVTCompressionPropertyKey_DataRateLimits, value: rateLimits as CFArray)
         VTSessionSetProperty(s, key: kVTCompressionPropertyKey_ExpectedFrameRate, value: NSNumber(value: fps))
-        let kfSec = isWan ? 8 : 5
+        // Nothing gets lost on the way, and viewers ask for a whole picture when they need one. Through a
+        // relay it takes seconds, in which nothing else arrives.
+        let kfSec = isWan ? 300 : 5
         VTSessionSetProperty(s, key: kVTCompressionPropertyKey_MaxKeyFrameInterval, value: NSNumber(value: fps * Int32(kfSec)))
         VTSessionSetProperty(s, key: kVTCompressionPropertyKey_MaxKeyFrameIntervalDuration, value: NSNumber(value: Double(kfSec)))
         VTCompressionSessionPrepareToEncodeFrames(s)
@@ -628,7 +630,9 @@ final class MacHostH264Encoder {
     func updateBitrate(_ bps: Int32) {
         guard let s = session else { return }
         VTSessionSetProperty(s, key: kVTCompressionPropertyKey_AverageBitRate, value: NSNumber(value: bps))
-        let rateLimits: [NSNumber] = [NSNumber(value: Double(bps) / 8.0 * 1.3), NSNumber(value: 1.0)]
+        // On a narrow link a picture of a second's worth of data takes that second. Rather a coarse one soon.
+        let span = bps < 1_000_000 ? 0.4 : 1.0
+        let rateLimits: [NSNumber] = [NSNumber(value: Double(bps) / 8.0 * 1.3 * span), NSNumber(value: span)]
         VTSessionSetProperty(s, key: kVTCompressionPropertyKey_DataRateLimits, value: rateLimits as CFArray)
     }
     // Completes with nil on failure and with empty data if the encoder chose to
@@ -1004,6 +1008,7 @@ private final class MacHostSession: NSObject, SCStreamOutput, SCStreamDelegate {
     private var clipTimer: DispatchSourceTimer?
     private var sleepActivity: NSObjectProtocol?
     private var lastWakeCheck: TimeInterval = 0
+    private var refinements = 0 // of the picture that stands still
     private let channel: PacketChannel
     // Only on encrypted connections. Set before the receive loop starts.
     private var copies: FileExchange?, drops: FileExchange?
@@ -1434,7 +1439,7 @@ private final class MacHostSession: NSObject, SCStreamOutput, SCStreamDelegate {
         let inputAllowed = reportControlStatus()
         let reason = locked { () -> CaptureWatchdog.Reason? in
             let blocked = !running || videoPaused || isSwitching ||
-                (scStream != nil && (pendingVideoFrames > 0 || flow.outstanding >= flow.limit))
+                (scStream != nil && (pendingVideoFrames > 0 || flow.outstanding >= flow.limit || !flow.hasRoom))
             return watchdog.poll(now, blocked: blocked, inputAllowed: inputAllowed)
         }
         guard let why = reason else { return }
@@ -1466,7 +1471,7 @@ private final class MacHostSession: NSObject, SCStreamOutput, SCStreamDelegate {
         if displayed > 0 && displayed <= ticks {
             captureTimes.add(CMTimeGetSeconds(CMClockMakeHostTimeFromSystemUnits(ticks - displayed)) * 1000)
         }
-        lastSampleTime = now
+        lastSampleTime = now; refinements = 0
         if latest != nil { droppedInSec += 1; intervalReplaced += 1 }
         cached = nil
         latest = RawFrame(image: image, pts: CMSampleBufferGetPresentationTimeStamp(sampleBuffer), arrived: now)
@@ -1576,15 +1581,23 @@ private final class MacHostSession: NSObject, SCStreamOutput, SCStreamDelegate {
         guard running, !videoPaused, !isSwitching else { return }
         let oldest = flow.oldestAgeMs(at: now)
         let latency = max(ackInterval.value ?? 0, oldest)
-        let minimum: Int32
+        var minimum: Int32
         switch activeTier {
-        case 4: minimum = 140_000
-        case 3: minimum = 650_000
-        default: minimum = 1_100_000
+        case 4: minimum = isWanMode ? 60_000 : 140_000
+        case 3: minimum = isWanMode ? 90_000 : 650_000
+        case 2: minimum = isWanMode ? 200_000 : 1_100_000
+        default: minimum = isWanMode ? 300_000 : 1_100_000
         }
-        let rate = rateController.adapt(current: curBitrate, ceiling: maxBitrate, floor: min(minimum, maxBitrate),
-                                        latencyMs: latency, blockedMs: longestWriteMs,
-                                        replaced: intervalReplaced, sent: intervalSent)
+        // A long way takes its time also when nothing is in the way.
+        let way = isWanMode ? max(0, flow.idleMs - 30) : 0
+        var ceiling = maxBitrate
+        if isWanMode, let through = flow.throughput {
+            minimum = max(minimum, Int32(min(Double(maxBitrate), through * 0.5)))
+            if now - flow.throughputTime < 20 { ceiling = max(minimum, Int32(min(Double(maxBitrate), through * 0.85))) }
+        }
+        let rate = min(ceiling, rateController.adapt(current: curBitrate, ceiling: ceiling, floor: min(minimum, maxBitrate),
+                                                     latencyMs: max(0, latency - way), blockedMs: longestWriteMs,
+                                                     replaced: intervalReplaced, sent: intervalSent))
         if (latency >= 150 || longestWriteMs >= 100) && (intervalReplaced + intervalSent > 0) {
             highLatencyInSec = true
         }
@@ -1600,6 +1613,12 @@ private final class MacHostSession: NSObject, SCStreamOutput, SCStreamDelegate {
             }
         }
         wakeSenderIfNeeded()
+        // What was coarse because there was little room gets sharper once nothing moves.
+        if isWanMode, curBitrate < 1_000_000, refinements < 3, latest == nil, encoding == 0, pendingVideoFrames == 0,
+           flow.outstanding == 0, lastSampleTime > 0, now - lastSampleTime >= 0.4 {
+            refinements += 1
+            resendStaticImage(at: now)
+        }
     }
 
     func sendPacketAsync(_ type: UInt8, _ payload: Data) {

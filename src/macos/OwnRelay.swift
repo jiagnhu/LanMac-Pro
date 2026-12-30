@@ -495,6 +495,7 @@ final class RelayDoor {
 
 struct RelayWay: Equatable {
     let relay: String, slot: UInt16, address: String, name: String, ms: Double // there and back, to the other computer
+    var id: String? = nil // MacHostServer.hostID
 }
 
 // The user's own relays, and which computers can be reached through them.
@@ -601,7 +602,7 @@ final class RelayCenter {
         let parts = String(decoding: line, as: UTF8.self).trimmingCharacters(in: .newlines).components(separatedBy: "|")
         guard parts.count >= 5, parts[0] == "LANMAC_HOST" else { return .silent }
         let name = parts[1].hasPrefix("[Mac] ") || parts[1].hasPrefix("[Win] ") ? String(parts[1].dropFirst(6)) : parts[1]
-        return .here(RelayWay(relay: link.server.id, slot: slot, address: parts[4], name: name, ms: ms))
+        return .here(RelayWay(relay: link.server.id, slot: slot, address: parts[4], name: name, ms: ms, id: parts[3].isEmpty ? nil : parts[3]))
     }
 
     // Blocking. Several at once, as every answer takes a whole round trip.

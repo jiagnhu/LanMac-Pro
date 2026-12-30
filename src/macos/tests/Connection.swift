@@ -5,12 +5,31 @@ let testFolder = URL(fileURLWithPath: ProcessInfo.processInfo.environment["LANMA
 let testStore = UserDefaults(suiteName: "lanmac.test.\(getpid())")!
 var testSound: UInt8 = 0, soundPackets = 0, testFullColor = false, testMouse: [GameMouse] = []
 var testGestures: [TrackpadGesture] = [] // instead of moving anything on this Mac
-private var shown: (display: CGDirectDisplayID, window: NSWindow, timer: Timer)?
+var testPoints: [(what: String, at: CGPoint)] = []
+let testPart = ProcessInfo.processInfo.environment["LANMAC_TEST_PART"] ?? ""
+extension MacInputInjector { fileprivate func testPlace(_ x: UInt16, _ y: UInt16) -> CGPoint { mapPoint(x, y) } }
+func testMove(_ i: MacInputInjector, _ x: UInt16, _ y: UInt16) { testPoints.append(("move", i.testPlace(x, y))) }
+func testButton(_ i: MacInputInjector, _ button: UInt8, _ down: Bool, _ x: UInt16, _ y: UInt16) { testPoints.append((down ? "down" : "up", i.testPlace(x, y))) }
+private var shown: [CGDirectDisplayID: (window: NSWindow, timer: Timer)] = [:]
 private let began = ProcessInfo.processInfo.systemUptime
 
 func fail(_ s: String, line: Int = #line) -> Never { print("FAIL \(s) (line \(line)) \(testDetails())"); fflush(stdout); tidy(); exit(1) }
 func check(_ ok: Bool, _ s: String, line: Int = #line) { if !ok { fail(s, line: line) } }
 func pass(_ s: String) { print(String(format: "PASS %@ (%.1f s)", s, ProcessInfo.processInfo.systemUptime - began)); fflush(stdout) }
+var testLocks = 0, testLocked = false // instead of locking this Mac
+func testLock() -> Bool { DispatchQueue.main.async { testLocks += 1; DispatchQueue.main.asyncAfter(deadline: .now() + 0.2) { testLocked = true } }; return true }
+extension MacHostSession {
+    fileprivate func endPrivacy() { privacyShield.triggerLocalDismiss() }
+    fileprivate var showsPrivacy: Bool { privacyShield.isActive && privacyShield.coversScreens }
+    fileprivate var others: [UInt32: MacHostSession] { locked { sides } }
+    fileprivate var leavesOut: Bool { locked { !excludedShieldWindows.isEmpty } }
+}
+extension MacHostServer {
+    func testEndPrivacy() { activeSession!.endPrivacy() }
+    func testShows() -> Bool { activeSession!.showsPrivacy }
+    func testSides() -> [UInt32] { activeSession.map { Array($0.others.keys) } ?? [] }
+    func testLeavesOut() -> Bool { ([activeSession!] + activeSession!.others.values).allSatisfy(\.leavesOut) }
+}
 var testServer: Process? // an SSH server
 var testDetails: () -> String = { "" } // for a failure
 func tidy() {
@@ -34,7 +53,7 @@ private func testFilter(_ display: SCDisplay) async throws -> SCContentFilter {
     guard display.displayID != CGMainDisplayID(), CGDisplayVendorNumber(display.displayID) != 0 else { fail("unexpected screen") }
     try await Task.sleep(nanoseconds: 200_000_000)
     let number = await MainActor.run { () -> CGWindowID in
-        if let old = shown { old.timer.invalidate(); old.window.close() }
+        for (id, old) in shown where id == display.displayID || testPart != "screens" { old.timer.invalidate(); old.window.close(); shown[id] = nil }
         guard let screen = NSScreen.screens.first(where: { ($0.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber)?.uint32Value == display.displayID }) else { return 0 }
         let window = NSWindow(contentRect: screen.frame.insetBy(dx: 160, dy: 90), styleMask: [.borderless], backing: .buffered, defer: false)
         window.isReleasedWhenClosed = false
@@ -43,7 +62,7 @@ private func testFilter(_ display: SCDisplay) async throws -> SCContentFilter {
             window.backgroundColor = NSColor(calibratedHue: CGFloat(ProcessInfo.processInfo.systemUptime.truncatingRemainder(dividingBy: 2)) / 2, saturation: 0.7, brightness: 0.8, alpha: 1)
             window.display()
         }
-        shown = (display.displayID, window, timer)
+        shown[display.displayID] = (window, timer)
         return CGWindowID(window.windowNumber)
     }
     for _ in 0..<20 {
@@ -61,7 +80,7 @@ final class VideoViewStub {
     func forgetModifiers() {}
 }
 final class TileContainerView { let videoView = VideoViewStub(); func layoutSubtreeIfNeeded() {} }
-final class PopoutBigScreenController { func showTransfer(_ state: FileExchange.Status, lane: UInt8) { transfers.append((lane, state)) }; func updateTelemetry() {} }
+final class PopoutBigScreenController { var notes: [String] = []; func showNote(_ text: String, seconds: TimeInterval) { notes.append(text) }; func showTransfer(_ state: FileExchange.Status, lane: UInt8) { transfers.append((lane, state)) }; func updateTelemetry() {} }
 final class UnifiedAppController {
     var hostServer = MacHostServer() // never started
     var relays: RelayCenter? // only for the part about them
@@ -73,6 +92,17 @@ final class UnifiedAppController {
     let lock = NSLock(); var active = Set<String>()
     func setOutboundActive(key: String, active on: Bool) { lock.lock(); if on { active.insert(key) } else { active.remove(key) }; lock.unlock() }
     func onTileStateChanged() { refreshTileUI() }
+    func screensChanged(_ t: RemoteTileSession) { // the app opens windows as well
+        let wanted = t.screens?.others(closed: t.closedScreens) ?? []
+        for side in t.sides where !wanted.contains(where: { $0.id == side.screenID }) { side.stop() }
+        t.sides.removeAll { side in !wanted.contains { $0.id == side.screenID } }
+        for screen in wanted where testPart == "screens" && !t.sides.contains(where: { $0.screenID == screen.id }) {
+            let side = RemoteTileSession(screen: screen.id, of: t)
+            side.containerView = TileContainerView(); side.isPoppedOut = true; side.isZoomed = true
+            t.sides.append(side)
+            side.connectWithPin(t.pin, resuming: true)
+        }
+    }
     func refreshTileUI() { for v in viewers { v.updateAudio(); v.updateColors() } }
     func showMutualBlockedAlert(target: String, reason: String) { alerts.append(reason) }
     var remembered: [String] = []
@@ -154,7 +184,7 @@ private func run() throws {
         var frames = 0
         wait("no picture", 8, line: line) { main { v.takeFpsAndPing() }; frames += v.incomingFps; usleep(100_000); return frames > 30 && v.connected }
     }
-    func restored(_ v: RemoteTileSession, _ limit: Double, line: Int = #line) -> Double {
+    @discardableResult func restored(_ v: RemoteTileSession, _ limit: Double, line: Int = #line) -> Double {
         wait("the loss is not noticed", limit, line: line) { !v.connected }
         check(v.reconnecting || !v.connecting, "shown as reconnecting", line: line)
         return wait("not connected again", limit, line: line) { v.connected && v.isEncrypted }
@@ -270,6 +300,85 @@ private func run() throws {
         pass(String(format: "a chosen relay is the only way, back %.1f s after the server", again))
         return
     }
+    if part == "screens" { // a computer with two, each in a window of its own
+        var displays: [LMVirtualDisplay?] = []
+        func plugIn() -> LMVirtualDisplay? { autoreleasepool { LMVirtualDisplay.create() } } // or it would outlive its owner
+        func unplug(_ id: UInt32) {
+            autoreleasepool { displays.removeAll { $0?.displayID == id } }
+            wait("the display itself does not go") { CGDisplayIsActive(id) != 1 }
+        }
+        displays = [plugIn(), plugIn()]
+        func ids() -> Set<UInt32> { autoreleasepool { Set(displays.compactMap { $0?.displayID }) } }
+        check(ids().count == 2, "two virtual displays")
+        wait("they are not ready") { ids().allSatisfy { CGDisplayIsActive($0) == 1 && !CGDisplayBounds($0).isEmpty } }
+        sleep(2)
+        main { one.connectWithPin(pin) }
+        wait("connect") { one.connected }
+        func side() -> RemoteTileSession? { main { one.sides.first } }
+        let opened = wait("no second screen", 12) { side()?.connected == true }
+        let first = main { one.screens!.current }, second = side()!.screenID!
+        check(Set([first, second]) == ids() && main { one.sides.count } == 1 && server.testSides() == [second], "each once: \(first) \(second) of \(ids())")
+        picture(one); picture(side()!)
+        check(side()!.curDisplayIdx != one.curDisplayIdx && side()!.displayCount == 2, "screen \(side()!.curDisplayIdx + 1) and \(one.curDisplayIdx + 1)")
+        check(main { controller.remembered.count } == 1, "one computer, not two")
+        pass(String(format: "both screens show a picture, the second %.1f s after the first", opened))
+
+        // Everything that is done goes one way and arrives in order, each time on the screen that is meant.
+        let a = CGDisplayBounds(first), b = CGDisplayBounds(second), other = side()!
+        main {
+            one.sendMouseBtn(0, down: true, nx: 0, ny: 0)
+            usleep(8_000); one.sendMouseMove(nx: 65535, ny: 65535)
+            usleep(8_000); other.sendMouseMove(nx: 0, ny: 0)
+            other.sendMouseBtn(0, down: false, nx: 65535, ny: 0)
+            usleep(8_000); one.sendMouseMove(nx: 0, ny: 65535)
+        }
+        wait("the mouse does not arrive") { main { testPoints.count } >= 5 }
+        let ends = [a.origin, CGPoint(x: a.maxX - 1, y: a.maxY - 1), b.origin, CGPoint(x: b.maxX - 1, y: b.minY), CGPoint(x: a.minX, y: a.maxY - 1)]
+        check(testPoints.map(\.what) == ["down", "move", "move", "up", "move"] && testPoints.map(\.at) == ends, "dragged from one screen to the other: \(testPoints) instead of \(ends)")
+        pass("dragging goes on from one screen to the other")
+
+        main { other.togglePrivacyShield() } // in the window of either screen
+        wait("no privacy screen") { main { one.remotePrivacyActive } }
+        check(main { server.testShows() } && server.testLeavesOut(), "left out of both pictures")
+        picture(one); picture(side()!)
+        main { other.togglePrivacyShield() }
+        wait("the privacy screen stays") { main { !one.remotePrivacyActive } }
+        pass("the privacy screen covers both, and both can still be seen from here")
+
+        proxy.cut(); restored(one, 8)
+        let again = wait("the second one does not come back", 10) { side()?.connected == true && server.testSides().count == 1 }
+        picture(one); picture(side()!)
+        pass(String(format: "both come back after a lost connection, the second %.1f s after the first", again))
+
+        // Somebody who knows the PIN but is not in control
+        let fd = connectTcp("127.0.0.1", port: DEFAULT_PORT)
+        guard fd >= 0, case .ready(let link, let keys) = offerEncryption(fd) else { fail("raw attempt") }
+        let request = Data([32]) + keys.proofs(pin: pin).own + Data([7, 128, 4, 56, 60, 35, 40, 2]) + Data(repeating: 7, count: 8) + Data([0, 0, 0, 1]) + Data(screenBytes(second))
+        check(link.send(PKT_HELLO_REQ, request) && link.read()?.0 == PKT_HOST_PROOF && link.read()?.0 == PKT_HELLO_ERR, "another viewer is turned away")
+        close(fd)
+        check(one.connected && side()?.connected == true, "and disturbs nobody")
+
+        // Unplugged and plugged in again
+        unplug(second)
+        let gone = wait("the window stays without its screen", 15) { main { one.sides.isEmpty && one.screens?.list.count == 1 } }
+        picture(one)
+        displays.append(plugIn())
+        let back = wait("a new screen gets no window", 20) { side()?.connected == true }
+        picture(side()!); picture(one)
+        check(main { one.screens!.current } == first && Set([first, side()!.screenID!]) == ids(), "the first window keeps its screen")
+        pass(String(format: "a screen that is unplugged is noticed after %.1f s, a new one shown after %.1f s", gone, back))
+
+        // Its own screen is unplugged: it goes on with the one that is left.
+        let left = side()!.screenID!
+        unplug(first)
+        wait("the first window does not go on", 20) { main { one.screens?.current == left && one.sides.isEmpty } && one.connected }
+        picture(one)
+        pass("the first window goes on with the screen that is left")
+        main { one.disconnectToStandby() }
+        wait("still controlled") { !server.isBeingControlled }
+        withExtendedLifetime(displays) {}
+        return
+    }
     let source = testFolder.appendingPathComponent("源 files", isDirectory: true), note = source.appendingPathComponent("note.txt")
     let secret = "secret text \(UUID().uuidString)"
     try files.createDirectory(at: source, withIntermediateDirectories: true)
@@ -307,6 +416,16 @@ private func run() throws {
         let off = wait("full colours stay") { main { one.updateColors(); return !one.renderer.showsFullColor } }
         picture(one)
         pass(String(format: "full colours after %.1f s, and back after %.1f s", on, off))
+    }
+    if part == "1" {
+        wait("game mode is not offered") { main { one.hostModes == HostModes(canGame: true, isGame: false) } }
+        main { one.gameMode = true }
+        let on = wait("no game mode") { main { one.updateGame(); return one.hostModes?.isGame == true } }
+        picture(one)
+        main { one.gameMode = false }
+        let off = wait("game mode stays") { main { one.updateGame(); return one.hostModes?.isGame == false } }
+        picture(one)
+        pass(String(format: "game mode after %.1f s, and back after %.1f s", on, off))
     }
     if part == "sound" || part == "1" { // sound and files
     if ProcessInfo.processInfo.environment["LANMAC_TEST_TONE"] == "1" {
@@ -369,9 +488,32 @@ private func run() throws {
     }
 
     if part == "2" { // interruptions
+    wait("the privacy screen is not offered") { main { one.remotePrivacySupported } }
+    main { one.togglePrivacyShield() }
+    let up = wait("no privacy screen") { main { one.remotePrivacyActive } }
+    check(main { one.popoutController!.notes } == ["隐私屏已打开：对方屏幕上的内容已隐藏"], "told that it is on, \(main { one.popoutController!.notes })")
+    picture(one)
     proxy.cut()
     pass(String(format: "back %.1f s after the connection was cut", restored(one, 8)))
+    let again = wait("the privacy screen is gone after a lost connection") { main { one.remotePrivacyActive } }
     picture(one)
+    main { one.togglePrivacyShield() }
+    wait("the privacy screen stays") { main { !one.remotePrivacyActive } }
+    check(main { one.popoutController!.notes.last } == "隐私屏已关闭", "told that it is off")
+    check(main { NSApp.windows.filter { $0 is PrivacyShieldWindow }.isEmpty }, "no window left behind")
+    picture(one)
+    pass(String(format: "privacy screen after %.1f s, and by itself %.1f s after a lost connection", up, again))
+    main { one.togglePrivacyShield() }
+    wait("no privacy screen") { main { one.remotePrivacyActive } }
+    main { server.testEndPrivacy() }
+    check(main { one.remotePrivacyActive && server.testShows() }, "it stays until that Mac is locked")
+    let locked = wait("the viewer is not told that somebody has ended it") { main { !one.remotePrivacyActive } }
+    check(testLocks == 1 && testLocked, "locked first, \(testLocks)")
+    check(main { one.popoutController!.notes.last } == "对方在本机解除了隐私屏，那台电脑已锁屏" && main { !server.testShows() }, "told why, \(main { one.popoutController!.notes })")
+    testLocked = false
+    proxy.cut(); restored(one, 8); picture(one); usleep(600_000)
+    check(main { !one.remotePrivacyActive }, "it does not come back by itself then")
+    pass(String(format: "ended at the controlled Mac: locked first, and the viewer knows after %.1f s", locked))
     main { one.copies!.offer([note], purpose: .drop) } // refused on this lane
     main { one.drops!.offer([note], purpose: .drop) }
     wait("files after reconnecting") { files.fileExists(atPath: testFolder.appendingPathComponent("Downloads/note.txt").path) }

@@ -187,6 +187,7 @@ struct VideoFlowControl {
     private var history: [(sequence: UInt32, time: TimeInterval, bytes: Int, alone: Bool, tiny: Bool, telling: Bool)] = []
     private var smoothedMs: Double?
     private(set) var lastAckMs: Double?
+    private(set) var lastTrip: (ms: Double, bytes: Int)? // of what the last ACK was for
     // Relayed connections keep the short window. Their buffers are not ours.
     private let direct: Bool
     private var deliveries: [(time: TimeInterval, bytes: Int)] = []
@@ -269,12 +270,13 @@ struct VideoFlowControl {
         guard delta > 0, delta <= sent &- acked else { return false }
         feedback = true
         acked = seq
-        lastAckMs = nil
+        lastAckMs = nil; lastTrip = nil
         if let index = history.firstIndex(where: { $0.sequence == seq }) {
             let sample = max(0, (now - history[index].time) * 1000)
             lastAckMs = history[index].telling ? sample : nil
             smoothedMs = 0.8 * (smoothedMs ?? sample) + 0.2 * sample
             let bytes = history[...index].reduce(0) { $0 + $1.bytes }
+            lastTrip = (sample, bytes)
             measure(bytes, at: now)
             if !direct { measureThroughput(bytes, sent: history[0].time, alone: history[0].alone, sample, at: now) }
             history.removeFirst(index + 1)
@@ -399,6 +401,91 @@ struct SteadyQuality {
     func delay(at now: TimeInterval) -> TimeInterval? { isCoarse ? max(0, 0.3 - (now - changed)) : nil }
 }
 
+// In games nearly everything changes 60 times a second, and what counts is that it arrives at once. So there it is the
+// other way round: always 60 pictures a second, as clear as the link carries them.
+enum GameMode {
+    static let fps = 60
+    // At 6 Mbps a 1920 picture is clearer than a smaller one that is enlarged, so there is no need for less. More
+    // than 2560 takes the encoder too long. Through the internet that has to fit through as well.
+    static func tier(_ wanted: UInt8, fast: Bool, wan: Bool, throughput: Double?) -> UInt8 {
+        let large = wan ? throughput ?? 0 >= 25_000_000 : true
+        switch wanted {
+        case 0: return fast ? 5 : 1
+        case 5, 6: return large ? 5 : 1
+        default: return wanted
+        }
+    }
+    static func ceiling(tier: UInt8) -> Int32 { hostTierBitrate(tier: tier, isWan: false, fast: true) }
+    // Bits per second for the first second.
+    static func start(tier: UInt8, fast: Bool, wan: Bool, throughput: Double?) -> Double {
+        let top = Double(ceiling(tier: tier))
+        return fast ? top : wan ? min(top, max(2_500_000, (throughput ?? 0) * 0.7)) : min(top, 15_000_000)
+    }
+}
+
+// Finds out how much the link carries: more and more until pictures begin to wait on the way, then a step back.
+// They would arrive all the same, but later and later.
+struct GameRate {
+    static let least = 1_000_000.0
+    private(set) var value: Double // bits per second
+    let top: Double
+    private var arrivals: [(time: TimeInterval, extra: Double, bytes: Int)] = []
+    private var ways: [(time: TimeInterval, ms: Double)] = [] // the shortest trip in each second
+    private var held: TimeInterval = 0, looked: TimeInterval = 0
+    private var full: (rate: Double, time: TimeInterval)? // where it was too much last time
+
+    init(_ start: Double, top: Int32) { self.top = Double(top); value = min(Double(top), start) }
+
+    // A picture has been acknowledged. ms: there and back.
+    mutating func arrived(_ bytes: Int, ms: Double, at now: TimeInterval) {
+        let own = ms - Double(bytes * 8) / value * 1000 // Its own size is no waiting.
+        if let last = ways.last, now - last.time < 1 { ways[ways.count - 1].ms = min(last.ms, own) } else { ways.append((now, own)) }
+        ways.removeAll { now - $0.time > 20 }
+        arrivals.append((now, own - ways.reduce(own) { min($0, $1.ms) }, bytes))
+        arrivals.removeAll { now - $0.time > 0.5 }
+        guard now - looked >= 0.1, now >= held else { return }
+        looked = now
+        // The shortest of the last few. One pause on the way delays several, but not all of them.
+        let recent = arrivals.filter { now - $0.time <= 0.15 }.map(\.extra), carried = Double(arrivals.reduce(0) { $0 + $1.bytes } * 8) / 0.5
+        guard recent.count >= 3, let waiting = recent.min() else { return }
+        if waiting > 20 {
+            full = (min(value, carried), now)
+            value = max(Self.least, min(value, carried) * 0.8)
+            held = now + 0.3 + ms / 1000 // until that shows
+        } else if waiting < 10, carried > value * 0.7 { // Else it says nothing about more.
+            let near = full.map { now - $0.time < 15 && value > $0.rate * 0.85 } ?? false
+            value = min(top, value * (near ? 1.005 : 1.04))
+        }
+    }
+}
+
+// The encoder saves up what a still picture does not need and then spends it on one picture. After a menu the first
+// one of the game had 280 kB at 6 Mbps, which takes 0.4 s, and the next ones got nothing and were a blur. So the
+// first one after a rest is only as fine as fits through soon, and what follows gets finer step by step.
+// The same goes for a picture that stands still: it is sent again until it is fine.
+struct GamePace {
+    private static let finest = 24.0 // quantiser of the encoder, less is finer
+    private static let step = 0.5
+    private var least = finest, rest = Int.max, repeats = 0
+    private var last: TimeInterval = 0
+
+    // For the next picture. part: how much of it is different.
+    mutating func next(part: Double, isRepeat: Bool, rate: Double, pixels: Int, at now: TimeInterval) -> Int {
+        last = now
+        repeats = isRepeat ? repeats + 1 : 0
+        if part > 0.2 {
+            // A picture full of detail takes 290 kB at 1920x1080 and the finest, half of that for every 6 more.
+            // It may take as long as five pictures.
+            if rest >= 3 { least = max(least, min(44, Self.finest + 6 * log2(max(1, 290_000 * Double(pixels) / 2_073_600 / (rate / 8 * 5 / 60))))) }
+            rest = 0
+        } else if rest < .max { rest += 1 }
+        defer { least = max(Self.finest, least - Self.step) }
+        return Int(least.rounded())
+    }
+    // How long until the same picture is due once more, nil if it is as fine as it gets.
+    func delay(at now: TimeInterval) -> TimeInterval? { repeats < 30 ? max(0, 1 / Double(GameMode.fps) - (now - last)) : nil }
+}
+
 // Where that is not possible: what moves is sent coarse so that it arrives soon. Once it stands still the same picture goes out again,
 // each time a bit finer, until nothing is left to add. The encoder then stays that fine, so a letter that is
 // typed is sharp at once. Another page would take four times as long, though. A few repeats at a tiny bitrate
@@ -473,6 +560,78 @@ struct VideoMean {
 
 // Each time interval is measured on one computer's monotonic clock. The
 // receiving side must never subtract clocks belonging to different Macs.
+// What a host from 5.4 on offers beyond HostControlStatus, which has no room left. Older viewers ignore it.
+struct HostModes: Equatable {
+    var canGame = false, isGame = false
+    var payload: Data { Data([1, (canGame ? 1 : 0) | (isGame ? 2 : 0)]) }
+    init(canGame: Bool, isGame: Bool) { self.canGame = canGame; self.isGame = isGame }
+    init?(payload: Data) {
+        let bytes = Array(payload)
+        guard bytes.count >= 2, bytes[0] == 1 else { return nil }
+        self.init(canGame: bytes[1] & 1 != 0, isGame: bytes[1] & 2 != 0)
+    }
+}
+
+// The screens of a controlled Mac, for viewers that show each in a window of its own.
+struct RemoteScreen: Equatable {
+    var id: UInt32, x, y, width, height: Int
+}
+struct RemoteScreens: Equatable {
+    var current: UInt32 // the one that the main connection shows
+    var list: [RemoteScreen]
+
+    init(current: UInt32, list: [RemoteScreen]) { self.current = current; self.list = Array(list.prefix(8)) }
+    var payload: Data {
+        func word(_ value: Int) -> [UInt8] { let v = UInt16(bitPattern: Int16(clamping: value)); return [UInt8(v >> 8), UInt8(v & 255)] }
+        return Data([1] + screenBytes(current) + [UInt8(list.count)] + list.flatMap { screenBytes($0.id) + word($0.x) + word($0.y) + word($0.width) + word($0.height) })
+    }
+    init?(payload: Data) {
+        let b = Array(payload)
+        guard b.count >= 6, b[0] == 1, b[5] <= 8, b.count >= 6 + Int(b[5]) * 12 else { return nil }
+        func word(_ i: Int) -> Int { Int(Int16(bitPattern: UInt16(b[i]) << 8 | UInt16(b[i + 1]))) }
+        current = screenID(b[1...])
+        list = (0..<Int(b[5])).map { n in
+            let i = 6 + n * 12
+            return RemoteScreen(id: screenID(b[i...]), x: word(i + 4), y: word(i + 6), width: word(i + 8), height: word(i + 10))
+        }
+    }
+
+    // Those that belong in further windows. None if the main one shows something else, such as a virtual display.
+    func others(closed: Set<UInt32> = []) -> [RemoteScreen] {
+        list.contains { $0.id == current } ? list.filter { $0.id != current && !closed.contains($0.id) } : []
+    }
+    // As they stand there, from left to right.
+    var inOrder: [UInt32] { list.sorted { ($0.x, $0.y) < ($1.x, $1.y) }.map(\.id) }
+}
+func screenBytes(_ id: UInt32) -> [UInt8] { [24, 16, 8, 0].map { UInt8(id >> $0 & 255) } }
+func screenID<T: Collection>(_ bytes: T) -> UInt32 where T.Element == UInt8 { bytes.prefix(4).reduce(0) { $0 << 8 | UInt32($1) } }
+
+// Virtual displays and the ones that macOS makes up are not worth a window, nor is one that shows the same as another.
+func separateScreens(_ displays: [(display: DisplayCandidate, bounds: CGRect)], virtual: UInt32?) -> [RemoteScreen] {
+    guard virtual == nil else { return [] }
+    var seen: [CGRect] = []
+    return displays.compactMap { d, b in
+        guard !d.placeholder, !b.isEmpty, !b.isInfinite, !seen.contains(b) else { return nil }
+        seen.append(b)
+        return RemoteScreen(id: d.id, x: Int(b.minX), y: Int(b.minY), width: Int(b.width), height: Int(b.height))
+    }
+}
+
+// All screens of a Mac share the way to the viewer. When it gets narrow for the one that is being used, the others
+// send fewer pictures, each as clear as before.
+struct ScreenPriority {
+    static let slow = 0.1, memory = 1.0
+    private(set) var active: UInt32?
+    private var heldUp = -10.0
+    mutating func use(_ id: UInt32) { if active != id { active = id; heldUp = -10 } }
+    // A picture of this screen could not be sent before the next one came.
+    mutating func waited(_ id: UInt32, at now: TimeInterval) { if id == active { heldUp = now } }
+    // How long this screen should wait after it has last sent a picture.
+    func pause(_ id: UInt32, sent: TimeInterval, at now: TimeInterval) -> TimeInterval {
+        active == nil || id == active || now - heldUp > Self.memory ? 0 : max(0, sent + Self.slow - now)
+    }
+}
+
 struct HostVideoMetrics: Codable, Equatable {
     let captureMs: Double?
     let waitMs: Double?

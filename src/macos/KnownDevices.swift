@@ -57,7 +57,8 @@ struct KnownDevices: Equatable {
     mutating func remember(_ device: KnownDevice) {
         var device = device
         if device.id == nil { device.id = list.first { $0.key == device.key }?.id }
-        list.removeAll { $0.key == device.key || (device.id != nil && $0.id == device.id) }
+        // One in the mesh and one in the local network may be the same computer. It can be reached both ways.
+        list.removeAll { $0.key == device.key || (device.id != nil && $0.id == device.id && isMeshAddress($0.key) == isMeshAddress(device.key)) }
         list.insert(device, at: 0)
         list = Array(list.prefix(Self.limit))
     }
@@ -75,13 +76,33 @@ struct KnownDevices: Equatable {
         }
         return move(targets)
     }
-    // The mesh does so whenever computers come back in another order, but has no ID for them.
+    // Learns who is who in the mesh, and forgets what is left of a computer under an address that it had before.
+    // Returns what it has forgotten. Without an ID the name has to do.
+    mutating func tidyMesh(_ peers: [MeshPeer], busy: (String) -> Bool) -> [KnownDevice] {
+        for (i, device) in list.enumerated() where isMeshAddress(device.key) && device.id == nil {
+            guard let there = peers.first(where: { $0.ip == device.key }), let id = there.id, meshName(there.name) == meshName(device.name) else { continue }
+            list[i].id = id
+        }
+        let old = list.filter { device in
+            isMeshAddress(device.key) && !busy(device.key) && !peers.contains { $0.ip == device.key } && peers.contains { peer in
+                guard let id = peer.id, list.contains(where: { $0.key == peer.ip && $0.id == id }) else { return false }
+                return device.id == id || (device.id == nil && meshName(device.name) == meshName(peer.name))
+            }
+        }
+        list.removeAll(where: old.contains)
+        return old
+    }
+    // The mesh does so whenever a computer comes back. Before 5.4 there is no ID for them.
     mutating func followMesh(_ peers: [MeshPeer], busy: (String) -> Bool) -> [Move] {
         var targets: [String: (key: String, id: String?)] = [:]
         for device in list where isMeshAddress(device.key) && device.name != device.key && !busy(device.key) {
-            let same = peers.filter { meshName($0.name) == meshName(device.name) }
+            if let id = device.id, let there = peers.first(where: { $0.id == id }) {
+                if there.ip != device.key, !busy(there.ip) { targets[device.key] = (there.ip, id) }
+                continue
+            }
+            let same = peers.filter { meshName($0.name) == meshName(device.name) && ($0.id == nil || device.id == nil) }
             // Two may have the same name.
-            if same.count == 1, same[0].ip != device.key, !busy(same[0].ip), !list.contains(where: { $0.key == same[0].ip && meshName($0.name) == meshName(device.name) }) { targets[device.key] = (same[0].ip, nil) }
+            if same.count == 1, same[0].ip != device.key, !busy(same[0].ip), !list.contains(where: { $0.key == same[0].ip && meshName($0.name) == meshName(device.name) }) { targets[device.key] = (same[0].ip, same[0].id) }
         }
         return move(targets)
     }

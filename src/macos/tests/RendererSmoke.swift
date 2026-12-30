@@ -161,9 +161,9 @@ private final class Loopback {
         return audit
     }
 
-    private func play(_ packets: [Data], hevc: Bool = false, in panel: NSPanel, red: Bool) async throws {
+    private func play(_ packets: [Data], hevc: Bool = false, full: Bool? = nil, in panel: NSPanel, red: Bool) async throws {
         let audit = blockWhileDecoding(packets, hevc: hevc)
-        guard video.renderer.showsFullColor == hevc else { fail("wrong label") }
+        guard video.renderer.showsFullColor == full ?? hevc else { fail("wrong label") }
         // Allow the main queue to drain, then sample only our own video.
         try await Task.sleep(nanoseconds: 210_000_000)
         let metric = try await readCenter(panel) ?? 0
@@ -202,6 +202,12 @@ private final class Loopback {
         guard requests == 1, audit.indices == [0,1,2], video.renderer.takePerformance().skipped == 3
             else { fail("recovery requests or ACKs") }
         try await play([preview[0]], in: small, red: true)
+        // So it does for a game, which has the usual colours.
+        let game = packets(width: 1920, count: 12, game: true)
+        try await play(Array(game.prefix(11)), hevc: true, full: false, in: small, red: true)
+        try await play([game[11]], hevc: true, full: false, in: small, red: false)
+        try await play([preview[0]], in: small, red: true)
+        print("PASS game mode and back")
         guard MacHostH264Encoder.offersFullColor else { print("SKIP this Mac has no full colours"); return }
         // The host goes over to full colours and back while the window is open.
         let colors = packets(width: 1920, count: 12, full: true)
@@ -222,16 +228,16 @@ private final class Audit: @unchecked Sendable {
     var indices: [Int] { lock.lock(); defer { lock.unlock() }; return values }
 }
 
-private func packets(width: Int, count: Int, full: Bool = false) -> [Data] {
+private func packets(width: Int, count: Int, full: Bool = false, game: Bool = false) -> [Data] {
     let height = width * 9 / 16
     let lock = NSLock()
     var encoded = [Data]()
-    let encoder = MacHostH264Encoder(width: Int32(width), height: Int32(height), fps: 60, bitrate: 9_000_000, quality: full ? 0.6 : nil, fullColor: full) { data, _ in
+    let encoder = MacHostH264Encoder(width: Int32(width), height: Int32(height), fps: 60, bitrate: 9_000_000, quality: full ? 0.6 : nil, fullColor: full, game: game, hevc: game) { data, _ in
         lock.lock()
         encoded.append(data)
         lock.unlock()
     }
-    guard encoder.isReady else { fail("encoder unavailable") }
+    guard encoder.isReady, encoder.isHEVC == full || game else { fail("encoder unavailable") }
     for index in 0..<count {
         encoder.encode(pattern(width, height, red: index % 2 == 0, full: full), pts: CMTime(value: Int64(index), timescale: 60))
     }

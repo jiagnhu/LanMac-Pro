@@ -1,6 +1,7 @@
 import AppKit
 
 var checks = 0
+let verbose = CommandLine.arguments.contains("--verbose")
 func check(_ pass: Bool, _ name: String) {
     guard pass else { fatalError("FAIL \(name)") }
     checks += 1
@@ -77,6 +78,31 @@ check(stale.poll(6) == .frozen, "trusted input on stale frame")
 check(nextDisplayIndex([8, 9], oldID: 8, oldVirtual: nil, virtual: 9, requested: nil) == 1, "switch off placeholder")
 check(nextDisplayIndex([9, 1], oldID: 1, oldVirtual: 9, virtual: 9, requested: nil) == 1, "preserve explicitly selected physical screen")
 check(nextDisplayIndex([9, 1], oldID: 9, oldVirtual: 9, virtual: 9, requested: 3) == 1, "manual display cycling")
+do { // a window for each screen
+    let left = RemoteScreen(id: 0xFEDC_BA98, x: -1920, y: 40, width: 1920, height: 1080), middle = RemoteScreen(id: 7, x: 0, y: 0, width: 1512, height: 982), right = RemoteScreen(id: 9, x: 1512, y: -200, width: 2560, height: 1440)
+    let all = RemoteScreens(current: 7, list: [middle, right, left])
+    check(RemoteScreens(payload: all.payload) == all, "screens arrive as they are, also with negative places")
+    check(RemoteScreens(payload: all.payload.dropLast()) == nil && RemoteScreens(payload: Data([1, 0, 0, 0, 7, 200])) == nil && RemoteScreens(payload: Data()) == nil, "damaged lists")
+    check(RemoteScreens(payload: Data([9]) + all.payload)  == nil && RemoteScreens(payload: (Data([9]) + all.payload).dropFirst()) == all, "a part of other data")
+    check(all.others().map(\.id) == [9, left.id] && all.others(closed: [9]).map(\.id) == [left.id], "the others get windows, unless they were closed")
+    check(all.inOrder == [left.id, 7, 9], "from left to right")
+    check(RemoteScreens(current: 5, list: all.list).others().isEmpty && RemoteScreens(current: 7, list: [middle]).others().isEmpty, "none for a virtual display or a single screen")
+    let real = DisplayCandidate(id: 7, vendor: 1, model: 1, builtIn: true), second = DisplayCandidate(id: 9, vendor: 2, model: 2, builtIn: false), made = DisplayCandidate(id: 3, vendor: 0, model: 0, builtIn: false)
+    let here = CGRect(x: 0, y: 0, width: 1512, height: 982), there = CGRect(x: 1512, y: -200, width: 2560, height: 1440)
+    check(separateScreens([(real, here), (second, there), (made, CGRect(x: 9000, y: 0, width: 100, height: 100))], virtual: nil) == [middle, right], "real screens only")
+    check(separateScreens([(real, here), (second, here)], virtual: nil) == [middle], "not the same picture twice")
+    check(separateScreens([(real, here), (second, there)], virtual: 3).isEmpty, "not beside a virtual display")
+
+    var turn = ScreenPriority()
+    check(turn.pause(9, sent: 10, at: 10) == 0, "nobody waits at first")
+    turn.use(7); turn.waited(9, at: 10)
+    check(turn.pause(9, sent: 10, at: 10) == 0, "a screen in the background slows nobody down")
+    turn.waited(7, at: 10)
+    check(turn.pause(7, sent: 10, at: 10) == 0 && abs(turn.pause(9, sent: 10, at: 10.04) - 0.06) < 1e-9 && turn.pause(9, sent: 9, at: 10.04) == 0, "the screen in use goes first, the other still sends ten pictures a second")
+    check(turn.pause(9, sent: 11.2, at: 11.2) == 0, "over as soon as there is room")
+    turn.waited(7, at: 12); turn.use(9)
+    check(turn.pause(7, sent: 12, at: 12) == 0, "the turn changes with the mouse")
+}
 check(nextDisplayIndex([9], oldID: 1, oldVirtual: nil, virtual: 9, requested: nil) == 0, "monitor unplugged")
 
 let status = HostControlStatus(canPost: true, accessibility: true, virtual: true, main: false, clicks: 300)
@@ -318,6 +344,58 @@ for bytes in [3_500, 6_000, 18_000] {
     let found = (relay(kbps: 150, bytes: bytes, bunch: 0.3).flow.throughput ?? 0) / 150_000
     check(found > 0.5 && found < 1.35, "throughput of a link with bunches, \(found) of the real one with \(bytes) bytes")
 }
+// A game: 60 pictures a second through an own relay. What the link carries can change, and it may pause.
+func game(_ mbps: @escaping (Double) -> Double, way: Double = 0.023, jitter: Double = 0.004, pause: Double = 0, start: Double = 2_500_000, seconds: Int = 40)
+    -> (rate: (Double, Double) -> Double, late: (Double, Double) -> Double, fps: (Double, Double) -> Double) {
+    var f = VideoFlowControl(), control = GameRate(start, top: 30_000_000), due: [(Double, UInt32)] = [], seq: UInt32 = 0, free = 0.0, last = 0.0
+    var log: [(at: Double, rate: Double, trip: Double)] = [], random = UInt32(7), frame = 0.0, waiting = false
+    f.enableFeedback()
+    for tick in 0..<(seconds * 1000) {
+        let now = Double(tick) / 1000
+        while let first = due.first, first.0 <= now {
+            f.acknowledge(first.1, at: now); due.removeFirst()
+            if let trip = f.lastTrip { control.arrived(trip.bytes, ms: trip.ms, at: now); log.append((now, control.value, trip.ms / 1000)) }
+        }
+        if now >= frame { frame += 1.0 / 60; waiting = true }
+        if waiting, f.canEncode(encoding: 0, sending: 0, now: now) {
+            waiting = false
+            random = random &* 1664525 &+ 1013904223
+            let r = Double(random >> 16) / 65536, bytes = Int(control.value / 8 / 60 * (0.7 + 0.6 * r))
+            f.queued(at: now, bytes: bytes); seq &+= 1
+            free = max(free, now) + Double(bytes * 8) / (mbps(now) * 1e6)
+            if pause > 0, now.truncatingRemainder(dividingBy: 3) < 1.0 / 60 { free += pause } // something got lost
+            last = max(last, free + way + jitter * r); due.append((last, seq))
+        }
+    }
+    func some(_ a: Double, _ b: Double) -> [(at: Double, rate: Double, trip: Double)] { log.filter { $0.at >= a && $0.at < b } }
+    return ({ a, b in some(a, b).reduce(0) { $0 + $1.rate } / Double(max(1, some(a, b).count)) / 1e6 },
+            { a, b in let t = some(a, b).map(\.trip).sorted(); return t.isEmpty ? 9 : t[t.count * 95 / 100] }, { a, b in Double(some(a, b).count) / (b - a) })
+}
+for mbps in [3.0, 7.4, 12, 25] {
+    let run = game { _ in mbps }
+    let line = String(format: "%.1f Mbps: %.1f used, 95%% within %.0f ms, %.0f pictures/s, after 3 s %.1f", mbps, run.rate(10, 40), run.late(10, 40) * 1000, run.fps(10, 40), run.rate(3, 4))
+    if verbose { print(line) }
+    check(run.rate(10, 40) > mbps * 0.7 && run.rate(10, 40) < mbps && run.late(10, 40) < 0.09 && run.fps(10, 40) > 57, "a game uses the link and stays quick, \(line)")
+}
+let wideGame = game({ _ in 100 }), localGame = game({ _ in 200 }, way: 0.003, jitter: 0.002, start: 15_000_000)
+check(wideGame.rate(12, 40) > 28 && localGame.rate(6, 40) > 28 && localGame.late(6, 40) < 0.03, "as clear as it gets, \(wideGame.rate(12, 40)) \(localGame.rate(6, 40))")
+let drop = game { $0 < 15 ? 20 : $0 < 25 ? 5 : 20 }, paused = game({ _ in 7.4 }, pause: 0.2)
+if verbose { print(String(format: "drop: %.1f, then %.1f with %.0f ms, back %.1f; pauses: %.1f, %.0f pictures/s", drop.rate(10, 15), drop.rate(17, 25), drop.late(17, 25) * 1000, drop.rate(35, 40), paused.rate(10, 40), paused.fps(10, 40))) }
+check(drop.rate(17, 25) > 3 && drop.rate(17, 25) < 5 && drop.late(17, 25) < 0.12 && drop.rate(35, 40) > 9, "follows a link that changes")
+check(paused.rate(10, 40) > 4 && paused.fps(10, 40) > 50, "a short pause does not make it a blur, \(paused.rate(10, 40)) Mbps, \(paused.fps(10, 40)) pictures/s")
+
+check(HostModes(payload: HostModes(canGame: true, isGame: false).payload) == HostModes(canGame: true, isGame: false) && HostModes(payload: Data([1, 3, 9])) == HostModes(canGame: true, isGame: true)
+      && HostModes(payload: Data([2, 1])) == nil && HostModes(payload: Data()) == nil, "what a host offers")
+var pace = GamePace(), when = 0.0
+func paced(_ part: Double, _ again: Bool = false, _ mbps: Double = 6) -> Int { when += 1.0 / 60; return pace.next(part: part, isRepeat: again, rate: mbps * 1e6, pixels: 1920 * 1080, at: when) }
+check(paced(1) == 37 && (0..<60).map { _ in paced(1) }.last == 24, "the first picture is a small one, and motion is not held back for long")
+check((0..<30).allSatisfy { _ in pace.delay(at: when) != nil && paced(0, true) == 24 } && pace.delay(at: when) == nil, "stands still: finer for half a second, then nothing more")
+check(paced(1) == 37 && paced(0.05) == 37 && paced(1) == 36 && paced(1, false, 100) == 36, "after a rest a small one again")
+pace = GamePace(); check(paced(1, false, 100) == 24, "not where there is room")
+check(GameMode.tier(0, fast: false, wan: true, throughput: nil) == 1 && GameMode.tier(6, fast: false, wan: true, throughput: 7e6) == 1 && GameMode.tier(6, fast: false, wan: true, throughput: 4e7) == 5
+      && GameMode.tier(6, fast: false, wan: false, throughput: nil) == 5 && GameMode.tier(0, fast: true, wan: false, throughput: nil) == 5 && GameMode.tier(2, fast: false, wan: true, throughput: 4e7) == 2, "size of the game")
+check(GameMode.start(tier: 1, fast: false, wan: true, throughput: nil) == 2.5e6 && GameMode.start(tier: 1, fast: false, wan: true, throughput: 1e7) == 7e6 && GameMode.start(tier: 1, fast: true, wan: false, throughput: nil) == 3e7, "where it begins")
+
 // Steady motion, such as a video. The bitrate follows the same rules as in the host.
 func motion(kbps: Double, fps: Double) -> (kbps: Int, worst: Double) {
     var f = VideoFlowControl(), control = VideoRateController(), rate: Int32 = 2_000_000, due: [(Double, UInt32)] = [], seq: UInt32 = 0
@@ -459,6 +537,33 @@ check(MeshPeer.parse(Data("error".utf8)) == nil, "tunnel not running")
 let undecided = MeshPeer.parse(Data(table.replacingOccurrences(of: "10.126.126.3", with: "10.126.126.1").utf8)), twice = MeshPeer.parse(Data(table.replacingOccurrences(of: "10.126.126.3", with: "10.126.126.2").utf8))
 check(undecided?.peers.map(\.ip) == ["10.126.126.2"] && twice?.local == "10.126.126.1" && twice?.peers.isEmpty == true, "an address that two have is nobody's yet")
 check(isMeshAddress("10.126.126.2") && !isMeshAddress("192.168.1.20"), "LAN addresses are not on the mesh")
+
+// Every computer once, although the mesh still lists it from before its last start
+let meID = "0D9B7B5E-3C1A-4F6D-9A51-0123456789AB", airID = "7A2C4E66-1B2D-4C3E-8F00-ABCDEF012345"
+check(meshInstance(of: meID) == "0d9b7b5e-3c1a-8f6d-9a51-0123456789ab" && meshInstance(of: airID).flatMap(meshHostID) == airID, "there and back")
+check(meshHostID(of: airID) == nil && meshHostID(of: "") == nil && meshInstance(of: "x\"y") == nil, "a number that somebody made up says nothing")
+check(meshConfig(hostname: "a", network: "n", secret: "s", relayOnly: false, instance: "i").hasPrefix("hostname = \"a\"\ninstance_id = \"i\"\ndhcp = true\n") && !meshConfig(hostname: "a", network: "n", secret: "s", relayOnly: false).contains("instance_id"), "the tunnel tells it")
+typealias Row = (number: Int, ip: Int, name: String, id: String?, asked: Int)
+func rows(_ list: [Row], _ mine: Int = 1) -> (Data, Data) {
+    let plain = [["id": "1", "ipv4": "10.126.126.\(mine)/24", "hostname": "mini", "cost": "Local", "lat_ms": "-"], ["id": "2", "ipv4": "", "hostname": "PublicServer", "cost": "p2p", "lat_ms": "9"]]
+        + list.map { ["id": "\($0.number)", "ipv4": "10.126.126.\($0.ip)/24", "hostname": $0.name, "cost": "relay(2)", "lat_ms": "501"] }
+    let more = list.map { ["route": ["peer_id": $0.number, "inst_id": $0.id.flatMap(meshInstance) ?? "9c0f1a2b-1111-4222-8333-444455556666", "stun_info": ["last_update_time": $0.asked]] as [String: Any]] }
+    return (try! JSONSerialization.data(withJSONObject: plain), try! JSONSerialization.data(withJSONObject: more))
+}
+var directory = MeshDirectory(), asks = 0
+func seen(_ list: [Row], _ mine: Int = 1) -> [String]? {
+    let (table, details) = rows(list, mine)
+    return directory.read(table, me: meID) { asks += 1; return details }?.peers.map { "\($0.ip.split(separator: ".").last!) \($0.id == airID ? "air" : $0.id == nil ? "?" : "other")" }.sorted()
+}
+let airThen: Row = (30, 2, "Air", airID, 100), airNow: Row = (31, 3, "Air", airID, 0), meThen: Row = (40, 5, "mini", meID, 90)
+check(seen([airThen]) == ["2 air"] && seen([airThen]) == ["2 air"] && asks == 1, "asked once for each")
+check(seen([airThen, airNow]) == ["3 air"] && seen([airNow, airThen]) == ["3 air"], "the new one counts as soon as it is there")
+check(seen([airNow]) == ["3 air"] && seen([airNow, airThen]) == ["3 air"] && asks == 2, "the old one does not come back")
+directory = MeshDirectory()
+check(seen([meThen, airThen, (31, 3, "Air", airID, 200)]) == ["3 air"], "after both have started again: neither this Mac nor the other one twice")
+check(seen([(32, 1, "mini", meID, 0), (31, 3, "Air", airID, 200)]) == ["3 air"] && seen([(33, 3, "Air", airID, 0), (31, 3, "Air", airID, 200)]) == ["3 air"], "also at the same address")
+check(seen([(50, 6, "PC", nil, 1), (51, 7, "PC", nil, 2)]) == ["6 ?", "7 ?"], "older versions are left alone")
+check(directory.read(rows([airThen]).0, me: meID) { nil }?.peers.map(\.id) == [airID], "without details")
 for relay in [true, false] {
     check(meshConfig(hostname: "a", network: "n", secret: "s", relayOnly: relay).contains("\ndisable_p2p = \(relay)\n"), "relay flag")
     for way in ["tcp", "udp"] { check(meshConfig(hostname: "a", network: "n", secret: "s", relayOnly: relay).components(separatedBy: "\n[[peer]]\nuri = \"\(way)://").count == 5, "every server by \(way)") }
@@ -641,7 +746,25 @@ check(known.followMesh(swapped, busy: { _ in false }).count == 2 && known.list =
 check(known.followMesh(swapped, busy: { _ in false }).isEmpty && known.followMesh([], busy: { _ in false }).isEmpty && known.list.count == 3, "and stay there")
 known.remember(device("10.126.126.7", "a2", "My Air"))
 check(known.followMesh([peer("10.126.126.3", "My-Air")], busy: { _ in false }).isEmpty && known.followMesh([peer("10.126.126.8", "My-Air"), peer("10.126.126.9", "My-Air")], busy: { _ in false }).isEmpty && known.list.count == 4, "two of the same name are not mixed up")
-for i in 0..<40 { known.remember(device("192.168.2.\(i)", nil, "x")) }
+func member(_ ip: String, _ name: String, _ id: String) -> MeshPeer { MeshPeer(ip: ip, name: name, relayed: true, latencyMs: nil, id: id) }
+known = KnownDevices(); known.remember(device("10.126.126.2", nil, "MacBook Pro")); known.remember(device("10.126.126.3", nil, "MacBook Pro"))
+let book = [member("10.126.126.3", "MacBook-Pro", "b1")]
+check(known.tidyMesh(book, busy: { $0 == "10.126.126.2" }).isEmpty && known.list[0].id == "b1", "learns who it is, and leaves one alone that is in use")
+check(known.tidyMesh(book, busy: { $0 == "10.126.126.3" }) == [device("10.126.126.2", nil, "MacBook Pro")] && known.list == [device("10.126.126.3", "b1", "MacBook Pro")], "what is left of it from before is forgotten")
+let later = [member("10.126.126.6", "New-Name", "b1"), member("10.126.126.3", "MacBook-Pro", "c1")]
+check(known.tidyMesh(later, busy: { _ in false }).isEmpty && known.followMesh(later, busy: { _ in false }).map(\.to) == [device("10.126.126.6", "b1", "MacBook Pro")], "found again by its ID, although another one has its name and address now")
+known.remember(device("10.126.126.3", "c1", "MacBook Pro"))
+check(known.tidyMesh([later[1]], busy: { _ in false }).isEmpty && known.followMesh([later[1]], busy: { _ in false }).isEmpty && known.list.count == 2, "one that is off is kept, also with the same name")
+do { // The first time after 5.3: remembered twice, and the mesh lists it as it was as well
+    var known = KnownDevices(); known.remember(device("10.126.126.2", nil, "MacBook Pro")); known.remember(device("10.126.126.3", nil, "MacBook Pro"))
+    let now = member("10.126.126.5", "MacBook-Pro", "b1"), then = MeshPeer(ip: "10.126.126.3", name: "MacBook-Pro", relayed: true, latencyMs: nil)
+    check(known.tidyMesh([then, now], busy: { _ in false }).isEmpty && known.followMesh([then, now], busy: { _ in false }).isEmpty, "not clear yet which one it is")
+    check(known.tidyMesh([now], busy: { _ in false }).isEmpty && known.followMesh([now], busy: { _ in false }).map(\.to) == [device("10.126.126.5", "b1", "MacBook Pro")], "followed")
+    check(known.tidyMesh([now], busy: { _ in false }).map(\.key) == ["10.126.126.2"] && known.list == [device("10.126.126.5", "b1", "MacBook Pro")], "and only once from then on")
+}
+known.remember(device("192.168.1.5", "b1", "MacBook Pro"))
+check(known.list.count == 3, "in the local network and in the mesh")
+known = KnownDevices(); for i in 0..<40 { known.remember(device("192.168.2.\(i)", nil, "x")) }
 check(known.list.count == KnownDevices.limit && known.list[0].key == "192.168.2.39", "not without end")
 known.forget("192.168.2.39")
 check(known.list[0].key == "192.168.2.38", "forgotten")

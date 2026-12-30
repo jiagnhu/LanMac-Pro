@@ -33,6 +33,8 @@ let PKT_STREAM_INFO: UInt8  = 0x12
 let PKT_CONTROL_STATUS: UInt8 = 0x13
 let PKT_VIDEO_METRICS: UInt8 = 0x14
 let PKT_PRIVACY_STATE: UInt8 = 0x15
+let PKT_HOST_MODES: UInt8   = 0x16 // HostModes
+let PKT_SCREENS: UInt8      = 0x17 // RemoteScreens
 let PKT_MOUSE_MOVE: UInt8   = 0x20
 let PKT_MOUSE_BTN: UInt8    = 0x21
 let PKT_MOUSE_WHEEL: UInt8  = 0x22
@@ -43,7 +45,7 @@ let PKT_GESTURE: UInt8      = 0x26 // a TrackpadGesture, only to hosts that offe
 let PKT_CONTROL_CHAIN: UInt8 = 0x27 // from the viewer, see ControlChain
 let PKT_GAME_MOUSE: UInt8   = 0x28 // a GameMouse, only to hosts that offer it
 let PKT_CLIP_TEXT: UInt8    = 0x30
-let PKT_BYE: UInt8          = 0x42 // The host ends the connection: 1 for good, 2 it will be back.
+let PKT_BYE: UInt8          = 0x42 // The host ends the connection: 1 for good, 2 it will be back, 3 no recording, 4 this screen is gone.
 let PKT_PING: UInt8         = 0x40
 let PKT_PONG: UInt8         = 0x41
 let LANMAC_INJECTED_TAG: Int64 = 0x4C414E4D // "LANM" tag to prevent synthetic CGEvent echo loops
@@ -585,15 +587,18 @@ private struct HostDisplays {
         return HostDisplays(mode: mode, list: list, owner: owner)
     }
 
+    // Which of them a viewer may show in windows of their own
+    var separate: [RemoteScreen] { separateScreens(list.map { (Self.candidate($0), CGDisplayBounds($0.displayID)) }, virtual: owner?.displayID) }
+
     // Called from the background accept loop. The controller allows 5s for HELLO.
-    static func prepare() throws -> HostDisplays {
+    static func prepare(_ mode: DisplayMode = .current) throws -> HostDisplays {
         let start = ProcessInfo.processInfo.systemUptime
         DisplayPower.wake(waiting: 1.5)
         let ready = DispatchSemaphore(value: 0)
         var result: Result<HostDisplays, Error>?
         let task = Task {
             defer { ready.signal() }
-            do { result = .success(try await resolve(mode: .current)) }
+            do { result = .success(try await resolve(mode: mode)) }
             catch { result = .failure(error) }
         }
         guard ready.wait(timeout: .now() + 4 - (ProcessInfo.processInfo.systemUptime - start)) == .success, let value = result else {
@@ -642,25 +647,34 @@ final class MacHostH264Encoder {
     private let transfer = kCVImageBufferTransferFunction_sRGB
     private let matrix = kCVImageBufferYCbCrMatrix_ITU_R_709_2
     let isFullColor: Bool
+    private(set) var isHEVC: Bool
+    private var finest = 0
 
     // quality: every picture is equally clear, however large it gets, see SteadyQuality. The bitrate then counts for nothing.
     // fullColor: HEVC with colours as fine as the brightness, see offersFullColor. Everything else is H.264, which every viewer knows.
-    init(width: Int32, height: Int32, fps: Int32, bitrate: Int32, quality: Double? = nil, lowLatency: Bool = false, wideColor: Bool = false, fullColor: Bool = false, onAnnexB: @escaping (Data, Bool) -> Void = { _, _ in }) {
-        self.onAnnexB = onAnnexB; self.bitrate = bitrate; self.quality = quality; isFullColor = fullColor
+    // game: see GameMode. hevc: for a game, if the viewer knows it and this Mac has it. It is clearer at a few Mbps.
+    init(width: Int32, height: Int32, fps: Int32, bitrate: Int32, quality: Double? = nil, lowLatency: Bool = false, wideColor: Bool = false, fullColor: Bool = false, game: Bool = false, hevc: Bool = false, onAnnexB: @escaping (Data, Bool) -> Void = { _, _ in }) {
+        self.onAnnexB = onAnnexB; self.bitrate = bitrate; self.quality = quality; isFullColor = fullColor; isHEVC = fullColor || hevc
+        let lowLatency = lowLatency || game
         primaries = wideColor ? kCVImageBufferColorPrimaries_P3_D65 : kCVImageBufferColorPrimaries_ITU_R_709_2
         var sess: VTCompressionSession?
         var spec: [CFString: Any] = [kVTVideoEncoderSpecification_EnableHardwareAcceleratedVideoEncoder: true]
         // Avoids slow outliers, but drops frames when the bitrate is short.
         if lowLatency { spec[kVTVideoEncoderSpecification_EnableLowLatencyRateControl] = true }
-        if fullColor { spec[kVTVideoEncoderSpecification_RequireHardwareAcceleratedVideoEncoder] = true }
+        if fullColor || hevc { spec[kVTVideoEncoderSpecification_RequireHardwareAcceleratedVideoEncoder] = true }
         func create() -> OSStatus {
             VTCompressionSessionCreate(
-                allocator: kCFAllocatorDefault, width: width, height: height, codecType: fullColor ? kCMVideoCodecType_HEVC : kCMVideoCodecType_H264,
+                allocator: kCFAllocatorDefault, width: width, height: height, codecType: isHEVC ? kCMVideoCodecType_HEVC : kCMVideoCodecType_H264,
                 encoderSpecification: spec as CFDictionary, imageBufferAttributes: nil, compressedDataAllocator: nil,
                 outputCallback: nil, refcon: nil, compressionSessionOut: &sess
             )
         }
         var st = create()
+        if st != noErr && hevc {
+            isHEVC = false
+            spec[kVTVideoEncoderSpecification_RequireHardwareAcceleratedVideoEncoder] = nil
+            st = create()
+        }
         if st != noErr && lowLatency {
             // Not every Mac has an encoder for this mode.
             spec[kVTVideoEncoderSpecification_EnableLowLatencyRateControl] = nil
@@ -674,7 +688,7 @@ final class MacHostH264Encoder {
         VTSessionSetProperty(s, key: kVTCompressionPropertyKey_YCbCrMatrix, value: matrix)
         VTSessionSetProperty(s, key: kVTCompressionPropertyKey_MaxFrameDelayCount, value: NSNumber(value: 1))
         // There is no constant for this one, but encoders list it.
-        let profile = fullColor ? "HEVC_Main444_AutoLevel" as CFString : kVTProfileLevel_H264_High_AutoLevel
+        let profile = fullColor ? "HEVC_Main444_AutoLevel" as CFString : isHEVC ? kVTProfileLevel_HEVC_Main_AutoLevel : kVTProfileLevel_H264_High_AutoLevel
         guard VTSessionSetProperty(s, key: kVTCompressionPropertyKey_ProfileLevel, value: profile) == noErr || !fullColor else { VTCompressionSessionInvalidate(s); return }
         if let quality = quality {
             // Either limit on the bitrate would override it.
@@ -689,7 +703,7 @@ final class MacHostH264Encoder {
         VTSessionSetProperty(s, key: kVTCompressionPropertyKey_ExpectedFrameRate, value: NSNumber(value: fps))
         // Nothing gets lost on the way, and viewers ask for a whole picture when they need one. One that is
         // as fine as a picture that stands still, see StillPicture, would hold up everything else.
-        let kfSec = lowLatency ? 5 : 300
+        let kfSec = lowLatency && !game ? 5 : 300
         VTSessionSetProperty(s, key: kVTCompressionPropertyKey_MaxKeyFrameInterval, value: NSNumber(value: fps * Int32(kfSec)))
         VTSessionSetProperty(s, key: kVTCompressionPropertyKey_MaxKeyFrameIntervalDuration, value: NSNumber(value: Double(kfSec)))
         VTCompressionSessionPrepareToEncodeFrames(s)
@@ -725,6 +739,12 @@ final class MacHostH264Encoder {
         guard let s = session, quality != nil, value != quality else { return }
         quality = value
         VTSessionSetProperty(s, key: kVTCompressionPropertyKey_Quality, value: NSNumber(value: value))
+    }
+    // See GamePace. Encoders without it do as they like.
+    func updateFinest(_ quantiser: Int) {
+        guard let s = session, quantiser != finest else { return }
+        finest = quantiser
+        VTSessionSetProperty(s, key: "MinAllowedFrameQP" as CFString, value: NSNumber(value: quantiser)) // The constant needs macOS 13.
     }
     func updateBitrate(_ bps: Int32) {
         guard let s = session, quality == nil, bps != bitrate else { return }
@@ -787,9 +807,9 @@ final class MacHostH264Encoder {
         let sc: [UInt8] = [0, 0, 0, 1]
         var annexB = Data()
         if isKey, let fmt = CMSampleBufferGetFormatDescription(sb) {
-            for idx in 0..<(isFullColor ? 3 : 2) {
+            for idx in 0..<(isHEVC ? 3 : 2) {
                 var ptr: UnsafePointer<UInt8>?; var size = 0
-                let found = isFullColor
+                let found = isHEVC
                     ? CMVideoFormatDescriptionGetHEVCParameterSetAtIndex(fmt, parameterSetIndex: idx, parameterSetPointerOut: &ptr, parameterSetSizeOut: &size, parameterSetCountOut: nil, nalUnitHeaderLengthOut: nil)
                     : CMVideoFormatDescriptionGetH264ParameterSetAtIndex(fmt, parameterSetIndex: idx, parameterSetPointerOut: &ptr, parameterSetSizeOut: &size, parameterSetCountOut: nil, nalUnitHeaderLengthOut: nil)
                 if found == noErr, let p = ptr, size > 0 {
@@ -874,48 +894,140 @@ private final class HostVideoProbe {
 }
 
 // MARK: - macOS Privacy Shield (ScreenCaptureKit-Excluded Curtain + Physical Input Guard)
-private final class PrivacyShieldWindow: NSWindow {
+// A panel that does not activate: of an app in the Dock only those also lie over other apps that are full screen.
+private final class PrivacyShieldWindow: NSPanel {
     override var canBecomeKey: Bool { false }
     override var canBecomeMain: Bool { false }
 }
 
-private final class PrivacyShieldView: NSView {
-    override func draw(_ dirtyRect: NSRect) {
-        NSColor(srgbRed: 0.027, green: 0.043, blue: 0.071, alpha: 1.0).setFill()
-        dirtyRect.fill()
+// How the privacy screen of this Mac looks and how it is ended. Belongs to the Mac that is controlled.
+struct PrivacyStyle: Codable, Equatable {
+    static let key = "privacyScreen", maxTitle = 24, maxText = 72
+    static let changed = Notification.Name("LanMacPrivacyStyleChanged")
+    static var folder: URL? // for the picture, set by the app
+    static var pictureFile: URL? { folder?.appendingPathComponent("privacy-background.jpg") }
+    static let modifiers: [(flag: CGEventFlags, sign: String, name: String)] = [(.maskControl, "⌃", "control"), (.maskAlternate, "⌥", "option"), (.maskShift, "⇧", "shift"), (.maskCommand, "⌘", "command")]
 
-        let cardW: CGFloat = 540, cardH: CGFloat = 220
-        let cardR = NSRect(x: (bounds.width - cardW) / 2, y: (bounds.height - cardH) / 2, width: cardW, height: cardH)
-        let path = NSBezierPath(roundedRect: cardR, xRadius: 18, yRadius: 18)
+    var title = "🛡 隐私屏已开启", text = "这台电脑正在被远程控制，屏幕内容已隐藏"
+    var color: UInt32 = 0x070B12, usesPicture = false
+    var keyCode: UInt16 = 0x35, keyName = "esc", flags = CGEventFlags([.maskControl, .maskAlternate]).rawValue
+    var locks = true
+
+    static func load(from store: UserDefaults = .standard) -> PrivacyStyle {
+        guard let data = store.data(forKey: key), let style = try? JSONDecoder().decode(PrivacyStyle.self, from: data),
+              problem(flags: CGEventFlags(rawValue: style.flags)) == nil, !style.keyName.isEmpty else { return PrivacyStyle() }
+        return style
+    }
+    func save(to store: UserDefaults = .standard) {
+        if self == PrivacyStyle() { store.removeObject(forKey: Self.key) } else { store.set(try? JSONEncoder().encode(self), forKey: Self.key) }
+        NotificationCenter.default.post(name: Self.changed, object: nil)
+    }
+
+    var background: NSColor { NSColor(srgbRed: CGFloat(color >> 16 & 255) / 255, green: CGFloat(color >> 8 & 255) / 255, blue: CGFloat(color & 255) / 255, alpha: 1) }
+    var picture: NSImage? { usesPicture ? Self.pictureFile.flatMap { NSImage(contentsOf: $0) } : nil }
+    var keys: [String] { Self.modifiers.filter { flags & $0.flag.rawValue != 0 }.map { "\($0.sign) \($0.name)" } + [keyName] }
+    var shortKeys: String { Self.modifiers.filter { flags & $0.flag.rawValue != 0 }.map(\.sign).joined() + " " + keyName }
+    // More modifiers than needed do no harm: whoever sits there may be in a hurry.
+    func isEnded(by keyCode: Int64, _ held: CGEventFlags) -> Bool { keyCode == Int64(self.keyCode) && held.rawValue & flags == flags }
+
+    // Nil if it can be used. Nobody may set it off by typing.
+    static func problem(flags: CGEventFlags) -> String? {
+        modifiers.filter { flags.contains($0.flag) }.count >= 2 ? nil : "请按住至少两个修饰键（⌃ ⌥ ⇧ ⌘），再按一个键"
+    }
+    static func name(of keyCode: UInt16, _ characters: String?) -> String {
+        let special: [UInt16: String] = [0x35: "esc", 0x31: "空格", 0x24: "return", 0x4C: "enter", 0x30: "tab", 0x33: "delete", 0x75: "⌦", 0x7B: "←", 0x7C: "→", 0x7D: "↓", 0x7E: "↑",
+                                         0x73: "home", 0x77: "end", 0x74: "page up", 0x79: "page down", 0x7A: "F1", 0x78: "F2", 0x63: "F3", 0x76: "F4", 0x60: "F5", 0x61: "F6",
+                                         0x62: "F7", 0x64: "F8", 0x65: "F9", 0x6D: "F10", 0x67: "F11", 0x6F: "F12"]
+        if let name = special[keyCode] { return name }
+        guard let c = characters?.uppercased(), c.count == 1, let first = c.unicodeScalars.first, first.value > 32, !(0xF700...0xF8FF).contains(first.value) else { return "键 \(keyCode)" }
+        return c
+    }
+}
+
+private final class PrivacyShieldView: NSView {
+    var style = PrivacyStyle() { didSet { needsDisplay = true } }
+    var picture: NSImage? { didSet { needsDisplay = true } }
+    var lockFailed = false { didSet { needsDisplay = true } }
+
+    // Somebody in front of this Mac has to see at a glance how to get it back, and what happens then.
+    // That part cannot be turned off.
+    override func draw(_ dirtyRect: NSRect) {
+        style.background.setFill()
+        bounds.fill()
+        if let picture = picture, picture.size.width > 0, picture.size.height > 0 { // fills the screen, cut off where it is too long
+            let zoom = max(bounds.width / picture.size.width, bounds.height / picture.size.height)
+            let size = NSSize(width: picture.size.width * zoom, height: picture.size.height * zoom)
+            NSGraphicsContext.saveGraphicsState()
+            NSBezierPath(rect: bounds).addClip()
+            picture.draw(in: NSRect(x: bounds.midX - size.width / 2, y: bounds.midY - size.height / 2, width: size.width, height: size.height), from: .zero, operation: .copy, fraction: 1)
+            NSGraphicsContext.restoreGraphicsState()
+        }
+
+        let scale = min(1, bounds.width * 0.9 / 760)
+        let card = NSRect(x: bounds.midX - 380 * scale, y: bounds.midY - 195 * scale, width: 760 * scale, height: 390 * scale), room = 700 * scale
+        let path = NSBezierPath(roundedRect: card, xRadius: 22 * scale, yRadius: 22 * scale)
         NSColor(srgbRed: 0.055, green: 0.078, blue: 0.118, alpha: 1.0).setFill()
         path.fill()
         NSColor(srgbRed: 0.659, green: 0.333, blue: 0.969, alpha: 1.0).setStroke()
-        path.lineWidth = 2.0
+        path.lineWidth = max(1, 2 * scale)
         path.stroke()
 
-        let para = NSMutableParagraphStyle(); para.alignment = .center
-        let titleAttrs: [NSAttributedString.Key: Any] = [
-            .font: NSFont.systemFont(ofSize: 26, weight: .bold),
-            .foregroundColor: NSColor(srgbRed: 0.941, green: 0.965, blue: 1.0, alpha: 1.0),
-            .paragraphStyle: para
-        ]
-        let subAttrs: [NSAttributedString.Key: Any] = [
-            .font: NSFont.systemFont(ofSize: 15, weight: .medium),
-            .foregroundColor: NSColor(srgbRed: 0.722, green: 0.831, blue: 0.988, alpha: 1.0),
-            .paragraphStyle: para
-        ]
-        let hintAttrs: [NSAttributedString.Key: Any] = [
-            .font: NSFont.monospacedSystemFont(ofSize: 13, weight: .regular),
-            .foregroundColor: NSColor(srgbRed: 0.52, green: 0.60, blue: 0.72, alpha: 1.0),
-            .paragraphStyle: para
-        ]
-        NSString(string: "🛡 隐私保护模式已开启").draw(in: NSRect(x: cardR.minX + 20, y: cardR.maxY - 82, width: cardW - 40, height: 36), withAttributes: titleAttrs)
-        NSString(string: "当前设备正在进行远程安全操作 · 屏幕内容已隐藏").draw(in: NSRect(x: cardR.minX + 20, y: cardR.midY - 12, width: cardW - 40, height: 26), withAttributes: subAttrs)
-        NSString(string: "本机紧急解除隐私屏快捷键：⌃ Control + ⌥ Option + Esc").draw(in: NSRect(x: cardR.minX + 20, y: cardR.minY + 34, width: cardW - 40, height: 24), withAttributes: hintAttrs)
+        let white = NSColor(srgbRed: 0.941, green: 0.965, blue: 1.0, alpha: 1.0), blue = NSColor(srgbRed: 0.722, green: 0.831, blue: 0.988, alpha: 1.0)
+        // One line, smaller if it is long
+        func text(_ text: String, _ size: CGFloat, _ weight: NSFont.Weight, _ color: NSColor, room: CGFloat) -> NSAttributedString {
+            func made(_ size: CGFloat) -> NSAttributedString { NSAttributedString(string: text, attributes: [.font: NSFont.systemFont(ofSize: size, weight: weight), .foregroundColor: color]) }
+            let wanted = made(size * scale), width = wanted.size().width
+            return width > room ? made(size * scale * room / width * 0.98) : wanted
+        }
+        // top: from the upper edge of the card
+        func line(_ string: String, _ size: CGFloat, _ weight: NSFont.Weight, _ color: NSColor, top: CGFloat) {
+            let made = text(string, size, weight, color, room: room)
+            made.draw(at: NSPoint(x: bounds.midX - made.size().width / 2, y: card.maxY - top * scale - made.size().height))
+        }
+        line(style.title, 34, .bold, white, top: 34)
+        let middle = NSMutableParagraphStyle(); middle.alignment = .center
+        NSAttributedString(string: style.text, attributes: [.font: NSFont.systemFont(ofSize: 18 * scale, weight: .medium), .foregroundColor: blue, .paragraphStyle: middle])
+            .draw(with: NSRect(x: bounds.midX - room / 2, y: card.maxY - 140 * scale, width: room, height: 50 * scale), options: [.usesLineFragmentOrigin, .truncatesLastVisibleLine])
+        line("解除隐私屏，请同时按下", 20, .semibold, white, top: 150)
+
+        let keys = style.keys, gap = (keys.count > 3 ? 32 : 46) * scale, height = 76 * scale
+        let width = min(150 * scale, (room - gap * CGFloat(keys.count - 1)) / CGFloat(keys.count))
+        var x = bounds.midX - (width * CGFloat(keys.count) + gap * CGFloat(keys.count - 1)) / 2
+        let y = card.maxY - 190 * scale - height
+        for (i, name) in keys.enumerated() {
+            let key = NSBezierPath(roundedRect: NSRect(x: x, y: y, width: width, height: height), xRadius: 12 * scale, yRadius: 12 * scale)
+            NSColor(srgbRed: 0.12, green: 0.16, blue: 0.235, alpha: 1.0).setFill(); key.fill()
+            blue.withAlphaComponent(0.6).setStroke(); key.lineWidth = 1.5 * scale; key.stroke()
+            let made = text(name, 24, .semibold, white, room: width - 14 * scale)
+            made.draw(at: NSPoint(x: x + (width - made.size().width) / 2, y: y + (height - made.size().height) / 2))
+            if i < keys.count - 1 {
+                let plus = text("+", 26, .medium, blue, room: gap)
+                plus.draw(at: NSPoint(x: x + width + (gap - plus.size().width) / 2, y: y + (height - plus.size().height) / 2))
+            }
+            x += width + gap
+        }
+        if lockFailed { line("没能锁屏，内容仍然隐藏。请再按一次", 18, .semibold, NSColor(srgbRed: 1.0, green: 0.45, blue: 0.42, alpha: 1.0), top: 304) }
+        else if style.locks { line("按下后，这台电脑会立刻锁屏", 18, .semibold, NSColor(srgbRed: 1.0, green: 0.8, blue: 0.4, alpha: 1.0), top: 304) }
+        else { line("按下后，会直接显示桌面", 18, .semibold, NSColor(srgbRed: 1.0, green: 0.8, blue: 0.4, alpha: 1.0), top: 304) }
+    }
+}
+
+private enum ScreenLock {
+    static var isLocked: Bool { (CGSessionCopyCurrentDictionary() as? [String: Any])?["CGSSessionScreenIsLocked"] as? Int == 1 }
+    // What the lock command of the Apple menu does. It needs no permission. False if this macOS does not have it.
+    static func lock() -> Bool {
+        guard let login = dlopen("/System/Library/PrivateFrameworks/login.framework/Versions/Current/login", RTLD_LAZY), let found = dlsym(login, "SACLockScreenImmediate") else { return false }
+        return unsafeBitCast(found, to: (@convention(c) () -> Int32).self)() == 0
     }
 }
 
 private final class MacPrivacyShield {
+    // Asks this Mac to lock itself, second: after the first way has not worked. No default, so that no test locks it by accident.
+    private let lock: (_ second: Bool) -> Void, isLocked: () -> Bool
+    private var locking = false, endsAfterLock = false // main thread
+    private(set) var style = PrivacyStyle(), endedLocked = false // main thread. endedLocked: when somebody at this Mac has ended it
+    init(lock: @escaping (_ second: Bool) -> Void, isLocked: @escaping () -> Bool) { self.lock = lock; self.isLocked = isLocked }
+
     private var windows: [PrivacyShieldWindow] = []
     private(set) var windowIDs: Set<CGWindowID> = []
     private let stateLock = NSLock()
@@ -924,15 +1036,27 @@ private final class MacPrivacyShield {
     fileprivate var eventTap: CFMachPort? = nil
     private var tapRunLoopSrc: CFRunLoopSource? = nil
     private var fallbackMonitor: Any? = nil
-    private var onLocalDismissed: (() -> Void)? = nil
+    private var onLocalDismissed: (() -> Void)? = nil, onScreensChanged: (() -> Void)? = nil
+    private var screenObserver: NSObjectProtocol? = nil, styleObserver: NSObjectProtocol? = nil
 
-    func prepareHiddenWindows(onLocalDismissed: @escaping () -> Void) -> Set<CGWindowID> {
+    // One for every screen. Those that are up already stay up, and follow their screen.
+    func prepareHiddenWindows(onScreensChanged: @escaping () -> Void = {}, onLocalDismissed: @escaping () -> Void) -> Set<CGWindowID> {
         let work: () -> Set<CGWindowID> = {
-            self.teardownOnMain(notifyDismiss: false)
-            self.onLocalDismissed = onLocalDismissed
-            var ids = Set<CGWindowID>()
+            self.onLocalDismissed = onLocalDismissed; self.onScreensChanged = onScreensChanged
+            var ids = Set<CGWindowID>(), old = self.windows
+            self.windows = []
+            self.style = .load()
+            let picture = self.style.picture
             for scr in NSScreen.screens {
-                let win = PrivacyShieldWindow(contentRect: scr.frame, styleMask: [.borderless], backing: .buffered, defer: false)
+                if !old.isEmpty {
+                    let win = old.removeFirst()
+                    win.setFrame(scr.frame, display: true)
+                    self.windows.append(win); ids.insert(CGWindowID(win.windowNumber))
+                    continue
+                }
+                let win = PrivacyShieldWindow(contentRect: scr.frame, styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
+                win.hidesOnDeactivate = false; win.canHide = false // "Hide Others" would take it away.
+                win.animationBehavior = .none
                 win.isReleasedWhenClosed = false // `windows` owns it. Otherwise closing it releases it twice and crashes.
                 win.setFrame(scr.frame, display: false)
                 win.level = .screenSaver
@@ -941,14 +1065,37 @@ private final class MacPrivacyShield {
                 win.isOpaque = true
                 win.hasShadow = false
                 win.sharingType = .readOnly // Required so SCShareableContent lists this windowID for exact exclusion
-                win.backgroundColor = NSColor(srgbRed: 0.027, green: 0.043, blue: 0.071, alpha: 1.0)
-                win.contentView = PrivacyShieldView(frame: NSRect(origin: .zero, size: scr.frame.size))
+                win.backgroundColor = self.style.background
+                let view = PrivacyShieldView(frame: NSRect(origin: .zero, size: scr.frame.size))
+                view.style = self.style; view.picture = picture
+                win.contentView = view
                 win.alphaValue = 0.01 // Zero-flash: stay virtually invisible yet registered until SCContentFilter excludes it
                 win.orderFrontRegardless()
                 self.windows.append(win)
                 ids.insert(CGWindowID(win.windowNumber))
             }
+            for w in old { w.orderOut(nil); w.close() }
             self.windowIDs = ids
+            if self.styleObserver == nil { // The viewer may change it meanwhile.
+                self.styleObserver = NotificationCenter.default.addObserver(forName: PrivacyStyle.changed, object: nil, queue: .main) { [weak self] _ in
+                    guard let self = self else { return }
+                    self.style = .load()
+                    let picture = self.style.picture
+                    for w in self.windows {
+                        w.backgroundColor = self.style.background
+                        (w.contentView as? PrivacyShieldView)?.style = self.style; (w.contentView as? PrivacyShieldView)?.picture = picture
+                    }
+                }
+            }
+            if self.screenObserver == nil {
+                self.screenObserver = NotificationCenter.default.addObserver(forName: NSApplication.didChangeScreenParametersNotification, object: nil, queue: .main) { [weak self] _ in
+                    // Displays come and go in several steps.
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) {
+                        guard let self = self, self.isActive, self.windows.map(\.frame) != NSScreen.screens.map(\.frame) else { return }
+                        self.onScreensChanged?()
+                    }
+                }
+            }
             return ids
         }
         return Thread.isMainThread ? work() : DispatchQueue.main.sync(execute: work)
@@ -964,14 +1111,44 @@ private final class MacPrivacyShield {
         if Thread.isMainThread { work() } else { DispatchQueue.main.sync(execute: work) }
     }
 
-    func disable() {
-        if Thread.isMainThread { teardownOnMain(notifyDismiss: false) }
-        else { DispatchQueue.main.async { self.teardownOnMain(notifyDismiss: false) } }
+    // What the window server says, not what was asked for.
+    var coversScreens: Bool {
+        let shown = CGWindowListCopyWindowInfo([.optionOnScreenOnly], kCGNullWindowID) as? [[String: Any]] ?? []
+        let ids = Thread.isMainThread ? windowIDs : DispatchQueue.main.sync { windowIDs }
+        return !ids.isEmpty && ids.isSubset(of: shown.compactMap { $0[kCGWindowNumber as String] as? CGWindowID })
     }
 
-    fileprivate func triggerLocalDismiss() {
-        teardownOnMain(notifyDismiss: true)
+    func disable() {
+        let work = {
+            if self.locking { self.endsAfterLock = true } else { self.teardownOnMain(notifyDismiss: false) }
+        }
+        if Thread.isMainThread { work() } else { DispatchQueue.main.async(execute: work) }
     }
+
+    // Somebody at this Mac wants it back. What was hidden must not be seen by them: it locks first, and only
+    // then the privacy screen goes. Without a lock it stays, and the keys can be pressed again.
+    fileprivate func triggerLocalDismiss() {
+        guard isActive, !locking else { return }
+        endedLocked = style.locks
+        guard style.locks else { teardownOnMain(notifyDismiss: true); return }
+        locking = true; endsAfterLock = false
+        showLockFailed(false)
+        if !isLocked() { lock(false) }
+        waitForLock(0)
+    }
+    private func waitForLock(_ step: Int) {
+        if isLocked() {
+            // The lock screen takes a moment to cover everything.
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.4) { self.locking = false; self.teardownOnMain(notifyDismiss: true) }
+        } else if step >= 80 {
+            locking = false
+            if endsAfterLock { teardownOnMain(notifyDismiss: false) } else { showLockFailed(true) }
+        } else {
+            if step == 20 { lock(true) }
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) { self.waitForLock(step + 1) }
+        }
+    }
+    private func showLockFailed(_ failed: Bool) { for w in windows { (w.contentView as? PrivacyShieldView)?.lockFailed = failed } }
 
     private func installInputGuardOnMain() {
         removeInputGuardOnMain()
@@ -1000,9 +1177,7 @@ private final class MacPrivacyShield {
                 return Unmanaged.passUnretained(event)
             }
             if type == .keyDown {
-                let kc = event.getIntegerValueField(.keyboardEventKeycode)
-                let fl = event.flags
-                if kc == 0x35 && fl.contains(.maskControl) && fl.contains(.maskAlternate) {
+                if shield.style.isEnded(by: event.getIntegerValueField(.keyboardEventKeycode), event.flags) {
                     DispatchQueue.main.async { shield.triggerLocalDismiss() }
                     return nil
                 }
@@ -1018,10 +1193,8 @@ private final class MacPrivacyShield {
             self.tapRunLoopSrc = src
         } else {
             self.fallbackMonitor = NSEvent.addGlobalMonitorForEvents(matching: .keyDown) { [weak self] ev in
-                let m = ev.modifierFlags.intersection([.control, .option])
-                if ev.keyCode == 0x35 && m.contains(.control) && m.contains(.option) {
-                    self?.triggerLocalDismiss()
-                }
+                guard let self = self, self.style.isEnded(by: Int64(ev.keyCode), CGEventFlags(rawValue: UInt64(ev.modifierFlags.rawValue))) else { return }
+                self.triggerLocalDismiss()
             }
         }
     }
@@ -1045,6 +1218,9 @@ private final class MacPrivacyShield {
         for w in windows { w.orderOut(nil); w.close() }
         windows.removeAll()
         windowIDs.removeAll()
+        for observer in [screenObserver, styleObserver].compactMap({ $0 }) { NotificationCenter.default.removeObserver(observer) }
+        screenObserver = nil; styleObserver = nil
+        onScreensChanged = nil
         stateLock.lock()
         let wasActive = activeFlag
         activeFlag = false
@@ -1124,6 +1300,9 @@ private final class MacHostSession: NSObject, SCStreamOutput, SCStreamDelegate {
     private var sentBytes = 0 // since the last statistics
     // Colours in full resolution: whether the viewer wants them, this Mac can, and they are sent now.
     private var wantsFullColor = false, canFullColor = false, sendsFullColor = false
+    // See GameMode. wantsGame: 1 for a viewer that knows HEVC, else 2. gameRate: nil while no game is sent.
+    private var wantsGame: UInt8 = 0, gameRate: GameRate?, gamePace = GamePace()
+    private var canGame: Bool { !isWanMode || isOwnRelay } // A public relay carries too little.
     private var shown: RawFrame? // what the encoder has seen last
     private var smallBox = (w: 0, h: 0) // see computeHostStreamSize
     private let channel: PacketChannel
@@ -1133,8 +1312,25 @@ private final class MacHostSession: NSObject, SCStreamOutput, SCStreamDelegate {
     private var pendingAudio = 0
     private var ending = false
     var onChain: (([Data]) -> Void)? // Set before the receive loop starts.
-    private let privacyShield = MacPrivacyShield()
+    // The keys need the permission to control this Mac, so they come second.
+    private lazy var privacyShield = MacPrivacyShield(lock: { [injector] second in
+        DispatchQueue.global(qos: .userInteractive).async { if second || !ScreenLock.lock() { injector.triggerRemoteSystemAction(0) } }
+    }, isLocked: { ScreenLock.isLocked })
     private var excludedShieldWindows: [SCWindow] = []
+    // A viewer may open a connection for each further screen, see RemoteScreens. Those carry only pictures. Keys, the
+    // mouse, sound, the clipboard and the privacy screen stay with the main one, so that everything keeps its order.
+    private let ownScreen: UInt32? // nil for the main one
+    private let priority: SharedPriority
+    private var sides: [UInt32: MacHostSession] = [:], pointerScreen: UInt32? // by screen, and where the mouse is. Main one only, like the next two
+    private var sentScreens: RemoteScreens?, arrangement: [[Int]] = []
+    private var screenObserver: NSObjectProtocol?
+    private var lastSent: TimeInterval = 0, resumeDue = false
+
+    final class SharedPriority {
+        private let lock = NSLock()
+        private var value = ScreenPriority()
+        func with<T>(_ body: (inout ScreenPriority) -> T) -> T { lock.lock(); defer { lock.unlock() }; return body(&value) }
+    }
 
     private func locked<T>(_ body: () throws -> T) rethrows -> T {
         frameLock.lock()
@@ -1146,8 +1342,10 @@ private final class MacHostSession: NSObject, SCStreamOutput, SCStreamDelegate {
         (isWan && !own) || (fast && tier != 4 && !fullColor) ? nil : SteadyQuality(width: width, small: tier == 4, fullColor: fullColor, direct: !isWan)
     }
 
-    init(fd: Int32, screens: HostDisplays, streamW: Int, streamH: Int, fps: Int, isWan: Bool, initialTier: UInt8, bounds: CGRect, fast: Bool = false, own: Bool = false, channel: PacketChannel? = nil) {
+    init(fd: Int32, screens: HostDisplays, streamW: Int, streamH: Int, fps: Int, isWan: Bool, initialTier: UInt8, bounds: CGRect, fast: Bool = false, own: Bool = false, channel: PacketChannel? = nil, side: (screen: UInt32, of: MacHostSession)? = nil) {
         self.channel = channel ?? PacketChannel(fd: fd)
+        self.ownScreen = side?.screen; self.priority = side?.of.priority ?? SharedPriority()
+        if let id = side?.screen { self.curDisplayIdx = screens.list.firstIndex { $0.displayID == id } ?? 0 }
         self.fd = fd; self.isFastLink = fast; self.isOwnRelay = own; self.screens = screens; self.streamW = streamW; self.streamH = streamH
         self.fps = fps; self.isWanMode = isWan; self.activeTier = initialTier
         self.flow = VideoFlowControl(direct: !isWan)
@@ -1161,7 +1359,7 @@ private final class MacHostSession: NSObject, SCStreamOutput, SCStreamDelegate {
     }
 
     func start() {
-        let lanes = channel.isEncrypted ? (exchange(PKT_FILE), exchange(PKT_DROP)) : nil
+        let lanes = channel.isEncrypted && ownScreen == nil ? (exchange(PKT_FILE), exchange(PKT_DROP)) : nil
         locked {
             guard running else { return }
             (copies, drops) = (lanes?.0, lanes?.1)
@@ -1169,9 +1367,10 @@ private final class MacHostSession: NSObject, SCStreamOutput, SCStreamDelegate {
             startClipboardAndAutoTimer()
         }
         guard alive else { return }
-        injector.wakeDisplayNudge()
+        if ownScreen == nil { startMain() }
         reconfigureStream(SwitchRequest())
-        sendPrivacyState()
+        if ownScreen == nil { sendPrivacyState() }
+        sendModes()
         // A public relay carries too little for them. The viewer learns of it with the next status.
         if !isWanMode || isOwnRelay {
             DispatchQueue.global(qos: .utility).async { [weak self] in
@@ -1181,71 +1380,151 @@ private final class MacHostSession: NSObject, SCStreamOutput, SCStreamDelegate {
         }
     }
 
-    private func sendPrivacyState() {
-        let flags: UInt8 = 1 | (privacyShield.isActive ? 2 : 0)
-        sendPacketAsync(PKT_PRIVACY_STATE, Data([1, flags]))
+    private func startMain() {
+        injector.wakeDisplayNudge()
+        // Screens may be plugged in, taken away or moved. macOS says so for much smaller changes as well.
+        locked { arrangement = Self.currentArrangement() }
+        let observer = NotificationCenter.default.addObserver(forName: NSApplication.didChangeScreenParametersNotification, object: nil, queue: .main) { [weak self] _ in
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { self?.checkArrangement() }
+        }
+        if !locked({ if running { screenObserver = observer }; return running }) { NotificationCenter.default.removeObserver(observer) }
+    }
+    private static func currentArrangement() -> [[Int]] {
+        var ids = [CGDirectDisplayID](repeating: 0, count: 16), count: UInt32 = 0
+        guard CGGetActiveDisplayList(16, &ids, &count) == .success else { return [] }
+        return ids.prefix(Int(count)).map { id in let b = CGDisplayBounds(id); return [Int(id), Int(b.minX), Int(b.minY), Int(b.width), Int(b.height), nativePixelWidth(id)] }
+    }
+    // With a sleeping display there may be none for a while. It comes back by itself.
+    private func checkArrangement() {
+        let now = Self.currentArrangement()
+        guard alive, !now.isEmpty, !DisplayPower.isAsleep, locked({ defer { arrangement = now }; return arrangement != now }) else { return }
+        for session in [self] + locked({ Array(sides.values) }) { session.reconfigureStream(SwitchRequest(refresh: true)) }
+    }
+
+    // MARK: Further screens. See ownScreen.
+
+    // Takes the place of an earlier one for the same screen. False if the main connection has ended.
+    func attach(_ side: MacHostSession) -> Bool {
+        guard let id = side.ownScreen else { return false }
+        let (old, fits) = locked { () -> (MacHostSession?, Bool) in
+            guard running, !ending, sides[id] != nil || sides.count < 8 else { return (nil, false) }
+            let old = sides[id]
+            sides[id] = side
+            let hidden = excludedShieldWindows
+            side.locked { side.excludedShieldWindows = hidden } // Before it captures anything.
+            return (old, true)
+        }
+        old?.stop()
+        return fits
+    }
+    func detach(_ side: MacHostSession) { locked { if let id = side.ownScreen, sides[id] === side { sides[id] = nil } } }
+
+    // The viewer says on which screen the mouse is before it moves there.
+    private func movePointer(to id: UInt32) {
+        guard locked({ () -> Bool in
+            guard screens.list.contains(where: { $0.displayID == id }) else { return false }
+            pointerScreen = id
+            return true
+        }) else { return }
+        placePointer()
+    }
+    private func placePointer() {
+        guard ownScreen == nil else { return }
+        let id = locked { () -> UInt32 in
+            if let id = pointerScreen, !screens.list.contains(where: { $0.displayID == id }) { pointerScreen = nil }
+            return pointerScreen ?? screens.list[curDisplayIdx].displayID
+        }
+        priority.with { $0.use(id) }
+        let bounds = CGDisplayBounds(id)
+        if !bounds.isEmpty, !bounds.isInfinite { injector.updateBounds(bounds) }
+    }
+    // Whose picture changes when a key is pressed or the mouse is used
+    private var operated: MacHostSession { locked { pointerScreen.flatMap { sides[$0] } } ?? self }
+
+    private func sendScreens() {
+        guard ownScreen == nil, channel.isEncrypted else { return }
+        let (sources, idx) = locked { (screens, curDisplayIdx) }
+        let now = RemoteScreens(current: sources.list[idx].displayID, list: sources.separate)
+        if locked({ defer { sentScreens = now }; return sentScreens != now }) { sendPacketAsync(PKT_SCREENS, now.payload) }
+    }
+
+    private func sendModes() {
+        let modes = locked { HostModes(canGame: canGame, isGame: gameRate != nil) }
+        sendPacketAsync(PKT_HOST_MODES, modes.payload)
+    }
+
+    // 4: it is on, but not to be seen on every screen. 8: somebody at this Mac has ended it, and it is locked now.
+    private func sendPrivacyState(locked: Bool = false) {
+        let active = privacyShield.isActive
+        sendPacketAsync(PKT_PRIVACY_STATE, Data([1, 1 | (active ? privacyShield.coversScreens ? 2 : 6 : 0) | (locked ? 8 : 0)]))
     }
 
     private func setPrivacyShield(_ enable: Bool) {
         Task { [weak self] in
             guard let self = self, self.alive else { return }
-            let stream = self.locked { self.scStream }
-            guard let stream = stream else { self.sendPrivacyState(); return }
-            if enable {
-                let ids = self.privacyShield.prepareHiddenWindows { [weak self] in
-                    guard let self = self else { return }
-                    Task { [weak self] in
-                        guard let self = self, self.alive else { return }
-                        let (st, disp) = self.locked { () -> (SCStream?, SCDisplay?) in
-                            self.excludedShieldWindows = []
-                            let d = self.screens.list.indices.contains(self.curDisplayIdx) ? self.screens.list[self.curDisplayIdx] : self.screens.list.first
-                            return (self.scStream, d)
-                        }
-                        if let st = st, let d = disp {
-                            try? await st.updateContentFilter(SCContentFilter(display: d, excludingWindows: []))
-                        }
-                        self.sendPrivacyState()
-                    }
-                }
-                guard !ids.isEmpty else { self.sendPrivacyState(); return }
-                var matched: [SCWindow] = []
-                for attempt in 0..<3 {
-                    try? await Task.sleep(nanoseconds: attempt == 0 ? 50_000_000 : 80_000_000)
-                    guard self.alive else { self.privacyShield.disable(); return }
-                    if let c = try? await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: false) {
-                        matched = c.windows.filter { ids.contains($0.windowID) }
-                        if matched.count >= ids.count { break }
-                    }
-                }
-                let disp = self.locked { self.screens.list.indices.contains(self.curDisplayIdx) ? self.screens.list[self.curDisplayIdx] : self.screens.list.first }
-                guard matched.count >= ids.count, let disp = disp else {
-                    self.privacyShield.disable()
-                    self.locked { self.excludedShieldWindows = [] }
-                    self.sendPrivacyState()
-                    return
-                }
-                self.locked { self.excludedShieldWindows = matched }
-                do {
-                    try await stream.updateContentFilter(SCContentFilter(display: disp, excludingWindows: matched))
-                    guard self.alive else { self.privacyShield.disable(); self.locked { self.excludedShieldWindows = [] }; return }
-                    self.privacyShield.revealAndGuard()
-                } catch {
-                    self.privacyShield.disable()
-                    self.locked { self.excludedShieldWindows = [] }
-                }
-                self.sendPrivacyState()
-            } else {
-                self.privacyShield.disable()
-                let disp = self.locked { () -> SCDisplay? in
-                    self.excludedShieldWindows = []
-                    return self.screens.list.indices.contains(self.curDisplayIdx) ? self.screens.list[self.curDisplayIdx] : self.screens.list.first
-                }
-                if let disp = disp {
-                    try? await stream.updateContentFilter(SCContentFilter(display: disp, excludingWindows: []))
-                }
-                self.sendPrivacyState()
+            if enable { await self.raiseShield() } else { await self.lowerShield() }
+            self.sendPrivacyState()
+        }
+    }
+    private func lowerShield() async {
+        await MainActor.run { privacyShield.disable() } // It is really down before the viewer is told.
+        await leaveOutOfCapture([])
+    }
+    // Shown only once the capture leaves it out. again: for screens that have come or changed while it is up.
+    private func raiseShield(again: Bool = false) async {
+        guard !again || privacyShield.isActive else { return }
+        let ids = privacyShield.prepareHiddenWindows(onScreensChanged: { [weak self] in
+            Task { [weak self] in
+                await self?.raiseShield(again: true)
+                self?.sendPrivacyState()
+            }
+        }, onLocalDismissed: { [weak self] in
+            Task { [weak self] in
+                guard let self = self, self.alive else { return }
+                await self.leaveOutOfCapture([])
+                self.sendPrivacyState(locked: await MainActor.run { self.privacyShield.endedLocked })
+            }
+        })
+        var matched: [SCWindow] = []
+        for attempt in 0..<3 {
+            try? await Task.sleep(nanoseconds: attempt == 0 ? 50_000_000 : 80_000_000)
+            guard alive else { break }
+            if let c = try? await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: false) {
+                matched = c.windows.filter { ids.contains($0.windowID) }
+                if matched.count >= ids.count { break }
             }
         }
+        if alive, !ids.isEmpty, matched.count >= ids.count, await leaveOutOfCapture(matched), alive {
+            privacyShield.revealAndGuard()
+            try? await Task.sleep(nanoseconds: 100_000_000)
+        } else { await lowerShield() }
+        if !alive { privacyShield.disable() } // It may have ended while the windows went up.
+    }
+    // There may be no stream yet, right after connecting, or another one meanwhile, when a display comes or goes.
+    @discardableResult private func leaveOutOfCapture(_ windows: [SCWindow]) async -> Bool {
+        let others = locked { () -> [MacHostSession] in excludedShieldWindows = windows; return Array(sides.values) }
+        for side in others { side.locked { side.excludedShieldWindows = windows } }
+        async let done: Void = withTaskGroup(of: Void.self) { group in
+            // One that cannot do it would show nothing but the privacy screen. The viewer opens it again.
+            for side in others { group.addTask { if !(await side.updateFilter(windows)) { side.stop() } } }
+        }
+        let ok = await updateFilter(windows)
+        await done
+        return ok
+    }
+    private func updateFilter(_ windows: [SCWindow]) async -> Bool {
+        for _ in 0..<60 where alive {
+            let (stream, display) = locked { (scStream, screens.list.indices.contains(curDisplayIdx) ? screens.list[curDisplayIdx] : screens.list.first) }
+            if let stream = stream, let disp = display {
+                do {
+                    try await stream.updateContentFilter(SCContentFilter(display: disp, excludingWindows: windows))
+                    if locked({ scStream === stream }) { return true }
+                    continue
+                } catch { if locked({ scStream === stream }) { return false } }
+            }
+            try? await Task.sleep(nanoseconds: 100_000_000)
+        }
+        return false
     }
 
     private func exchange(_ type: UInt8) -> FileExchange {
@@ -1299,10 +1578,12 @@ private final class MacHostSession: NSObject, SCStreamOutput, SCStreamDelegate {
         p.append(mode); p.append(tier)
         p.append(Data(describeHostDisplays(sources.list, virtualID: sources.owner?.displayID).utf8))
         sendPacketAsync(PKT_STREAM_INFO, p)
+        sendScreens()
     }
 
     private struct SwitchRequest {
         var index: Int? = nil
+        var screen: UInt32? = nil // the same by its ID
         var tier: UInt8? = nil
         var refresh = false
         var recovery = false
@@ -1313,7 +1594,7 @@ private final class MacHostSession: NSObject, SCStreamOutput, SCStreamDelegate {
         guard running else { frameLock.unlock(); return }
         if isSwitching {
             var next = pendingSwitch ?? SwitchRequest()
-            next.index = request.index ?? next.index
+            if request.index != nil || request.screen != nil { next.index = request.index; next.screen = request.screen }
             next.tier = request.tier ?? next.tier
             next.refresh = next.refresh || request.refresh
             next.recovery = next.recovery || request.recovery
@@ -1350,21 +1631,26 @@ private final class MacHostSession: NSObject, SCStreamOutput, SCStreamDelegate {
 
     private func configure(_ request: SwitchRequest) async throws {
         let (old, oldIdx, oldTier, small, wantsFull, sentFull) = locked { (screens, curDisplayIdx, activeTier, smallBox, wantsFullColor && canFullColor, sendsFullColor) }
+        let (wantsGame, sentGame) = locked { (canGame ? wantsGame : 0, gameRate != nil) }
         let oldID = old.list[oldIdx].displayID
         let sources = request.refresh
             ? try await HostDisplays.resolve(mode: old.mode, keeping: old.owner) : old
+        if let own = ownScreen, !sources.list.contains(where: { $0.displayID == own }) {
+            end(4)
+            throw CancellationError()
+        }
         let idx = nextDisplayIndex(sources.list.map(\.displayID), oldID: oldID,
                                    oldVirtual: old.owner?.displayID, virtual: sources.owner?.displayID,
-                                   requested: request.index)
+                                   requested: request.screen.flatMap { id in sources.list.firstIndex { $0.displayID == id } } ?? request.index)
         let display = sources.list[idx]
-        let tier = max(1, min(6, request.tier ?? oldTier)), full = wantsFull && tier != 4
+        let tier = max(1, min(6, request.tier ?? oldTier)), game = wantsGame > 0 && tier != 4, full = wantsFull && tier != 4 && !game
         let bounds = CGDisplayBounds(display.displayID)
         guard !bounds.isEmpty, !bounds.isInfinite else { throw HostDisplayError.unavailable }
         let (w, h) = computeHostStreamSize(bounds: bounds, nativeWidth: nativePixelWidth(display.displayID), tier: tier, small: small)
-        let bps = hostTierBitrate(tier: tier, isWan: isWanMode, fast: isFastLink, own: isOwnRelay, width: w)
+        let bps = game ? GameMode.ceiling(tier: tier) : hostTierBitrate(tier: tier, isWan: isWanMode, fast: isFastLink, own: isOwnRelay, width: w)
         // On a small display several levels have the same size. The thumbnail has fewer pictures a second.
         if !request.recovery && display.displayID == oldID &&
-            (tier == 4) == (oldTier == 4) && full == sentFull && locked({ running && scStream != nil && streamW == w && streamH == h }) {
+            (tier == 4) == (oldTier == 4) && full == sentFull && game == sentGame && locked({ running && scStream != nil && streamW == w && streamH == h }) {
             locked {
                 screens = sources; curDisplayIdx = idx
                 if tier != oldTier {
@@ -1372,16 +1658,16 @@ private final class MacHostSession: NSObject, SCStreamOutput, SCStreamDelegate {
                     autoCongestSecs = 0; autoClearSecs = 0; lastSwitchTime = ProcessInfo.processInfo.systemUptime
                 }
             }
-            injector.updateBounds(bounds)
+            placePointer()
             sendStreamInfo()
             return
         }
         guard alive, CGPreflightScreenCaptureAccess() else { throw HostDisplayError.permission }
-        let rate = hostTierFps(tier: tier, baseFps: fps)
+        let rate = game ? GameMode.fps : hostTierFps(tier: tier, baseFps: fps)
         let cfg = SCStreamConfiguration()
         cfg.width = w; cfg.height = h
         cfg.minimumFrameInterval = CMTime(value: 1, timescale: CMTimeScale(rate))
-        if isFastLink && tier != 4 {
+        if game || isFastLink && tier != 4 {
             let refresh = CGDisplayCopyDisplayMode(display.displayID)?.refreshRate ?? 0
             cfg.minimumFrameInterval = CMTime(seconds: eagerCaptureInterval(refresh: refresh, rate: rate), preferredTimescale: 1_000_000)
         }
@@ -1396,7 +1682,7 @@ private final class MacHostSession: NSObject, SCStreamOutput, SCStreamDelegate {
         // deliver a first frame. Nor would the last picture have the colours that are wanted now.
         if !request.recovery && display.displayID == oldID, full == sentFull,
            let live = locked({ captureBounds == bounds && (latest ?? cached) != nil ? scStream : nil }),
-           try await resize(live, to: cfg, tier: tier, rate: rate, bitrate: bps, full: full, sources: sources, index: idx) {
+           try await resize(live, to: cfg, tier: tier, rate: rate, bitrate: bps, full: full, game: game ? wantsGame : 0, sources: sources, index: idx) {
             NSLog("LanMac: resized stream to %dx%d at up to %d fps", w, h, rate)
             return
         }
@@ -1418,18 +1704,12 @@ private final class MacHostSession: NSObject, SCStreamOutput, SCStreamDelegate {
             encoder?.stop()
             encoder = nil
             guard alive else { throw CancellationError() }
-            let startRate = locked {
-                (oldTier == 4 || tier == 4) ? startBitrate(bps, wan: isWanMode, throughput: flow.throughput, own: isOwnRelay) : min(bps, curBitrate)
-            }
-            let clear = Self.steadyQuality(tier: tier, width: w, isWan: isWanMode, fast: isFastLink, own: isOwnRelay, fullColor: full)
-            let next = MacHostH264Encoder(width: Int32(w), height: Int32(h), fps: Int32(rate), bitrate: startRate, quality: clear?.value,
-                                          lowLatency: isFastLink && tier != 4 && !full, wideColor: isFastLink, fullColor: full)
+            let (startRate, clear, next) = prepare(w, h, tier: tier, from: oldTier, rate: rate, bitrate: bps, full: full, game: game ? wantsGame : 0)
             guard next.isReady else {
                 if full { locked { canFullColor = false } } // The next attempt goes without.
                 throw HostDisplayError.encoder
             }
             encoder = next
-            injector.updateBounds(bounds)
             try locked {
                 guard running else { throw CancellationError() }
                 captureBounds = bounds
@@ -1442,12 +1722,15 @@ private final class MacHostSession: NSObject, SCStreamOutput, SCStreamDelegate {
                 ackInterval = VideoMean()
                 encoding = 0; latest = nil; cached = nil; consecutiveFailures = 0
                 still = StillPicture(); shown = nil; steady = clear; sendsFullColor = full
+                gameRate = game ? GameRate(Double(startRate), top: bps) : nil; gamePace = GamePace()
                 lastSwitchTime = ProcessInfo.processInfo.systemUptime
                 lastSampleTime = 0
                 watchdog.arm(lastSwitchTime)
                 scStream = stream
             }
         }
+        placePointer()
+        if game != sentGame { sendModes() }
         // Register identity before startCapture. The first frame could be the
         // only frame on an idle desktop and can arrive before start returns.
         sendStreamInfo()
@@ -1461,15 +1744,21 @@ private final class MacHostSession: NSObject, SCStreamOutput, SCStreamDelegate {
         NSLog("LanMac: %@ display %u, stream %dx%d at up to %d fps", source, display.displayID, w, h, rate)
     }
 
+    // Not under frameLock: making an encoder takes a while.
+    private func prepare(_ w: Int, _ h: Int, tier: UInt8, from oldTier: UInt8, rate: Int, bitrate: Int32, full: Bool, game: UInt8) -> (Int32, SteadyQuality?, MacHostH264Encoder) {
+        let isGame = game > 0, (through, current, running) = locked { (flow.throughput, curBitrate, gameRate?.value) }
+        let start = isGame ? Int32(running ?? GameMode.start(tier: tier, fast: isFastLink, wan: isWanMode, throughput: through))
+            : oldTier == 4 || tier == 4 || running != nil ? startBitrate(bitrate, wan: isWanMode, throughput: through, own: isOwnRelay) : min(bitrate, current)
+        let clear = isGame ? nil : Self.steadyQuality(tier: tier, width: w, isWan: isWanMode, fast: isFastLink, own: isOwnRelay, fullColor: full)
+        return (start, clear, MacHostH264Encoder(width: Int32(w), height: Int32(h), fps: Int32(rate), bitrate: start, quality: clear?.value,
+                                                 lowLatency: isFastLink && tier != 4 && !full, wideColor: isFastLink, fullColor: full, game: isGame, hevc: game == 1))
+    }
+
     // Change quality on the same display without a gap. The old encoder keeps
     // sending until the new one is ready. Returns false if a restart is needed.
     private func resize(_ live: SCStream, to cfg: SCStreamConfiguration, tier: UInt8, rate: Int,
-                        bitrate: Int32, full: Bool, sources: HostDisplays, index: Int) async throws -> Bool {
-        let (oldTier, current, through) = locked { (activeTier, curBitrate, flow.throughput) }
-        let startRate = (oldTier == 4 || tier == 4) ? startBitrate(bitrate, wan: isWanMode, throughput: through, own: isOwnRelay) : min(bitrate, current)
-        let clear = Self.steadyQuality(tier: tier, width: cfg.width, isWan: isWanMode, fast: isFastLink, own: isOwnRelay, fullColor: full)
-        let next = MacHostH264Encoder(width: Int32(cfg.width), height: Int32(cfg.height), fps: Int32(rate), bitrate: startRate, quality: clear?.value,
-                                      lowLatency: isFastLink && tier != 4 && !full, wideColor: isFastLink, fullColor: full)
+                        bitrate: Int32, full: Bool, game: UInt8, sources: HostDisplays, index: Int) async throws -> Bool {
+        let (startRate, clear, next) = prepare(cfg.width, cfg.height, tier: tier, from: locked { activeTier }, rate: rate, bitrate: bitrate, full: full, game: game)
         guard next.isReady else { throw HostDisplayError.encoder }
         do { try await live.updateConfiguration(cfg) }
         catch {
@@ -1482,6 +1771,8 @@ private final class MacHostSession: NSObject, SCStreamOutput, SCStreamDelegate {
             // Drains pending callbacks, so old frames precede the stream info.
             encoder?.stop()
             encoder = next
+            let changed = locked { (gameRate != nil) != (game > 0) }
+            defer { if changed { sendModes() } }
             locked {
                 guard running else { return } // stop() already released the display
                 screens = sources; curDisplayIdx = index; activeTier = tier
@@ -1491,6 +1782,7 @@ private final class MacHostSession: NSObject, SCStreamOutput, SCStreamDelegate {
                 autoCongestSecs = 0; autoClearSecs = 0
                 lastSwitchTime = ProcessInfo.processInfo.systemUptime
                 still = StillPicture(); shown = nil; still.arrived(at: lastSwitchTime); steady = clear
+                gameRate = game > 0 ? GameRate(Double(startRate), top: bitrate) : nil; gamePace = GamePace()
             }
             sendStreamInfo()
             // A static desktop may not produce another sample at the new size.
@@ -1543,15 +1835,17 @@ private final class MacHostSession: NSObject, SCStreamOutput, SCStreamDelegate {
     // Called under frameLock whenever something has been encoded or has arrived at the viewer.
     private func continueStillPicture() {
         // Over a cable it is sharp at once, and that encoder leaves out frames instead.
-        guard running, !videoPaused, !isSwitching, !(isFastLink && activeTier != 4 && steady == nil), latest == nil, cached != nil, encoding == 0 else { return }
+        guard running, !videoPaused, !isSwitching, !(isFastLink && activeTier != 4 && steady == nil && gameRate == nil), latest == nil, cached != nil, encoding == 0 else { return }
         let now = ProcessInfo.processInfo.systemUptime
-        guard let delay = steady.map({ $0.delay(at: now) }) ?? still.delay(at: now) else { return }
-        if delay == 0 {
+        guard let delay = gameRate != nil ? gamePace.delay(at: now) : steady.map({ $0.delay(at: now) }) ?? still.delay(at: now) else { return }
+        if delay == 0, gameRate != nil {
+            if pendingVideoFrames == 0 && flow.outstanding < flow.limit { resendStaticImage(at: now, isRepeat: true) }
+        } else if delay == 0 {
             // One at a time, so that a change never waits behind several.
             if pendingVideoFrames == 0 && flow.outstanding == 0 { resendStaticImage(at: now, isRepeat: true) }
         } else if !stillCheck {
             stillCheck = true
-            captureQueue.asyncAfter(deadline: .now() + max(0.01, delay)) { [weak self] in
+            captureQueue.asyncAfter(deadline: .now() + max(gameRate != nil ? 0.002 : 0.01, delay)) { [weak self] in
                 self?.locked { [weak self] in
                     self?.stillCheck = false
                     self?.continueStillPicture()
@@ -1638,11 +1932,25 @@ private final class MacHostSession: NSObject, SCStreamOutput, SCStreamDelegate {
         }
         lastSampleTime = now; still.arrived(at: now); steady?.arrived(at: now)
         var area = changedArea(info?[.dirtyRects], of: image)
-        if let waiting = latest, !waiting.isRepeat { droppedInSec += 1; intervalReplaced += 1; area = min(1, area + waiting.area) }
+        if let waiting = latest, !waiting.isRepeat {
+            area = min(1, area + waiting.area)
+            if givesWay(at: now) == 0 {
+                droppedInSec += 1; intervalReplaced += 1
+                if isWanMode { let id = screens.list[curDisplayIdx].displayID; priority.with { $0.waited(id, at: now) } }
+            }
+        }
         cached = nil
         latest = RawFrame(image: image, pts: CMSampleBufferGetPresentationTimeStamp(sampleBuffer), arrived: now, area: area)
         frameLock.unlock()
         drainLatest()
+    }
+
+    // Called under frameLock. Seconds to wait, so that the screen that is being used gets through. Over a cable or in
+    // the local network there is room for all.
+    private func givesWay(at now: TimeInterval) -> TimeInterval {
+        guard isWanMode, screens.list.indices.contains(curDisplayIdx) else { return 0 }
+        let id = screens.list[curDisplayIdx].displayID
+        return priority.with { $0.pause(id, sent: lastSent, at: now) }
     }
 
     // Only raw images are replaceable. Once H.264 is encoded, later P frames
@@ -1657,18 +1965,43 @@ private final class MacHostSession: NSObject, SCStreamOutput, SCStreamDelegate {
             frameLock.unlock()
             return
         }
+        let pause = givesWay(at: now)
+        guard pause == 0 else {
+            if !resumeDue {
+                resumeDue = true
+                captureQueue.asyncAfter(deadline: .now() + pause) { [weak self] in
+                    self?.locked { self?.resumeDue = false }
+                    self?.drainLatest()
+                }
+            }
+            frameLock.unlock()
+            return
+        }
+        lastSent = now
         cached = frame
         latest = nil
         encoding += 1
         let whole = encoder.isKeyframeDue, isRepeat = frame.isRepeat && !whole
         if !isRepeat { waitTimes.add((now - frame.arrived) * 1000) }
+        if let rate = gameRate?.value {
+            let part = isRepeat ? 0 : whole ? 1 : frame.area < 0.03 ? frame.area : shown.map { differingPart($0.image, frame.image) } ?? 1
+            let finest = gamePace.next(part: part, isRepeat: isRepeat, rate: rate, pixels: streamW * streamH, at: now)
+            shown = frame
+            frameLock.unlock()
+            encoder.updateBitrate(Int32(rate)); encoder.updateFinest(finest)
+            let hevc = encoder.isHEVC
+            encoder.encode(frame.image, pts: frame.pts) { [weak self, weak stream] bytes, key in
+                self?.encoded(bytes, key: key, from: stream, started: now, kind: isRepeat ? .finer : .change, hevc: hevc)
+            }
+            return
+        }
         if let clear = steady {
             steady?.sent(again: isRepeat)
             frameLock.unlock()
             encoder.updateQuality(isRepeat ? clear.clear : clear.value)
-            let full = encoder.isFullColor
+            let hevc = encoder.isHEVC
             encoder.encode(frame.image, pts: frame.pts) { [weak self, weak stream] bytes, key in
-                self?.encoded(bytes, key: key, from: stream, started: now, kind: isRepeat ? .finer : .change, full: full)
+                self?.encoded(bytes, key: key, from: stream, started: now, kind: isRepeat ? .finer : .change, hevc: hevc)
             }
             return
         }
@@ -1703,7 +2036,7 @@ private final class MacHostSession: NSObject, SCStreamOutput, SCStreamDelegate {
         captureQueue.async { [weak self] in
             guard let self = self, let encoder = self.encoder else { return }
             let work = self.locked { () -> (RawFrame, Int, SCStream)? in
-                guard self.running, !self.videoPaused, !self.isSwitching, let stream = self.scStream, let old = self.shown else { return nil }
+                guard self.running, !self.videoPaused, !self.isSwitching, self.gameRate == nil, let stream = self.scStream, let old = self.shown else { return nil }
                 let steps = self.still.stepsBack(area: 1, pixels: self.streamW * self.streamH, throughput: self.flow.throughput, direct: !self.isWanMode)
                 guard steps > 0 else { return nil }
                 if self.latest?.isRepeat == true { self.latest = nil; self.cached = old }
@@ -1729,7 +2062,7 @@ private final class MacHostSession: NSObject, SCStreamOutput, SCStreamDelegate {
         }
     }
 
-    private func encoded(_ bytes: Data?, key: Bool, from stream: SCStream?, started: TimeInterval, kind: FrameKind, part: Double = 0, full: Bool = false) {
+    private func encoded(_ bytes: Data?, key: Bool, from stream: SCStream?, started: TimeInterval, kind: FrameKind, part: Double = 0, hevc: Bool = false) {
         let now = ProcessInfo.processInfo.systemUptime
         frameLock.lock()
         encoding = max(0, encoding - 1)
@@ -1774,7 +2107,7 @@ private final class MacHostSession: NSObject, SCStreamOutput, SCStreamDelegate {
         sentInSec += 1
         flow.queued(at: now, bytes: data.count, repeated: kind != .change, tiny: kind == .back)
         if kind == .change {
-            if steady == nil { still.sent(data.count, pixels: streamW * streamH, part: part, slow: isWanMode && flow.throughput ?? 0 < 1_000_000) }
+            if steady == nil && gameRate == nil { still.sent(data.count, pixels: streamW * streamH, part: part, slow: isWanMode && flow.throughput ?? 0 < 1_000_000) }
             intervalSent += 1
         } else if kind == .finer { still.repeated(data.count) }
         sentBytes += data.count
@@ -1784,7 +2117,7 @@ private final class MacHostSession: NSObject, SCStreamOutput, SCStreamDelegate {
         sendQueue.async { [weak self] in
             guard let self = self, self.alive else { return }
             var payload = Data(capacity: data.count + 1)
-            payload.append((key ? 1 : 0) | (full ? 2 : 0)) // 2: HEVC, only if the viewer has asked for full colours
+            payload.append((key ? 1 : 0) | (hevc ? 2 : 0)) // Only if the viewer has asked for full colours or a game.
             payload.append(data)
             let ok = self.channel.send(PKT_H264_AU, payload)
             let elapsed = (ProcessInfo.processInfo.systemUptime - now) * 1000
@@ -1803,8 +2136,8 @@ private final class MacHostSession: NSObject, SCStreamOutput, SCStreamDelegate {
         frameLock.lock()
         defer { frameLock.unlock() }
         guard running, !videoPaused, !isSwitching else { return }
-        if steady != nil {
-            steady!.adapt(sent: intervalSent, replaced: intervalReplaced)
+        if steady != nil || gameRate != nil {
+            steady?.adapt(sent: intervalSent, replaced: intervalReplaced)
             intervalSent = 0; intervalReplaced = 0; longestWriteMs = 0
             wakeSenderIfNeeded()
             continueStillPicture()
@@ -1852,7 +2185,7 @@ private final class MacHostSession: NSObject, SCStreamOutput, SCStreamDelegate {
         timer.setEventHandler { [weak self] in
             guard let self = self, self.alive else { return }
             let cc = NSPasteboard.general.changeCount
-            if self.lastClipCount < 0 { self.lastClipCount = cc }
+            if self.lastClipCount < 0 || self.ownScreen != nil { self.lastClipCount = cc }
             else if cc != self.lastClipCount {
                 self.lastClipCount = cc
                 // Finder also puts the names of copied files there as text.
@@ -1890,7 +2223,7 @@ private final class MacHostSession: NSObject, SCStreamOutput, SCStreamDelegate {
         droppedInSec = 0; sentInSec = 0; highLatencyInSec = false; sentBytes = 0
         captureTimes = VideoMean(); waitTimes = VideoMean(); encodeTimes = VideoMean()
         writeTimes = VideoMean(); ackTimes = VideoMean()
-        if qualityMode == 0 && !isSwitching && !videoPaused {
+        if qualityMode == 0 && !isSwitching && !videoPaused && gameRate == nil {
             if isOwnRelay {
                 let step = ownRelayStep(from: activeTier, throughput: flow.throughput, isLimit: flow.isThroughputLimit)
                 autoCongestSecs = step == nil ? 0 : autoCongestSecs + 1
@@ -1913,16 +2246,28 @@ private final class MacHostSession: NSObject, SCStreamOutput, SCStreamDelegate {
         if let t = nextTier { reconfigureStream(SwitchRequest(tier: t)) }
     }
 
+    // Called under frameLock. The size for a choice of the viewer, 0 for automatic. now: stays if it is a good one.
+    private func level(for choice: UInt8, now: UInt8?) -> UInt8 {
+        if canGame, wantsGame > 0, choice != 4 { return GameMode.tier(choice, fast: isFastLink, wan: isWanMode, throughput: flow.throughput) }
+        if (1...6).contains(choice) { return choice }
+        if let now = now, isWanMode, (isOwnRelay ? [1, 6] : [1, 2, 3]).contains(now) { return now }
+        return automaticStart(fast: isFastLink, wan: isWanMode, own: isOwnRelay)
+    }
+
     func runReceiveLoop() {
         defer {
             stop()
             // Only this queue injects input. Finish both directions before fd reuse.
-            injector.releaseAllInputs()
+            if ownScreen == nil { injector.releaseAllInputs() }
             sendQueue.async { [fd] in Darwin.close(fd) }
         }
         while alive {
             guard let (type, p) = channel.read(), alive else { break }
             if locked({ ending }) { continue } // No more input, just wait for the viewer to hang up.
+            if ownScreen != nil { // It carries pictures and what concerns them.
+                let config: Set<UInt8> = [0x01, 0x05, 0x06, 0x08, 0x09, 0x0C, 0x0D]
+                guard [PKT_FRAME_ACK, PKT_REQ_KEYFRAME, PKT_PING].contains(type) || type == PKT_SET_CONFIG && p.first.map(config.contains) == true else { continue }
+            }
             switch type {
             case PKT_FILE: if copies?.handle(p) == false { return }
             case PKT_DROP: if drops?.handle(p) == false { return }
@@ -1933,30 +2278,34 @@ private final class MacHostSession: NSObject, SCStreamOutput, SCStreamDelegate {
                         if flow.acknowledge(seq, at: ProcessInfo.processInfo.systemUptime) {
                             ackTimes.add(flow.lastAckMs)
                             ackInterval.add(flow.lastAckMs)
+                            if let trip = flow.lastTrip, gameRate != nil {
+                                gameRate!.arrived(trip.bytes, ms: trip.ms, at: ProcessInfo.processInfo.systemUptime)
+                                curBitrate = Int32(gameRate!.value)
+                            }
                             wakeSenderIfNeeded()
                             continueStillPicture()
                         }
                     }
                 }
             case PKT_MOUSE_MOVE:
-                if p.count >= 4 { noteInput(); injector.handleMouseMove((UInt16(p[0]) << 8) | UInt16(p[1]), (UInt16(p[2]) << 8) | UInt16(p[3])) }
+                if p.count >= 4 { operated.noteInput(); injector.handleMouseMove((UInt16(p[0]) << 8) | UInt16(p[1]), (UInt16(p[2]) << 8) | UInt16(p[3])) }
             case PKT_MOUSE_BTN:
                 if p.count >= 6 {
-                    if p[1] != 0 { locked { receivedClicks &+= 1 }; expectChange() }
-                    noteInput()
+                    if p[1] != 0 { locked { receivedClicks &+= 1 }; operated.expectChange() }
+                    operated.noteInput()
                     injector.handleMouseBtn(p[0], p[1] != 0, (UInt16(p[2]) << 8) | UInt16(p[3]), (UInt16(p[4]) << 8) | UInt16(p[5]))
                 }
             case PKT_MOUSE_WHEEL:
-                if p.count >= 4 { expectChange(); noteInput(); injector.handleWheel(Int16(bitPattern: (UInt16(p[0]) << 8) | UInt16(p[1])), Int16(bitPattern: (UInt16(p[2]) << 8) | UInt16(p[3]))) }
+                if p.count >= 4 { operated.expectChange(); operated.noteInput(); injector.handleWheel(Int16(bitPattern: (UInt16(p[0]) << 8) | UInt16(p[1])), Int16(bitPattern: (UInt16(p[2]) << 8) | UInt16(p[3]))) }
             case PKT_GESTURE:
-                if let step = TrackpadGesture(payload: p) { expectChange(); noteInput(); injector.handleGesture(step) }
+                if let step = TrackpadGesture(payload: p) { operated.expectChange(); operated.noteInput(); injector.handleGesture(step) }
             case PKT_GAME_MOUSE:
-                if let step = GameMouse(payload: p) { noteInput(); injector.handleGameMouse(step) }
+                if let step = GameMouse(payload: p) { operated.noteInput(); injector.handleGameMouse(step) }
             case PKT_KEY_EVENT:
                 if p.count >= 6 {
                     let key = (UInt16(p[0]) << 8) | UInt16(p[1])
-                    if p[4] != 0, changesMuch(key) { expectChange() }
-                    noteInput(); injector.handleKey(key, p[4] != 0, (p[5] & 2) != 0)
+                    if p[4] != 0, changesMuch(key) { operated.expectChange() }
+                    operated.noteInput(); injector.handleKey(key, p[4] != 0, (p[5] & 2) != 0)
                 }
             case PKT_REQ_KEYFRAME:
                 requestKeyframe(refresh: true)
@@ -1978,7 +2327,7 @@ private final class MacHostSession: NSObject, SCStreamOutput, SCStreamDelegate {
                             autoClimbSecs = 10
                             return (activeTier, changed)
                         }
-                        let dt: UInt8 = (1...6).contains(val) ? val : isWanMode && (isOwnRelay ? [1, 6] : [1, 2, 3]).contains(ct) ? ct : automaticStart(fast: isFastLink, wan: isWanMode, own: isOwnRelay)
+                        let dt = locked { level(for: val, now: ct) }
                         // During a switch the active level is about to change.
                         if dt != ct || switching { reconfigureStream(SwitchRequest(tier: dt)) }
                         else { sendStreamInfo(); requestKeyframe() }
@@ -1989,9 +2338,15 @@ private final class MacHostSession: NSObject, SCStreamOutput, SCStreamDelegate {
                             if videoPaused { latest = nil; cached = nil; shown = nil; still = StillPicture() }
                         }
                         if val == 0 { requestKeyframe() }
-                    case 0x02: reconfigureStream(SwitchRequest(index: Int(val), refresh: true))
-                    case 0x03: reconfigureStream(SwitchRequest(index: locked { curDisplayIdx + 1 }, refresh: true))
-                    case 0x04: expectChange(); injector.triggerMacSpace(val)
+                    case 0x02:
+                        locked { pointerScreen = nil }
+                        reconfigureStream(SwitchRequest(index: Int(val), refresh: true))
+                    case 0x03: reconfigureStream(SwitchRequest(index: locked { pointerScreen = nil; return curDisplayIdx + 1 }, refresh: true))
+                    case 0x0E where p.count >= 6: movePointer(to: screenID(p.dropFirst(2)))
+                    case 0x0F where p.count >= 6:
+                        locked { pointerScreen = nil }
+                        reconfigureStream(SwitchRequest(screen: screenID(p.dropFirst(2)), refresh: true))
+                    case 0x04: operated.expectChange(); injector.triggerMacSpace(val)
                     case 0x05: reconfigureStream(SwitchRequest(refresh: true))
                     case 0x07: injector.triggerRemoteSystemAction(val)
                     case 0x0A: setAudio(val)
@@ -1999,6 +2354,12 @@ private final class MacHostSession: NSObject, SCStreamOutput, SCStreamDelegate {
                     case 0x0C:
                         locked { wantsFullColor = val != 0 }
                         reconfigureStream(SwitchRequest())
+                    case 0x0D:
+                        let next = locked { () -> UInt8? in
+                            wantsGame = val <= 2 ? val : 0
+                            return qualityMode == 4 ? nil : level(for: qualityMode, now: nil)
+                        }
+                        reconfigureStream(SwitchRequest(tier: next))
                     case 0x09 where val == 1:
                         // Opt in to timing data and ACK gating before the first video burst.
                         locked { reportMetrics = true; flow.enableFeedback() }
@@ -2024,8 +2385,7 @@ private final class MacHostSession: NSObject, SCStreamOutput, SCStreamDelegate {
         }
     }
 
-    // Tells the viewer why, so that it knows whether to come back. Takes 0.3 s at most.
-    // Tells the viewer why: 1 sent away, 2 comes back soon, 3 the screen may not be recorded.
+    // Tells the viewer why, see PKT_BYE, so that it knows whether to come back. Takes 0.3 s at most.
     func end(_ reason: UInt8) {
         locked { ending = true }
         let told = DispatchSemaphore(value: 0)
@@ -2053,10 +2413,14 @@ private final class MacHostSession: NSObject, SCStreamOutput, SCStreamDelegate {
         let owner = screens.owner
         screens = HostDisplays(mode: screens.mode, list: screens.list, owner: nil)
         excludedShieldWindows = []
+        let others = Array(sides.values), observer = screenObserver
+        sides = [:]; screenObserver = nil
         Darwin.shutdown(fd, SHUT_RDWR)
         frameLock.unlock()
+        if let observer { NotificationCenter.default.removeObserver(observer) }
+        others.forEach { $0.stop() }
         quiet?()
-        privacyShield.disable()
+        if ownScreen == nil { privacyShield.disable() }
         HostSpeaker.shared.restore(for: self)
         copies?.close(); drops?.close()
         DispatchQueue.main.async { [videoProbe] in videoProbe.close() }
@@ -2380,8 +2744,61 @@ final class MacHostServer {
         return Login(channel: channel, pin: pin, request: p.subdata(in: (1 + pinLen)..<p.count))
     }
 
+    // What the viewer asks for
+    private struct Wishes {
+        let width: Int, fps: Int, isWan: Bool, isFast: Bool
+        init(_ p: Data, own: Bool) {
+            width = Int((UInt16(p[0]) << 8) | UInt16(p[1]))
+            fps = max(5, min(60, Int(p[4])))
+            var reqBps = 8000
+            if p.count >= 7 {
+                let kb = Int((UInt16(p[5]) << 8) | UInt16(p[6]))
+                if kb >= 150 && kb <= 16000 { reqBps = kb }
+            }
+            isWan = own || reqBps <= 4500; isFast = !own && reqBps >= 16000
+        }
+        func tier(own: Bool) -> UInt8 {
+            (width > 0 && width <= 640) ? 4 : ((width > 0 && width <= 1280) ? 3 : ((width > 0 && width <= 1600) ? 2 : automaticStart(fast: isFast, wan: isWan, own: own)))
+        }
+    }
+    private func setBuffers(_ cfd: Int32, isWan: Bool) {
+        setSocketTimeouts(cfd, readSec: 12, writeSec: 5)
+        if isWan { var wb: Int32 = 64 * 1024; setsockopt(cfd, SOL_SOCKET, SO_SNDBUF, &wb, socklen_t(MemoryLayout<Int32>.size)) }
+    }
+    private func welcomeAnswer(_ w: Int, _ h: Int, _ bounds: CGRect) -> Data {
+        func word(_ value: Int) -> [UInt8] { [UInt8((value >> 8) & 0xFF), UInt8(value & 0xFF)] }
+        return Data(word(w) + word(h) + word(Int(bounds.width)) + word(Int(bounds.height))) + Data("MAC|\(hostName)".utf8)
+    }
+
+    // A further screen for the viewer that is in control, see MacHostSession.ownScreen.
+    private func admitSide(_ login: Login, own: Bool) -> Bool {
+        let channel = login.channel, cfd = channel.fd, p = login.request, id = screenID(p[20..<24])
+        lock.lock()
+        let main = activeSession, mine = !activeViewer.isEmpty && Data(p[8..<16]) == activeViewer
+        lock.unlock()
+        func refuse(_ reason: String) -> Bool { _ = channel.send(PKT_HELLO_ERR, Data(reason.utf8)); return false }
+        guard let main, mine, channel.isEncrypted else { return refuse("主屏幕还没有连上") }
+        // The main connection sees to a virtual display if there is no other.
+        guard let sources = try? HostDisplays.prepare(.system), let display = sources.list.first(where: { $0.displayID == id }) else { return refuse("这个屏幕已断开") }
+        let wishes = Wishes(p, own: own), tier = wishes.tier(own: own), bounds = CGDisplayBounds(id)
+        guard !bounds.isEmpty, !bounds.isInfinite, isEnabled, currentPin == login.pin else { return refuse("这个屏幕已断开") }
+        setBuffers(cfd, isWan: wishes.isWan)
+        let (w, h) = computeHostStreamSize(bounds: bounds, nativeWidth: nativePixelWidth(display.displayID), tier: tier)
+        guard channel.send(PKT_HELLO_OK, welcomeAnswer(w, h, bounds)) else { return false }
+        let session = MacHostSession(fd: cfd, screens: sources, streamW: w, streamH: h, fps: tier == 4 ? 60 : wishes.fps, isWan: wishes.isWan, initialTier: tier, bounds: bounds,
+                                     fast: wishes.isFast, own: own, channel: channel, side: (id, main))
+        guard main.attach(session) else { return false }
+        session.start()
+        DispatchQueue.global(qos: .userInteractive).async { [weak main] in
+            session.runReceiveLoop()
+            main?.detach(session)
+        }
+        return true
+    }
+
     // Starts the session, in place of an earlier one. If not, the caller closes the connection.
     private func admit(_ login: Login, listener: Int32, own: Bool) -> Bool {
+        if login.request.count >= 24, login.request[7] & 2 != 0 { return admitSide(login, own: own) }
         let channel = login.channel, cfd = channel.fd, p = login.request, pin = login.pin
         let above = ControlChain.read(p.dropFirst(20))
         lock.lock(); let closed = chain.isClosed(by: above); lock.unlock()
@@ -2401,16 +2818,8 @@ final class MacHostServer {
         if taken { _ = channel.send(PKT_HELLO_ERR, Data(hostTakenReason.utf8)); return false }
         if let old = prev { old.end(1); self.notifyControlled(false); usleep(120_000) }
 
-        setSocketTimeouts(cfd, readSec: 12, writeSec: 5)
-        let reqW = Int((UInt16(p[0]) << 8) | UInt16(p[1]))
-        let reqFps = max(5, min(60, Int(p[4])))
-        var reqBps = 8000
-        if p.count >= 7 {
-            let kb = Int((UInt16(p[5]) << 8) | UInt16(p[6]))
-            if kb >= 150 && kb <= 16000 { reqBps = kb }
-        }
-        let isWan = own || reqBps <= 4500, isFast = !own && reqBps >= 16000
-        if isWan { var wb: Int32 = 64 * 1024; setsockopt(cfd, SOL_SOCKET, SO_SNDBUF, &wb, socklen_t(MemoryLayout<Int32>.size)) }
+        let wishes = Wishes(p, own: own), isWan = wishes.isWan, isFast = wishes.isFast
+        setBuffers(cfd, isWan: isWan)
 
         let sources: HostDisplays
         do { sources = try HostDisplays.prepare() }
@@ -2421,8 +2830,8 @@ final class MacHostServer {
         }
         guard self.isEnabled, self.currentPin == pin else { return false }
         let display = sources.list[0]
-        let initialTier: UInt8 = (reqW > 0 && reqW <= 640) ? 4 : ((reqW > 0 && reqW <= 1280) ? 3 : ((reqW > 0 && reqW <= 1600) ? 2 : automaticStart(fast: isFast, wan: isWan, own: own)))
-        let baseFps = (initialTier == 4) ? 60 : reqFps
+        let initialTier = wishes.tier(own: own)
+        let baseFps = (initialTier == 4) ? 60 : wishes.fps
         let bounds = CGDisplayBounds(display.displayID)
         guard !bounds.isEmpty, !bounds.isInfinite else {
             _ = channel.send(PKT_HELLO_ERR, Data(HostDisplayError.unavailable.rawValue.utf8))
@@ -2430,14 +2839,7 @@ final class MacHostServer {
         }
         let (outW, outH) = computeHostStreamSize(bounds: bounds, nativeWidth: nativePixelWidth(display.displayID), tier: initialTier)
 
-        var okP = Data()
-        okP.append(UInt8((outW >> 8) & 0xFF)); okP.append(UInt8(outW & 0xFF))
-        okP.append(UInt8((outH >> 8) & 0xFF)); okP.append(UInt8(outH & 0xFF))
-        let sw = Int(bounds.width), sh = Int(bounds.height)
-        okP.append(UInt8((sw >> 8) & 0xFF)); okP.append(UInt8(sw & 0xFF))
-        okP.append(UInt8((sh >> 8) & 0xFF)); okP.append(UInt8(sh & 0xFF))
-        okP.append(Data("MAC|\(self.hostName)".utf8))
-        guard channel.send(PKT_HELLO_OK, okP) else { return false }
+        guard channel.send(PKT_HELLO_OK, welcomeAnswer(outW, outH, bounds)) else { return false }
 
         let session = MacHostSession(fd: cfd, screens: sources, streamW: outW, streamH: outH, fps: baseFps, isWan: isWan, initialTier: initialTier, bounds: bounds, fast: isFast, own: own, channel: channel)
         self.lock.lock()
@@ -2529,7 +2931,7 @@ final class H264HardwareRenderer {
         decodeAndDisplay(annexB: annexB, onNeedKeyframe: onNeedKeyframe, onProcessed: {})
     }
 
-    // hevc: H.264 otherwise. The host sends it for colours in full resolution.
+    // hevc: H.264 otherwise. The host sends it for colours in full resolution and for games.
     func decodeAndDisplay(annexB: Data, hevc: Bool = false, onNeedKeyframe: @escaping () -> Void, onProcessed: @escaping () -> Void) {
         decodeLock.lock()
         defer { onProcessed(); decodeLock.unlock() }
@@ -2545,7 +2947,7 @@ final class H264HardwareRenderer {
             return
         }
         let now = CACurrentMediaTime()
-        showsFullColor = hevc
+        showsFullColor = hevc && [kCVPixelFormatType_444YpCbCr8BiPlanarVideoRange, kCVPixelFormatType_444YpCbCr8BiPlanarFullRange].contains(CVPixelBufferGetPixelFormatType(image))
         frameLock.lock()
         decoded += 1
         decodeTotal += now - start
@@ -2800,7 +3202,10 @@ final class RemoteTileSession {
     private var leftBtnDown = false, rightBtnDown = false, midBtnDown = false
     private var heldKeys: [UInt16: Bool] = [:], gameButtons: Set<UInt8> = [] // for the main thread
     private var gameRest = (x: 0.0, y: 0.0), gameMoveDue = false, lastGameMove: TimeInterval = 0
-    private var colorMode: UInt8 = 0
+    private var colorMode: UInt8 = 0, gameSent: UInt8 = 0
+    var gameMode = false // what the user wants for this device
+    private(set) var hostModes: HostModes?
+    private static let knowsHEVC = VTIsHardwareDecodeSupported(kCMVideoCodecType_HEVC)
     private var lastBtnNx: UInt16 = 0, lastBtnNy: UInt16 = 0
     private var smallBox: (w: Int, h: Int)?, smallSizeCheck: Timer? // on the main thread
     var preferredQuality: UInt8 = 0, qualityMode: UInt8 = 4, activeTier: UInt8 = 4
@@ -2828,11 +3233,24 @@ final class RemoteTileSession {
     private(set) var isEncrypted = false
     var remotePrivacySupported = false
     var remotePrivacyActive = false
+    // What the user wants, also after a lost connection. Whether this connection has told its state, and whether it was asked for a change.
+    private var wantsPrivacy = false, privacyKnown = false, privacyAsked = false
     private(set) var copies: FileExchange?, drops: FileExchange? // main thread
     // The last change of this Mac's clipboard that both sides have, and the last text.
     var clipCount = -1, clipText = "", clipTime: TimeInterval = 0, clipFromRemote = false
     private var clipLost = false, lastFocus: TimeInterval = 0
     private var pastes = 0, waitingPaste = 0
+    // A computer with several screens has a window and a connection for each. This is the main one if screenID is nil. The
+    // others, its sides, only bring pictures: input, sound, files and the privacy screen go over the main connection.
+    let screenID: UInt32?
+    private(set) weak var main: RemoteTileSession?
+    var owner: RemoteTileSession { main ?? self }
+    var sides: [RemoteTileSession] = [], screens: RemoteScreens? // main thread, like the next two
+    var closedScreens = Set<UInt32>(), opensAnyway = false // what the user has closed, and has opened over a slow connection
+    private(set) var screenGone = false
+    private var aim: UInt32?, mark = Data() // where the host has the mouse, and what tells it whose connections these are
+    var front: RemoteTileSession { owner.sides.first { $0.popoutFocused } ?? owner }
+    var isNarrow: Bool { relayOnly || routeInfo.hasPrefix("公网中继") }
     private var heard: TimeInterval = 0, refusal: String? // only used by the session's thread
     private var player: RemoteAudioPlayer?, audioMode: UInt8 = 0
     private var channel: PacketChannel? // with sockFd, protected by sendLock
@@ -2852,7 +3270,17 @@ final class RemoteTileSession {
         knownName = self.name
         self.wanMode = wanMode; self.useSocks5 = useSocks5; self.startZoomed = startZoomed
         self.discovered = discovered; self.controller = controller
+        screenID = nil
     }
+    // A further screen of the same computer
+    init(screen id: UInt32, of main: RemoteTileSession) {
+        key = main.key; host = main.host; port = main.port; pin = main.pin
+        name = main.name; routeInfo = main.routeInfo; knownName = main.knownName
+        wanMode = main.wanMode; useSocks5 = main.useSocks5; startZoomed = true; discovered = false
+        screenID = id; self.main = main; controller = main.controller
+        relayOnly = main.relayOnly; via = main.via; preferredQuality = main.preferredQuality
+    }
+    private func setOutbound(_ active: Bool) { if screenID == nil { controller?.setOutboundActive(key: key, active: active) } }
 
     // Scans cannot find those behind a forwarded port or a name.
     var canBeFound: Bool { useSocks5 || (port == DEFAULT_PORT && host != "127.0.0.1" && inet_addr(host) != INADDR_NONE) }
@@ -2873,6 +3301,7 @@ final class RemoteTileSession {
         self.latestMetrics = nil
         self.remotePrivacySupported = false
         self.remotePrivacyActive = false
+        if !resuming { self.wantsPrivacy = false }
         self.lastRttMs = 0
         self.lastFps = 0; self.incomingFps = 0; self.skipped = 0
         self.decodeMs = nil; self.displayMs = nil
@@ -2883,8 +3312,9 @@ final class RemoteTileSession {
         self.connecting = true
         self.reconnecting = resuming
         self.connected = false
-        self.statusText = resuming ? "更新完成，正在自动重连..." : usedSavedPin ? "正在使用记住的密码连接..." : "正在验证密码并连接..."
-        controller?.setOutboundActive(key: key, active: true)
+        self.screens = nil
+        self.statusText = screenID != nil ? "正在打开这个屏幕..." : resuming ? "更新完成，正在自动重连..." : usedSavedPin ? "正在使用记住的密码连接..." : "正在验证密码并连接..."
+        setOutbound(true)
         notifyUI()
         DispatchQueue.global(qos: .userInteractive).async { [weak self] in self?.sessionLoop(gen: myGen, resuming: resuming) }
     }
@@ -2907,12 +3337,12 @@ final class RemoteTileSession {
         // Only shutdown here so sessionLoop's defer drains sendQueue and closes fd exactly once!
         if sockFd >= 0 { Darwin.shutdown(sockFd, SHUT_RDWR) }
         sendLock.unlock()
-        controller?.setOutboundActive(key: key, active: false)
+        setOutbound(false)
     }
 
     func disconnectToStandby() {
         stop()
-        remotePrivacySupported = false; remotePrivacyActive = false
+        remotePrivacySupported = false; remotePrivacyActive = false; wantsPrivacy = false
         lastFps = 0; lastRttMs = 0
         statusText = "在线待连（双击输入密码连接）"; ended = false
         notifyUI()
@@ -2928,14 +3358,14 @@ final class RemoteTileSession {
         let perf = renderer.takePerformance()
         lastFps = Int((Double(perf.displayed) / interval).rounded())
         decodeMs = perf.decodeMs; displayMs = perf.displayMs; skipped = perf.skipped
-        if controller?.focusedPopoutTile === self { lastFocus = now }
+        if controller?.focusedPopoutTile?.owner === self { lastFocus = now }
         if connected { sendPing(); checkCable(); checkRelay() }
     }
     // What was copied there belongs here while the user works with that screen. It may
     // arrive just after they have moved on to another one.
     private var takesClipboard: Bool {
         guard isPoppedOut else { return false }
-        let focus = controller?.focusedPopoutTile
+        let focus = controller?.focusedPopoutTile?.owner
         return focus == nil || focus === self || ProcessInfo.processInfo.systemUptime - lastFocus < 3
     }
     // Once a second. TCP would take several seconds to notice a pulled cable, and would
@@ -2994,7 +3424,7 @@ final class RemoteTileSession {
 
     // Follows the state of the window and the settings. Called at least once a second.
     func updateAudio() {
-        let wanted: UInt8 = connected && isEncrypted && isPoppedOut ? (controller?.soundMode ?? 0) : 0
+        let wanted: UInt8 = connected && isEncrypted && isPoppedOut && screenID == nil ? (controller?.soundMode ?? 0) : 0
         guard wanted != audioMode else { return }
         audioMode = wanted
         if connected { sendSetConfig(0x0A, wanted) }
@@ -3012,9 +3442,17 @@ final class RemoteTileSession {
         if connected { sendSetConfig(0x0C, wanted) }
     }
 
+    func updateGame() {
+        let wanted: UInt8 = connected && isPoppedOut && gameMode && hostModes?.canGame == true ? (Self.knowsHEVC ? 1 : 2) : 0
+        guard wanted != gameSent else { return }
+        gameSent = wanted
+        if connected { sendSetConfig(0x0D, wanted) }
+    }
+
     // Holds back Cmd+V while the copied files are still on their way. Returns false if
     // there is nothing to wait for.
     func pasteWhenDelivered() -> Bool {
+        if let main { return main.pasteWhenDelivered() }
         guard connected, let copies, copies.isDelivering else { return false }
         guard waitingPaste == 0 else { return true } // Pressed again, or held down.
         pastes += 1
@@ -3035,7 +3473,7 @@ final class RemoteTileSession {
     }
 
     // Clicking or typing elsewhere meanwhile would make the paste land in the wrong place.
-    func forgetPaste() { waitingPaste = 0 }
+    func forgetPaste() { owner.waitingPaste = 0 }
 
     private func makeExchanges(gen: UInt64, over link: PacketChannel) -> (copies: FileExchange, drops: FileExchange) {
         func make(_ type: UInt8) -> FileExchange {
@@ -3049,7 +3487,7 @@ final class RemoteTileSession {
             }, status: { [weak self] state in
                 DispatchQueue.main.async {
                     guard let self = self, self.isActiveGeneration(gen) else { return }
-                    self.popoutController?.showTransfer(state, lane: type)
+                    self.front.popoutController?.showTransfer(state, lane: type)
                 }
             })
         }
@@ -3121,7 +3559,7 @@ final class RemoteTileSession {
     // Hosts before 4.8 would answer an unknown level with the thumbnail.
     func sendQuality() {
         qualityPending = false
-        if Thread.isMainThread { updateColors() } // first, so that the picture starts only once
+        if Thread.isMainThread { updateColors(); updateGame() } // first, so that the picture starts only once
         let sharp = hostControl?.sharp == true
         if preferredQuality == 0 {
             if !sharp { sendSetConfig(0x01, 1) }
@@ -3150,29 +3588,73 @@ final class RemoteTileSession {
         smallSizeCheck = check
         RunLoop.main.add(check, forMode: .common)
     }
-    func sendSetConfig(_ action: UInt8, _ val: UInt8) { guard connected else { return }; sendPacket(PKT_SET_CONFIG, Data([action, val, 0, 0])) }
-    func togglePrivacyShield() { guard connected else { return }; sendSetConfig(0x0B, remotePrivacyActive ? 0 : 1) }
+    func sendSetConfig(_ action: UInt8, _ val: UInt8) {
+        if let main, [0x02, 0x03, 0x04, 0x07, 0x0A, 0x0B].contains(action) { main.sendSetConfig(action, val); return } // not about this picture
+        guard connected else { return }
+        if action == 0x02 || action == 0x03 { aim = nil } // The mouse goes along.
+        sendPacket(PKT_SET_CONFIG, Data([action, val, 0, 0]))
+    }
+    // This window goes on with another screen.
+    func show(_ id: UInt32) {
+        guard connected else { return }
+        aim = nil; screens?.current = id
+        sendPacket(PKT_SET_CONFIG, Data([0x0F, 0] + screenBytes(id)))
+    }
+    // Where the mouse belongs to now: the connection for it, told which screen is meant.
+    private func aimed() -> RemoteTileSession? {
+        let to = owner
+        guard isZoomed, to.connected else { return nil }
+        if let id = screenID ?? to.screens?.current, to.aim != id {
+            if to.aim != nil || screenID != nil { to.sendPacket(PKT_SET_CONFIG, Data([0x0E, 0] + screenBytes(id))) }
+            to.aim = id
+        }
+        return to
+    }
+    func togglePrivacyShield() {
+        if let main { main.togglePrivacyShield(); return }
+        guard connected else { return }
+        wantsPrivacy = !remotePrivacyActive; privacyAsked = true
+        sendSetConfig(0x0B, wantsPrivacy ? 1 : 0)
+    }
+    // The user cannot see the other screen, so says what has become of it.
+    private func showPrivacy(supported: Bool, active: Bool, covers: Bool, locked: Bool) {
+        let was = remotePrivacyActive, isFirst = !privacyKnown, asked = privacyAsked
+        remotePrivacySupported = supported; remotePrivacyActive = active; privacyKnown = true
+        if isFirst, wantsPrivacy, !active { // It ended with the connection that was lost.
+            privacyAsked = true
+            sendSetConfig(0x0B, 1)
+            return
+        }
+        privacyAsked = false
+        if asked || was != active {
+            front.popoutController?.showNote(active ? covers ? "隐私屏已打开：对方屏幕上的内容已隐藏" : "隐私屏已打开，但没有盖住对方的全部屏幕"
+                                       : locked ? "对方在本机解除了隐私屏，那台电脑已锁屏" : !asked ? "隐私屏已解除，对方屏幕上的内容现在可以看到" : wantsPrivacy ? "隐私屏没有打开，请再试一次" : "隐私屏已关闭", seconds: active && covers ? 3 : 5)
+        }
+        wantsPrivacy = active
+    }
     func sendPing() {
         guard connected else { return }
         var ts = UInt64(DispatchTime.now().uptimeNanoseconds).bigEndian
         sendPacket(PKT_PING, withUnsafeBytes(of: &ts) { Data($0) })
     }
     func sendMouseMove(nx: UInt16, ny: UInt16) {
-        guard connected && isZoomed else { return }
         let now = ProcessInfo.processInfo.systemUptime
-        if now - lastMoveTime < 0.006 { return }
-        lastMoveTime = now
-        sendPacket(PKT_MOUSE_MOVE, Data([UInt8(nx >> 8), UInt8(nx & 0xFF), UInt8(ny >> 8), UInt8(ny & 0xFF)]))
+        guard let to = aimed(), now - to.lastMoveTime >= 0.006 else { return }
+        to.lastMoveTime = now
+        to.sendPacket(PKT_MOUSE_MOVE, Data([UInt8(nx >> 8), UInt8(nx & 0xFF), UInt8(ny >> 8), UInt8(ny & 0xFF)]))
     }
     func sendMouseBtn(_ btn: UInt8, down: Bool, nx: UInt16, ny: UInt16) {
-        guard connected && isZoomed else { return }
-        if down { sentClicks &+= 1; forgetPaste() }
-        lastBtnNx = nx; lastBtnNy = ny
-        if btn == 0 { leftBtnDown = down } else if btn == 1 { rightBtnDown = down } else { midBtnDown = down }
-        sendPacket(PKT_MOUSE_BTN, Data([btn, down ? 1 : 0, UInt8(nx >> 8), UInt8(nx & 0xFF), UInt8(ny >> 8), UInt8(ny & 0xFF)]))
+        guard let to = aimed() else { return }
+        if down { to.sentClicks &+= 1; to.forgetPaste() }
+        to.lastBtnNx = nx; to.lastBtnNy = ny
+        if btn == 0 { to.leftBtnDown = down } else if btn == 1 { to.rightBtnDown = down } else { to.midBtnDown = down }
+        to.sendPacket(PKT_MOUSE_BTN, Data([btn, down ? 1 : 0, UInt8(nx >> 8), UInt8(nx & 0xFF), UInt8(ny >> 8), UInt8(ny & 0xFF)]))
     }
     // On the main thread. A gaming mouse reports a thousand times a second, a quarter of that is plenty.
     func sendGameMove(dx: Double, dy: Double) {
+        aimed()?.gameMove(dx: dx, dy: dy)
+    }
+    private func gameMove(dx: Double, dy: Double) {
         gameRest.x += dx; gameRest.y += dy
         guard !gameMoveDue else { return }
         let wait = lastGameMove + 0.004 - ProcessInfo.processInfo.systemUptime
@@ -3189,24 +3671,23 @@ final class RemoteTileSession {
         sendPacket(PKT_GAME_MOUSE, GameMouse.move(dx: x, dy: y).payload)
     }
     func sendGameButton(_ button: UInt8, down: Bool) {
-        guard connected && isZoomed else { return }
+        aimed()?.gameButton(button, down: down)
+    }
+    private func gameButton(_ button: UInt8, down: Bool) {
         finishGameMove() // It aims before it shoots.
         if down { sentClicks &+= 1; forgetPaste(); gameButtons.insert(button) } else { gameButtons.remove(button) }
         sendPacket(PKT_GAME_MOUSE, GameMouse.button(button, down: down).payload)
     }
     func releaseGameButtons() {
-        gameRest = (0, 0)
-        for button in gameButtons { sendGameButton(button, down: false) }
+        let to = owner
+        to.gameRest = (0, 0)
+        for button in to.gameButtons where to.connected && to.isZoomed { to.gameButton(button, down: false) }
     }
     func sendWheel(dy: Int16, dx: Int16) {
-        guard connected && isZoomed else { return }
         let udy = UInt16(bitPattern: dy), udx = UInt16(bitPattern: dx)
-        sendPacket(PKT_MOUSE_WHEEL, Data([UInt8(udy >> 8), UInt8(udy & 0xFF), UInt8(udx >> 8), UInt8(udx & 0xFF)]))
+        aimed()?.sendPacket(PKT_MOUSE_WHEEL, Data([UInt8(udy >> 8), UInt8(udy & 0xFF), UInt8(udx >> 8), UInt8(udx & 0xFF)]))
     }
-    func sendGesture(_ step: TrackpadGesture) {
-        guard connected && isZoomed else { return }
-        sendPacket(PKT_GESTURE, step.payload)
-    }
+    func sendGesture(_ step: TrackpadGesture) { aimed()?.sendPacket(PKT_GESTURE, step.payload) }
     func sendDesktopAction(_ action: DesktopAction) {
         if action.rawValue <= DesktopAction.missionControl.rawValue || hostControl?.gestures == true {
             sendSetConfig(0x04, action.rawValue)
@@ -3217,6 +3698,7 @@ final class RemoteTileSession {
         }
     }
     func sendKeyRaw(vk: UInt16, down: Bool, ext: Bool = false) {
+        if let main { main.sendKeyRaw(vk: vk, down: down, ext: ext); return }
         guard connected else { return }
         if down { heldKeys[vk] = ext } else { heldKeys[vk] = nil }
         sendPacket(PKT_KEY_EVENT, Data([UInt8(vk >> 8), UInt8(vk & 0xFF), 0, 0, down ? 1 : 0, (ext ? 1 : 0) | 2]))
@@ -3227,6 +3709,7 @@ final class RemoteTileSession {
         sendPacket(PKT_CONTROL_CHAIN, chain)
     }
     func releaseModifiers() {
+        if let main { main.releaseModifiers(); return }
         guard connected else { return }
         // Whoever leaves the window while running in a game must not run on.
         for (vk, ext) in heldKeys { sendKeyRaw(vk: vk, down: false, ext: ext) }
@@ -3241,10 +3724,19 @@ final class RemoteTileSession {
         var policy = ReconnectPolicy(resuming: resuming)
         if resuming { heard = steadyTime() }
         let viewer = Data((0..<8).map { _ in UInt8.random(in: 0...255) })
+        sendLock.lock(); self.mark = viewer; sendLock.unlock()
         var attempt: UInt32 = 0
         while true {
             attempt += 1
-            let mark = viewer + withUnsafeBytes(of: attempt.bigEndian) { Data($0) }
+            var mark = viewer + withUnsafeBytes(of: attempt.bigEndian) { Data($0) }
+            if screenID != nil { // The host only takes it as a part of the main connection.
+                var waited = false
+                while isActiveGeneration(gen), main?.connected == false { waited = true; usleep(50_000) }
+                guard let main else { return }
+                if waited { policy = ReconnectPolicy(resuming: true); heard = steadyTime() } // That time was not its own fault.
+                pin = main.pin; via = main.via; relayOnly = main.relayOnly; wanMode = main.wanMode // may have changed since
+                main.sendLock.lock(); mark = main.mark + mark.suffix(4); main.sendLock.unlock()
+            }
             let (end, status) = runConnection(gen: gen, mark: mark) { if $0 { policy.connected(at: steadyTime()) } }
             let delay = isActiveGeneration(gen) ? policy.wait(after: end, at: steadyTime(), heard: heard) : nil
             sendLock.lock()
@@ -3258,7 +3750,7 @@ final class RemoteTileSession {
             sendLock.unlock()
             guard mine else { return }
             lastFps = 0
-            controller?.setOutboundActive(key: key, active: false)
+            setOutbound(false)
             guard wanted, let delay else {
                 if wanted { statusText = status; ended = true }
                 notifyUI()
@@ -3271,7 +3763,7 @@ final class RemoteTileSession {
             let relays = useSocks5 && !relayOnly ? controller?.relays : nil, had = relays?.way(to: host, via: via) != nil
             while ProcessInfo.processInfo.systemUptime < resume, isActiveGeneration(gen), had || relays?.way(to: host, via: via) == nil { usleep(50_000) }
             guard isActiveGeneration(gen) else { return } // stop() has tidied up already.
-            controller?.setOutboundActive(key: key, active: true)
+            setOutbound(true)
         }
     }
 
@@ -3325,6 +3817,7 @@ final class RemoteTileSession {
         // Until the host has shown that it knows the PIN, its words could be anyone's.
         // They then only select one of our own messages, and nothing is forgotten.
         func refused(_ said: String, proven: Bool) -> (LinkEnd, String) {
+            if screenID != nil { return (.lost, "连接失败: \(oneLine(said, 60))") } // The main connection says what the user has to know.
             if said.contains("互控") || said.contains("正在控制") {
                 if proven && said == hostTakenReason { return (.final, "\(hostTakenReason)（双击重新连接）") }
                 let reason = said == loopReason ? loopReason : oldHostBusyReason
@@ -3372,7 +3865,7 @@ final class RemoteTileSession {
         case .refused(let reason): return refused(reason, proven: false)
         case .failed: return noAnswer
         case .unsupported:
-            if reconnecting { return noAnswer }
+            if reconnecting || screenID != nil { return noAnswer }
             guard memory.mayUsePlain(key: key, name: name) else {
                 onMain { $0.controller?.askForPlain($0, usedEncryptionBefore: mustEncrypt) }
                 return (.final, "连接失败：对方不支持加密（双击重试）")
@@ -3394,7 +3887,7 @@ final class RemoteTileSession {
         var hello = Data([UInt8(secret.count)])
         hello.append(secret)
         hello.append(contentsOf: [UInt8(reqW >> 8), UInt8(reqW & 0xFF), UInt8(reqH >> 8), UInt8(reqH & 0xFF), 60, UInt8(reqBps >> 8), UInt8(reqBps & 0xFF)])
-        if proofs != nil { hello.append(reconnecting ? 1 : 0); hello.append(mark); hello.append(controller?.hostServer.chainPayload ?? Data()) } // whether the user asked for it, and which attempt this is
+        if proofs != nil { hello.append((reconnecting ? 1 : 0) | (screenID != nil ? 2 : 0)); hello.append(mark); hello.append(screenID.map { Data(screenBytes($0)) } ?? controller?.hostServer.chainPayload ?? Data()) } // whether the user asked for it, and which attempt this is
         guard link.send(PKT_HELLO_REQ, hello), var answer = link.read() else { return noAnswer }
         var proven = false
         if let proofs, answer.0 != PKT_HELLO_ERR {
@@ -3427,7 +3920,7 @@ final class RemoteTileSession {
         statLock.lock(); frameCounter = 0; statLock.unlock()
         var decodedSeq: UInt32 = 0
         let cables = WiredInterface.active()
-        let lanes = link.isEncrypted ? makeExchanges(gen: gen, over: link) : nil
+        let lanes = link.isEncrypted && screenID == nil ? makeExchanges(gen: gen, over: link) : nil
         sendLock.lock()
         let current = alive && sessionGen == gen // The user may have cancelled meanwhile.
         if current {
@@ -3453,16 +3946,19 @@ final class RemoteTileSession {
             // What the other side knew about this connection is gone.
             self.hostControl = nil; self.latestMetrics = nil
             self.remotePrivacySupported = false; self.remotePrivacyActive = false
+            self.privacyKnown = false; self.privacyAsked = false
             self.audioMode = 0; self.secondsConnected = 0
             self.copies = lanes?.copies; self.drops = lanes?.drops
             if self.clipLost { self.clipLost = false; self.clipCount = -1; self.clipText = "" }
             self.leftBtnDown = false; self.rightBtnDown = false; self.midBtnDown = false
-            self.heldKeys = [:]; self.gameButtons = []; self.gameRest = (0, 0); self.colorMode = 0
+            self.heldKeys = [:]; self.gameButtons = []; self.gameRest = (0, 0); self.colorMode = 0; self.gameSent = 0; self.hostModes = nil
+            self.aim = nil
+            guard self.screenID == nil else { return }
             self.containerView?.videoView.forgetModifiers()
             if let p = self.pinToRemember, p == self.pin { self.controller?.saveTrustedPin(key: self.key, name: self.knownName, pin: p) }
             self.pinToRemember = nil; self.refusedPins = []
             self.controller?.rememberDevice(self)
-            if self.controller?.focusedPopoutTile === self { self.controller?.syncLocalClipboardTo(self) }
+            if self.controller?.focusedPopoutTile?.owner === self { self.controller?.syncLocalClipboardTo(self) }
         }
         sendLock.lock()
         let still = alive && sessionGen == gen
@@ -3473,7 +3969,7 @@ final class RemoteTileSession {
         let since = heard
         var useful = false
         sendSetConfig(0x09, 1)
-        DispatchQueue.main.async { [weak self] in self?.sendChain() } // It may have changed since the greeting.
+        if screenID == nil { DispatchQueue.main.async { [weak self] in self?.sendChain() } } // It may have changed since the greeting.
         // Windows hosts before 5.1 do not say what they offer. They get 1920 meanwhile.
         if isWindowsHost && preferredQuality > 4 {
             DispatchQueue.main.asyncAfter(deadline: .now() + 3) { [weak self] in
@@ -3515,6 +4011,7 @@ final class RemoteTileSession {
                 sendLock.lock(); let sound = player; sendLock.unlock()
                 sound?.play(payload)
             } else if pktType == PKT_BYE {
+                if screenID != nil { screenGone = payload.first == 4; return screenGone ? (.final, "这个屏幕已断开") : (.lost, "已断开") } // Otherwise the main connection decides.
                 switch payload.first {
                 case 2: return (.restarting, "对方已退出（双击重新连接）")
                 case 3: return (.final, "对方 Mac 停止了屏幕录制，或没有屏幕录制权限（双击重试）")
@@ -3544,9 +4041,22 @@ final class RemoteTileSession {
                 let act = (payload[1] & 2) != 0
                 DispatchQueue.main.async { [weak self] in
                     guard let self = self, self.connected, self.sessionGen == gen else { return }
-                    self.remotePrivacySupported = sup
-                    self.remotePrivacyActive = act
+                    self.showPrivacy(supported: sup, active: act, covers: payload[1] & 4 == 0, locked: payload[1] & 8 != 0)
                     self.popoutController?.updateTelemetry()
+                    self.controller?.refreshTileUI()
+                }
+            } else if pktType == PKT_SCREENS, screenID == nil, link.isEncrypted, let all = RemoteScreens(payload: payload) {
+                DispatchQueue.main.async { [weak self] in
+                    guard let self = self, self.connected, self.sessionGen == gen else { return }
+                    self.screens = all
+                    self.closedScreens.formIntersection(all.list.map(\.id)) // One that is plugged in again counts as new.
+                    self.controller?.screensChanged(self)
+                }
+            } else if pktType == PKT_HOST_MODES, let modes = HostModes(payload: payload) {
+                DispatchQueue.main.async { [weak self] in
+                    guard let self = self, self.connected, self.sessionGen == gen else { return }
+                    self.hostModes = modes
+                    self.updateGame()
                     self.controller?.refreshTileUI()
                 }
             } else if pktType == PKT_CONTROL_STATUS, let status = HostControlStatus(payload: payload) {
@@ -3727,7 +4237,7 @@ final class TileVideoView: NSView {
     required init?(coder: NSCoder) { fatalError() }
 
     // Files dropped on the big window go to Downloads on the remote Mac.
-    private func canDrop() -> Bool { session?.isPoppedOut == true && session?.connected == true && session?.drops != nil }
+    private func canDrop() -> Bool { session?.isPoppedOut == true && session?.connected == true && session?.owner.drops != nil }
     override func draggingEntered(_ sender: NSDraggingInfo) -> NSDragOperation {
         guard canDrop() else { return [] }
         session?.popoutController?.showDropHint(true)
@@ -3737,7 +4247,7 @@ final class TileVideoView: NSView {
     override func performDragOperation(_ sender: NSDraggingInfo) -> Bool {
         session?.popoutController?.showDropHint(false)
         guard canDrop(), let urls = sender.draggingPasteboard.readObjects(forClasses: [NSURL.self], options: [.urlReadingFileURLsOnly: true]) as? [URL], !urls.isEmpty else { return false }
-        session?.drops?.offer(urls, purpose: .drop)
+        session?.owner.drops?.offer(urls, purpose: .drop)
         return true
     }
     override var acceptsFirstResponder: Bool { return true }
@@ -3795,7 +4305,7 @@ final class TileVideoView: NSView {
     override func updateTrackingAreas() {
         super.updateTrackingAreas()
         if let ta = trackingArea { removeTrackingArea(ta) }
-        trackingArea = NSTrackingArea(rect: bounds, options: [.mouseMoved, .activeInKeyWindow, .inVisibleRect], owner: self, userInfo: nil)
+        trackingArea = NSTrackingArea(rect: bounds, options: [.mouseMoved, .activeInActiveApp, .inVisibleRect], owner: self, userInfo: nil)
         if let ta = trackingArea { addTrackingArea(ta) }
     }
 
@@ -3840,8 +4350,18 @@ final class TileVideoView: NSView {
         }
     }
 
+    // The pointer may be over the window with another screen of the same computer, above all while dragging. It goes on there.
+    private func viewUnder(_ event: NSEvent) -> TileVideoView {
+        guard let s = session, !s.owner.sides.isEmpty, let window = window else { return self }
+        return controller?.screenView(at: window.convertPoint(toScreen: event.locationInWindow), of: s) ?? self
+    }
+    // The first click works in the window of another screen, as it would on the computer itself.
+    private var isBeside: Bool { session?.isPoppedOut == true && session?.owner.front.popoutFocused == true && session?.owner.sides.isEmpty == false }
+    override func acceptsFirstMouse(for event: NSEvent?) -> Bool { isBeside }
+
     private func mapPointToNormalized(_ event: NSEvent) -> (UInt16, UInt16) {
-        let pt = convert(event.locationInWindow, from: nil)
+        let place = event.window.map { $0.convertPoint(toScreen: event.locationInWindow) } ?? NSEvent.mouseLocation
+        let pt = convert(event.window === window ? event.locationInWindow : window?.convertPoint(fromScreen: place) ?? .zero, from: nil)
         let cw = max(1.0, Double(bounds.width)), ch = max(1.0, Double(bounds.height))
         let sw = max(1.0, Double(session?.streamW ?? 16)), sh = max(1.0, Double(session?.streamH ?? 9))
         let wa = cw / ch, va = sw / sh
@@ -3860,20 +4380,26 @@ final class TileVideoView: NSView {
     }
     override func mouseUp(with event: NSEvent) { sendButton(0, down: false, event) }
     override func mouseDragged(with event: NSEvent) { sendMove(event) }
-    override func mouseMoved(with event: NSEvent) { if window?.isKeyWindow == true { sendMove(event) } }
+    // A window without the keyboard hears of it even where something else covers it.
+    override func mouseMoved(with event: NSEvent) {
+        guard let s = session, let window = window else { return }
+        if window.isKeyWindow || isBeside && controller?.screenView(at: window.convertPoint(toScreen: event.locationInWindow), of: s) != nil { sendMove(event) }
+    }
 
     private func sendMove(_ event: NSEvent) {
         guard let s = session, s.isPoppedOut else { return }
         if holdsMouse { s.sendGameMove(dx: event.deltaX, dy: event.deltaY); return }
-        let (nx, ny) = mapPointToNormalized(event)
-        s.sendMouseMove(nx: nx, ny: ny)
+        let view = viewUnder(event)
+        let (nx, ny) = view.mapPointToNormalized(event)
+        (view.session ?? s).sendMouseMove(nx: nx, ny: ny)
     }
     private func sendButton(_ button: UInt8, down: Bool, _ event: NSEvent) {
         guard let s = session, s.isPoppedOut else { return }
         if down { window?.makeFirstResponder(self) }
         if holdsMouse { s.sendGameButton(button == 2 ? UInt8(clamping: event.buttonNumber) : button, down: down); return }
-        let (nx, ny) = mapPointToNormalized(event)
-        s.sendMouseBtn(button, down: down, nx: nx, ny: ny)
+        let view = down ? self : viewUnder(event)
+        let (nx, ny) = view.mapPointToNormalized(event)
+        (view.session ?? s).sendMouseBtn(button, down: down, nx: nx, ny: ny)
     }
 
     // Games turn the view by the movement of the mouse. For them the pointer of this Mac stands still and is
@@ -3953,9 +4479,11 @@ final class TileVideoView: NSView {
     // The remote holds no modifiers when the big window gets the keyboard: they were
     // released when it lost it. Without this the next Ctrl press could go unnoticed.
     func forgetModifiers() { prevMods = [] }
-    override func flagsChanged(with event: NSEvent) {
+    override func flagsChanged(with event: NSEvent) { follow(event.modifierFlags) }
+    // Also after a click into the window of another screen, with a key held down.
+    func follow(_ flags: NSEvent.ModifierFlags) {
         guard let s = session, let c = controller, s.isPoppedOut else { return }
-        let cur = event.modifierFlags.intersection([.shift, .control, .option, .command])
+        let cur = flags.intersection([.shift, .control, .option, .command])
         let chg = cur.symmetricDifference(prevMods); prevMods = cur
         let mapCmdToCtrl = s.isWindowsHost && c.cmdAsCtrlForWin
         if chg.contains(.shift) { s.sendKeyRaw(vk: 0x10, down: cur.contains(.shift)) }
@@ -3982,9 +4510,12 @@ final class TileVideoView: NSView {
             case 0x14: s.releaseModifiers(); c.setQuality(3, for: s); return true
             case 0x15: s.releaseModifiers(); c.setQuality(5, for: s); return true
             case 0x17: s.releaseModifiers(); c.setQuality(6, for: s); return true
-            case 0x2E: s.releaseModifiers(); s.sendSetConfig(0x03, 0); return true
-            case 0x25 where mods.contains(.control): // Cmd+Option+L and C belong to the remote app.
+            case 0x2E: s.releaseModifiers(); c.nextScreen(s); return true
+            case 0x25 where mods.contains(.control): // Cmd+Option+L, C and Y belong to the remote app.
                 if !event.isARepeat { s.releaseModifiers(); c.toggleGameMouse(s) }
+                return true
+            case 0x10 where mods.contains(.control): // Y, for 游戏
+                if !event.isARepeat { s.releaseModifiers(); c.toggleGameMode(s) }
                 return true
             case 0x08 where mods.contains(.control):
                 if !event.isARepeat { s.releaseModifiers(); c.toggleFullColor() }
@@ -4421,7 +4952,7 @@ final class PopoutBigScreenController: NSObject, NSWindowDelegate {
     }
     @objc private func actionTransfer() {
         guard let (lane, state) = transfer else { return }
-        let exchange = lane == PKT_DROP ? session?.drops : session?.copies
+        let exchange = lane == PKT_DROP ? session?.owner.drops : session?.owner.copies
         switch state {
         case .waiting: exchange?.fetch()
         case .sending, .receiving: exchange?.cancel()
@@ -4530,20 +5061,21 @@ final class PopoutBigScreenController: NSObject, NSWindowDelegate {
             osPill.layer?.backgroundColor = NSColor(srgbRed: 0.165, green: 0.110, blue: 0.282, alpha: 1.0).cgColor
             osPill.layer?.borderColor = NSColor(srgbRed: 0.655, green: 0.545, blue: 0.980, alpha: 1.0).cgColor
         }
-        nameLabel.stringValue = s.name
-        fsNameLbl.stringValue = s.name
+        let title = s.owner.sides.isEmpty ? s.name : "屏幕 \(s.curDisplayIdx + 1) · \(s.name)", link = s.owner
+        nameLabel.stringValue = title
+        fsNameLbl.stringValue = title
         let names = s.displayNames
         let selected = s.curDisplayIdx
         let screenName = names.indices.contains(selected) ? names[selected] : ""
         let inputText: String
         if let state = s.hostControl {
             inputText = state.inputAllowed
-                ? "键鼠已授权 · 点击 \(s.sentClicks) 次，对端收到 \(state.clicks) 次"
+                ? "键鼠已授权 · 点击 \(link.sentClicks) 次，对端收到 \(link.hostControl?.clicks ?? state.clicks) 次"
                 : "仅可观看。请在被控 Mac 的「系统设置 → 隐私与安全性」中允许 LanMac Pro 控制电脑，退出并重新打开。macOS 27.3 起在「系统与 App 保护覆盖」，更早在「辅助功能」。"
         } else { inputText = "当前被控端未报告键鼠权限" }
         let safety = !s.connected ? s.statusText : s.isEncrypted ? "连接已加密" : "连接没有加密。对方是旧版本：Mac 为 5.0 之前，Windows 为 5.1 之前。"
         telePill.toolTip = [screenName, safety, inputText].joined(separator: "\n")
-        if s.remotePrivacyActive {
+        if link.remotePrivacyActive {
             let vFill = NSColor(srgbRed: 0.173, green: 0.086, blue: 0.267, alpha: 1.0)
             let vHov  = NSColor(srgbRed: 0.243, green: 0.118, blue: 0.376, alpha: 1.0)
             let vBdr  = NSColor(srgbRed: 0.659, green: 0.333, blue: 0.969, alpha: 1.0)
@@ -4563,21 +5095,21 @@ final class PopoutBigScreenController: NSObject, NSWindowDelegate {
         nameLabel.textColor = viewOnly ? TechTheme.amberText : TechTheme.textPrimary
         statusDot.backgroundColor = (viewOnly || !s.connected ? TechTheme.amberBorder : TechTheme.emeraldBorder).cgColor
         let dispTag = screenName.hasPrefix("LanMac 虚拟屏") ? " · 虚拟屏" : s.displayCount > 1 ? " · 屏\(s.curDisplayIdx + 1)/\(s.displayCount)" : ""
-        telePill.stringValue = "\(s.streamW)×\(s.streamH) · \(s.lastFps)fps · \(Int(round(s.lastRttMs)))ms\(s.renderer.showsFullColor ? " · 4:4:4" : "")\(dispTag)"
+        telePill.stringValue = "\(s.streamW)×\(s.streamH) · \(s.lastFps)fps · \(Int(round(s.lastRttMs)))ms\(s.renderer.showsFullColor ? " · 4:4:4" : "")\(s.hostModes?.isGame == true ? " · 游戏模式" : "")\(dispTag)"
         if s.hostControl?.extended == true {
             telePill.stringValue = "\(s.lastFps)fps · 虚拟扩展屏 · 切屏可看主屏"
         }
         telePill.stringValue = s.connected ? (s.isEncrypted ? "🔒 " : "未加密 · ") + telePill.stringValue : s.statusText
         qualPop.selectItem(withTag: Int(s.preferredQuality))
         let qTag = s.qualityMode == 0 ? "自动" : (s.qualityMode == 4 ? "缩略" : "手动")
-        let privTag = s.remotePrivacyActive ? " | 🛡隐私屏" : ""
+        let privTag = link.remotePrivacyActive ? " | 🛡隐私屏" : ""
         window.title = "LanMac Pro - [\(osTag)] \(s.name)\(dispTag) (\(s.streamW)×\(s.streamH) | \(qTag) | \(s.lastFps)fps | \(String(format: "%.1f", s.lastRttMs))ms | \(s.routeInfo) | \(s.isEncrypted ? "已加密" : "未加密")\(privTag) | 点×缩回宫格)"
     }
 
     @objc func actionDock() { if let s = session { controller?.dockTileBackToWall(s) } }
     @objc func actionPrivacy() { session?.togglePrivacyShield() }
     @objc func actionQual(_ sender: NSPopUpButton) { if let s = session { controller?.setQuality(UInt8(sender.selectedTag()), for: s) } }
-    @objc func actionNextDisp() { session?.sendSetConfig(0x03, 0) }
+    @objc func actionNextDisp() { if let s = session { controller?.nextScreen(s) } }
     @objc func actionFullscreen() { window.toggleFullScreen(nil) }
     @objc func actionOpsMenu(_ sender: NSButton) {
         guard let s = session, let c = controller else { return }
@@ -4586,7 +5118,7 @@ final class PopoutBigScreenController: NSObject, NSWindowDelegate {
 
     func windowShouldClose(_ sender: NSWindow) -> Bool {
         if !closingProgrammatically, let s = session {
-            controller?.dockTileBackToWall(s)
+            controller?.closeScreen(s)
             return false
         }
         return true
@@ -4595,11 +5127,12 @@ final class PopoutBigScreenController: NSObject, NSWindowDelegate {
         guard let s = session, let c = controller else { return }
         s.popoutFocused = true
         c.focusedPopoutTile = s
-        c.selectTile(s)
+        c.selectTile(s.owner)
         window.makeFirstResponder(s.containerView.videoView)
         s.containerView.videoView.forgetModifiers()
+        if !s.owner.sides.isEmpty, s.connected { s.containerView.videoView.follow(NSEvent.modifierFlags) }
         c.updateSystemShortcuts()
-        c.syncLocalClipboardTo(s)
+        c.syncLocalClipboardTo(s.owner)
     }
     func windowDidResignKey(_ notification: Notification) {
         guard let s = session else { return }
@@ -4799,6 +5332,122 @@ final class SecretField: NSSecureTextField {
     override func performKeyEquivalent(with event: NSEvent) -> Bool { editShortcut(event, in: self) || super.performKeyEquivalent(with: event) }
 }
 
+// The settings of the privacy screen, with a small one that shows them at once.
+final class PrivacyForm: NSView {
+    private(set) var style: PrivacyStyle
+    private(set) var newPicture: Data? // not saved yet
+    private let preview = PrivacyShieldView(frame: NSRect(x: 0, y: 196, width: 460, height: 250))
+    let title = PasteField(), text = PasteField(), keys = NSButton(), locks = NSButton(checkboxWithTitle: "解除后立刻锁屏（推荐）", target: nil, action: nil)
+    let background = NSPopUpButton(), note = NSTextField(labelWithString: "")
+    private let well = NSColorWell(), pick = NSButton()
+    private var recorder: Any?
+
+    init(_ style: PrivacyStyle) {
+        self.style = style
+        super.init(frame: NSRect(x: 0, y: 0, width: 460, height: 446))
+        preview.wantsLayer = true; preview.layer?.cornerRadius = 8; preview.layer?.masksToBounds = true
+        addSubview(preview)
+        func row(_ name: String, _ y: CGFloat, _ views: [(NSView, CGFloat, CGFloat)]) {
+            let label = NSTextField(labelWithString: name); label.alignment = .right
+            label.frame = NSRect(x: 0, y: y + 3, width: 62, height: 18); addSubview(label)
+            for (view, x, width) in views { view.frame = NSRect(x: x, y: y, width: width, height: 24); addSubview(view) }
+        }
+        row("标题", 160, [(title, 70, 390)]); row("说明", 130, [(text, 70, 390)])
+        row("背景", 98, [(background, 68, 110), (well, 186, 54), (pick, 184, 130)]); row("快捷键", 64, [(keys, 68, 250)])
+        locks.frame = NSRect(x: 70, y: 34, width: 390, height: 20); addSubview(locks)
+        note.frame = NSRect(x: 70, y: 6, width: 390, height: 18); note.textColor = .systemRed; addSubview(note)
+        for field in [title, text] {
+            field.lineBreakMode = .byTruncatingTail; field.usesSingleLineMode = true
+            NotificationCenter.default.addObserver(self, selector: #selector(changed), name: NSControl.textDidChangeNotification, object: field)
+        }
+        background.addItems(withTitles: ["颜色", "图片"]); background.target = self; background.action = #selector(changed)
+        well.target = self; well.action = #selector(changed)
+        pick.title = "选择图片…"; pick.bezelStyle = .rounded; pick.target = self; pick.action = #selector(choosePicture)
+        keys.bezelStyle = .rounded; keys.target = self; keys.action = #selector(record)
+        locks.target = self; locks.action = #selector(changed)
+        NSColorPanel.shared.worksWhenModal = true
+        fill()
+    }
+    required init?(coder: NSCoder) { nil }
+    deinit { if let recorder = recorder { NSEvent.removeMonitor(recorder) } }
+
+    func reset() { stopRecording(); style = PrivacyStyle(); newPicture = nil; note.stringValue = ""; fill() }
+    private func fill() {
+        title.stringValue = style.title; text.stringValue = style.text; locks.state = style.locks ? .on : .off
+        background.selectItem(at: style.usesPicture ? 1 : 0); well.color = style.background
+        show()
+    }
+    private func show() {
+        well.isHidden = style.usesPicture; pick.isHidden = !style.usesPicture
+        if recorder == nil { keys.title = "\(style.shortKeys)　点击更改" }
+        preview.style = style
+        preview.picture = style.usesPicture ? newPicture.flatMap { NSImage(data: $0) } ?? style.picture : nil
+    }
+    @objc func changed() {
+        style.title = String(title.stringValue.prefix(PrivacyStyle.maxTitle)); style.text = String(text.stringValue.prefix(PrivacyStyle.maxText))
+        style.locks = locks.state == .on; style.usesPicture = background.indexOfSelectedItem == 1
+        if let c = well.color.usingColorSpace(.sRGB) {
+            func part(_ value: CGFloat) -> UInt32 { UInt32((min(1, max(0, value)) * 255).rounded()) }
+            style.color = part(c.redComponent) << 16 | part(c.greenComponent) << 8 | part(c.blueComponent)
+        }
+        show()
+    }
+
+    @objc private func choosePicture() {
+        let panel = NSOpenPanel()
+        panel.allowedContentTypes = [.image]; panel.message = "选择隐私屏的背景图片"
+        guard panel.runModal() == .OK, let url = panel.url, let data = try? Data(contentsOf: url) else { return }
+        usePicture(data)
+    }
+    // Smaller, since photos are far larger than any screen.
+    func usePicture(_ data: Data) {
+        let options: [CFString: Any] = [kCGImageSourceCreateThumbnailFromImageAlways: true, kCGImageSourceCreateThumbnailWithTransform: true, kCGImageSourceThumbnailMaxPixelSize: 3840]
+        guard let source = CGImageSourceCreateWithData(data as CFData, nil), let image = CGImageSourceCreateThumbnailAtIndex(source, 0, options as CFDictionary),
+              let made = NSBitmapImageRep(cgImage: image).representation(using: .jpeg, properties: [.compressionFactor: 0.85]) else { note.stringValue = "这张图片打不开，请换一张"; return }
+        note.stringValue = ""; newPicture = made; show()
+    }
+
+    @objc private func record() {
+        if recorder != nil { stopRecording(); return }
+        note.stringValue = ""; keys.title = "请按下新的快捷键…"
+        recorder = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
+            guard let self = self else { return event }
+            self.take(event.keyCode, CGEventFlags(rawValue: UInt64(event.modifierFlags.rawValue)), event.charactersIgnoringModifiers) // the same bits
+            return nil
+        }
+    }
+    func stopRecording() {
+        if let recorder = recorder { NSEvent.removeMonitor(recorder) }
+        recorder = nil; show()
+    }
+    func take(_ keyCode: UInt16, _ held: CGEventFlags, _ characters: String?) {
+        if let problem = PrivacyStyle.problem(flags: held) {
+            if keyCode == 0x35 { note.stringValue = ""; stopRecording() } else { note.stringValue = problem }
+            return
+        }
+        note.stringValue = ""
+        style.keyCode = keyCode; style.keyName = PrivacyStyle.name(of: keyCode, characters)
+        style.flags = PrivacyStyle.modifiers.reduce(0) { held.contains($1.flag) ? $0 | $1.flag.rawValue : $0 }
+        stopRecording()
+    }
+
+    // False if something is missing, and the note says what.
+    func save() -> Bool {
+        stopRecording(); changed()
+        style.title = style.title.trimmingCharacters(in: .whitespacesAndNewlines); style.text = style.text.trimmingCharacters(in: .whitespacesAndNewlines)
+        if style.title.isEmpty { style.title = PrivacyStyle().title }
+        if style.usesPicture {
+            guard let file = PrivacyStyle.pictureFile, newPicture != nil || FileManager.default.fileExists(atPath: file.path) else { note.stringValue = "请先选择一张图片"; return false }
+            do {
+                try FileManager.default.createDirectory(at: file.deletingLastPathComponent(), withIntermediateDirectories: true)
+                try newPicture?.write(to: file, options: .atomic)
+            } catch { note.stringValue = "图片没能保存：\(error.localizedDescription)"; return false }
+        }
+        style.save()
+        return true
+    }
+}
+
 // MARK: - Unified App Controller (Auto-Role Switching Host + Controller!)
 final class UnifiedAppController: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMenuItemValidation {
     let hostServer = MacHostServer()
@@ -4840,11 +5489,14 @@ final class UnifiedAppController: NSObject, NSApplicationDelegate, NSWindowDeleg
     private lazy var systemGestures = SystemGestures { [weak self] in self?.focusedPopoutTile?.sendDesktopAction($0) }
     private var forwardGestures = UserDefaults.standard.object(forKey: "forwardSystemGestures") as? Bool ?? true
     private var forwardShortcuts = UserDefaults.standard.object(forKey: "forwardSystemShortcuts") as? Bool ?? true
+    private var separateScreens = UserDefaults.standard.object(forKey: "separateScreens") as? Bool ?? true
     private var playSound = UserDefaults.standard.object(forKey: "playRemoteSound") as? Bool ?? true
     private var muteRemote = UserDefaults.standard.object(forKey: "muteRemoteSpeaker") as? Bool ?? true
     var soundMode: UInt8 { playSound ? (muteRemote ? 1 : 2) : 0 } // as sent to the host
     private var wantsFullColor = UserDefaults.standard.bool(forKey: "fullColor"), showsFullColor: Bool? // nil until this Mac has been tried
     var fullColor: Bool { wantsFullColor && showsFullColor == true }
+    private var directory = MeshDirectory()
+    private let directoryLock = NSLock()
     var gridLayoutMode = 0
     var hostAllowed = true
     var isMinimized = false
@@ -4918,6 +5570,7 @@ final class UnifiedAppController: NSObject, NSApplicationDelegate, NSWindowDeleg
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         let atLogin = LoginItem.didLaunchApp
+        PrivacyStyle.folder = Self.meshFolder
         HostSpeaker.shared.restoreAll() // in case the last run ended while this Mac was silenced
         DispatchQueue.global(qos: .utility).async { FileExchange.removeOldFiles() }
         NSApp.setActivationPolicy(.regular)
@@ -4926,6 +5579,9 @@ final class UnifiedAppController: NSObject, NSApplicationDelegate, NSWindowDeleg
         tryFullColor()
         // Nobody asked for the window after a restart. Stay out of the way.
         if atLogin { window.miniaturize(nil) } else { NSApp.activate(ignoringOtherApps: true) }
+        if AppInstaller.isInstalled(Bundle.main.bundleURL) { // The old version may still be needed at first, see relaunch.
+            DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + 60) { AppInstaller.hidePrevious() }
+        }
         if AppInstaller.isInstalled(Bundle.main.bundleURL), let wanted = UserDefaults.standard.object(forKey: LoginItem.requestKey) as? Bool {
             UserDefaults.standard.removeObject(forKey: LoginItem.requestKey)
             if wanted { try? LoginItem.set(true) }
@@ -4988,7 +5644,7 @@ final class UnifiedAppController: NSObject, NSApplicationDelegate, NSWindowDeleg
 
         statsTimer = Timer.scheduledTimer(withTimeInterval: 1.0, repeats: true) { [weak self] _ in
             guard let self = self else { return }
-            for t in self.tiles { t.takeFpsAndPing() }
+            for t in self.tiles { ([t] + t.sides).forEach { $0.takeFpsAndPing() } }
             self.performance?.update()
             self.refreshTileUI()
             self.updateSystemShortcuts() // The connection or the visible desktop may have changed.
@@ -5038,9 +5694,7 @@ final class UnifiedAppController: NSObject, NSApplicationDelegate, NSWindowDeleg
         do {
             try AppInstaller.relaunch(app, arguments: rawArgs, previous: previous)
             // Hosts before 5.0 cannot tell a viewer that comes back by itself from a new one.
-            ResumedScreen.leave(tiles.filter { ($0.connected || $0.reconnecting) && $0.isEncrypted }.map {
-                ResumedScreen(key: $0.key, name: $0.name, knownName: $0.knownName, pin: $0.pin, route: $0.routeInfo, wan: $0.wanMode, relay: $0.relayOnly, big: $0.isPoppedOut, quality: $0.preferredQuality, via: $0.via)
-            })
+            ResumedScreen.leave(tiles.filter { ($0.connected || $0.reconnecting) && $0.isEncrypted }.map { screen($0, at: $0.key) })
             relaunching = true
             menuForceQuit()
             exit(0) // Older systems refuse to quit while an alert is open.
@@ -5094,7 +5748,13 @@ final class UnifiedAppController: NSObject, NSApplicationDelegate, NSWindowDeleg
     }
 
     func validateMenuItem(_ item: NSMenuItem) -> Bool {
+        if item.action == #selector(menuToggleScreens(_:)) { item.state = separateScreens ? .on : .off; return true }
         if item.action == #selector(menuToggleFullColor(_:)) { item.state = wantsFullColor ? .on : .off; return true }
+        if item.action == #selector(menuToggleGameMode(_:)) {
+            let t = item.representedObject as? RemoteTileSession ?? focusedPopoutTile
+            item.state = t?.gameMode == true ? .on : .off
+            return t?.isPoppedOut == true && (t?.gameMode == true || t?.hostModes?.canGame == true)
+        }
         if item.action == #selector(menuToggleGameMouse(_:)) {
             let t = item.representedObject as? RemoteTileSession ?? focusedPopoutTile
             item.state = t?.containerView.videoView.holdsMouse == true ? .on : .off
@@ -5314,6 +5974,7 @@ final class UnifiedAppController: NSObject, NSApplicationDelegate, NSWindowDeleg
         gridMenu.addItem(.separator())
         gridMenu.addItem(withTitle: "切换：允许 / 暂停其他设备控制本机", action: #selector(actionToggleHost), keyEquivalent: "")
         gridMenu.addItem(withTitle: "🔑 查看 / 修改本机被控密码...", action: #selector(actionEditHostPin), keyEquivalent: "")
+        gridMenu.addItem(withTitle: "🛡 本机的隐私屏设置…", action: #selector(menuPrivacySettings), keyEquivalent: "")
         let cmdMapItem = NSMenuItem(title: "控制 Windows 时 ⌘ 映射为 Ctrl（⌘+C/V 复制粘贴）", action: #selector(menuToggleCmdMap(_:)), keyEquivalent: "")
         cmdMapItem.state = .on; gridMenu.addItem(cmdMapItem)
         gridMenu.addItem(.separator())
@@ -5328,6 +5989,7 @@ final class UnifiedAppController: NSObject, NSApplicationDelegate, NSWindowDeleg
         ctlMenu.addItem(withTitle: "1600 高清 (Ctrl+Option+2)", action: #selector(menuQual1600), keyEquivalent: "")
         ctlMenu.addItem(withTitle: "1280 流畅 (Ctrl+Option+3)", action: #selector(menuQual1280), keyEquivalent: "")
         ctlMenu.addItem(withTitle: "🎨 专业色彩 4:4:4 (Ctrl+Option+C)", action: #selector(menuToggleFullColor(_:)), keyEquivalent: "")
+        ctlMenu.addItem(withTitle: "🕹 游戏模式：60 帧优先 (Ctrl+Option+Y)", action: #selector(menuToggleGameMode(_:)), keyEquivalent: "")
         ctlMenu.addItem(withTitle: "🎮 游戏鼠标 (Ctrl+Option+L)", action: #selector(menuToggleGameMouse(_:)), keyEquivalent: "")
         ctlMenu.addItem(.separator())
         let hostDisplayMenu = NSMenu(title: "本机被控显示器")
@@ -5340,7 +6002,8 @@ final class UnifiedAppController: NSObject, NSApplicationDelegate, NSWindowDeleg
         }
         let hostItem = ctlMenu.addItem(withTitle: "本机被控显示器（下次连接生效）", action: nil, keyEquivalent: "")
         hostItem.submenu = hostDisplayMenu
-        ctlMenu.addItem(withTitle: "切换下一块屏幕 (Ctrl+Option+M)", action: #selector(menuNextDisplay(_:)), keyEquivalent: "")
+        ctlMenu.addItem(withTitle: "对方有多个屏幕时，每个屏幕一个窗口", action: #selector(menuToggleScreens(_:)), keyEquivalent: "")
+        ctlMenu.addItem(withTitle: "下一个屏幕 (Ctrl+Option+M)", action: #selector(menuNextDisplay(_:)), keyEquivalent: "")
         ctlMenu.addItem(withTitle: "← 上一个虚拟桌面 (Ctrl+Option+[)", action: #selector(menuPrevSpace(_:)), keyEquivalent: "")
         ctlMenu.addItem(withTitle: "→ 下一个虚拟桌面 (Ctrl+Option+])", action: #selector(menuNextSpace(_:)), keyEquivalent: "")
         ctlMenu.addItem(withTitle: "↑ 任务视图 / 调度中心 (Ctrl+Option+↑)", action: #selector(menuTaskView(_:)), keyEquivalent: "")
@@ -5500,25 +6163,36 @@ final class UnifiedAppController: NSObject, NSApplicationDelegate, NSWindowDeleg
             DispatchQueue.main.async { self.lanScanBusy = false; self.showLanHosts(replies) }
         }
     }
-    private func isBusy(_ key: String) -> Bool { tiles.contains { $0.key == key && ($0.connected || $0.connecting) } }
+    // One that tries in vain to connect again may well be at another address by now.
+    private func isBusy(_ key: String) -> Bool { tiles.contains { $0.key == key && ($0.connected || ($0.connecting && !$0.reconnecting)) } }
+    private func screen(_ t: RemoteTileSession, at key: String) -> ResumedScreen {
+        ResumedScreen(key: key, name: t.name, knownName: t.knownName, pin: t.pin, route: t.routeInfo, wan: t.wanMode, relay: t.relayOnly, big: t.isPoppedOut, quality: t.preferredQuality, via: t.via)
+    }
     private func relocate(_ moves: [KnownDevices.Move]) {
         let pins = moves.map { loadTrustedPin(key: $0.from.key, name: $0.from.name) }
         let shown = moves.filter { move in tiles.contains { $0.key == move.from.key } }
+        let waiting = moves.compactMap { move in tiles.first { $0.key == move.from.key && $0.reconnecting }.map { screen($0, at: move.to.key) } }
         for move in moves { clearTrustedPin(key: move.from.key, name: "") } // Another computer may have that address now.
         for tile in tiles where shown.contains(where: { $0.from.key == tile.key }) { removeTile(tile) }
         for (move, pin) in zip(moves, pins) { saveTrustedPin(key: move.to.key, name: move.to.name, pin: pin) }
         for move in shown {
             if let tile = tiles.first(where: { $0.key == move.to.key }) { removeTile(tile) }
-            showKnown(move.to)
+            if let screen = waiting.first(where: { $0.key == move.to.key }) { resume(screen) } else { showKnown(move.to) }
         }
     }
     // Before the peers get their tiles.
     private func followMesh(_ peers: [MeshPeer]) {
         let before = known
+        for old in known.tidyMesh(peers, busy: isBusy) {
+            clearTrustedPin(key: old.key, name: "")
+            for tile in tiles where tile.key == old.key { removeTile(tile) }
+        }
         relocate(known.followMesh(peers, busy: isBusy))
         if known != before { known.save(to: .standard) }
         for tile in tiles where tile.useSocks5 && tile.name != tile.host && !isBusy(tile.key) {
-            guard let peer = peers.first(where: { $0.ip == tile.key }), ![peer.name, tile.name].contains(MeshPeer.nameless(tile.key)), meshName(peer.name) != meshName(tile.name) else { continue }
+            guard let peer = peers.first(where: { $0.ip == tile.key }), ![peer.name, tile.name].contains(MeshPeer.nameless(tile.key)) else { continue }
+            // Another computer has the address now.
+            if let id = peer.id, let mine = tile.hostID { if id == mine { continue } } else if meshName(peer.name) == meshName(tile.name) { continue }
             clearTrustedPin(key: tile.key, name: "")
             removeTile(tile)
         }
@@ -5649,6 +6323,14 @@ final class UnifiedAppController: NSObject, NSApplicationDelegate, NSWindowDeleg
         for t in tiles where t.isPoppedOut && !t.connected && !t.connecting {
             dockTileBackToWall(t)
         }
+        for t in tiles where t.connected {
+            for side in t.sides where !side.connected && !side.connecting { // It has given up, or the screen is gone.
+                closeSide(side)
+                guard !side.screenGone, let id = side.screenID, t.screens?.list.contains(where: { $0.id == id }) == true else { continue }
+                t.closedScreens.insert(id)
+                t.popoutController?.showNote("对方的另一个屏幕没能打开。按 ⌃⌥M 再试一次", seconds: 5)
+            }
+        }
         refreshTileUI()
     }
 
@@ -5754,23 +6436,15 @@ final class UnifiedAppController: NSObject, NSApplicationDelegate, NSWindowDeleg
         selectTile(tile)
 
         if tile.isPoppedOut, let pop = tile.popoutController {
+            for side in tile.sides { side.popoutController?.window.orderFront(nil) }
             if pop.window.isMiniaturized { pop.window.deminiaturize(nil) }
             pop.window.makeKeyAndOrderFront(nil)
             pop.window.makeFirstResponder(tile.containerView.videoView)
             return
         }
 
-        let pop = PopoutBigScreenController(session: tile, controller: self, cascadeIdx: popoutCascadeIdx)
-        popoutCascadeIdx += 1
-        tile.popoutController = pop
-        tile.isPoppedOut = true
-        tile.isZoomed = true
-        tile.popoutMinimized = false
-        tile.isPaused = false
-        tile.containerView.isPoppedOut = true
-
-        // Zero-flash live reparenting of AVSampleBufferDisplayLayer view into Big-Screen window!
-        pop.attachVideoView(tile.containerView.videoView)
+        tile.closedScreens = []; tile.opensAnyway = false
+        let pop = openWindow(for: tile)
 
         // Upgrade ONLY this device to full 1920@60fps (NEVER pauses other open Big Screens!)
         if tile.connected {
@@ -5784,13 +6458,25 @@ final class UnifiedAppController: NSObject, NSApplicationDelegate, NSWindowDeleg
         pop.window.makeFirstResponder(tile.containerView.videoView)
         layoutWall()
         refreshTileUI()
+        if tile.connected { screensChanged(tile) } // Otherwise the host says so soon.
     }
+    private func openWindow(for tile: RemoteTileSession) -> PopoutBigScreenController {
+        let pop = PopoutBigScreenController(session: tile, controller: self, cascadeIdx: popoutCascadeIdx)
+        popoutCascadeIdx += 1
+        tile.popoutController = pop
+        tile.isPoppedOut = true
+        tile.isZoomed = true
+        tile.popoutMinimized = false
+        tile.isPaused = false
+        tile.containerView.isPoppedOut = true
 
-    // Shrink ONLY this Big-Screen window back into the Surveillance Wall (NEVER disconnects!)
-    func dockTileBackToWall(_ tile: RemoteTileSession) {
-        guard tile.isPoppedOut else { return }
+        // Zero-flash live reparenting of AVSampleBufferDisplayLayer view into Big-Screen window!
+        pop.attachVideoView(tile.containerView.videoView)
+        return pop
+    }
+    private func closeWindow(of tile: RemoteTileSession) {
         tile.containerView.videoView.holdMouse(false)
-        tile.releaseModifiers()
+        if focusedPopoutTile === tile || tile.owner.sides.isEmpty { tile.releaseModifiers() }
         if focusedPopoutTile === tile { focusedPopoutTile = nil }
 
         tile.isPoppedOut = false
@@ -5812,6 +6498,15 @@ final class UnifiedAppController: NSObject, NSApplicationDelegate, NSWindowDeleg
             pop.window.orderOut(nil)
             pop.window.close()
         }
+    }
+
+    // Shrink ONLY this Big-Screen window back into the Surveillance Wall (NEVER disconnects!)
+    // The windows of all screens of a computer belong together.
+    func dockTileBackToWall(_ screen: RemoteTileSession) {
+        let tile = screen.owner
+        guard tile.isPoppedOut else { return }
+        for side in tile.sides { closeSide(side) }
+        closeWindow(of: tile)
 
         updateSystemShortcuts()
         applyAutoPausePolicy(for: tile)
@@ -5821,6 +6516,112 @@ final class UnifiedAppController: NSObject, NSApplicationDelegate, NSWindowDeleg
             window.makeKeyAndOrderFront(nil)
             window.makeFirstResponder(contentView)
         }
+    }
+
+    // MARK: A window for each screen of a computer
+
+    // The host has said which screens there are, or the big window has just been opened. Windows stay while a connection is
+    // being restored.
+    func screensChanged(_ t: RemoteTileSession) {
+        guard t.connected else { return }
+        var wanted = t.isPoppedOut && separateScreens ? t.screens?.others(closed: t.closedScreens) ?? [] : []
+        let fresh = wanted.filter { screen in !t.sides.contains { $0.screenID == screen.id } }
+        let isAlone = NSScreen.screens.count == 1 && t.popoutController?.window.styleMask.contains(.fullScreen) == true
+        if !fresh.isEmpty, !t.opensAnyway, t.isNarrow || isAlone { // It would take the bandwidth, or lead away from the full screen.
+            wanted.removeAll { screen in fresh.contains(screen) }
+            t.popoutController?.showNote("对方还有 \(fresh.count) 个屏幕\(t.isNarrow ? "。公网中继带宽小，没有自动打开" : "")，按 ⌃⌥M 打开", seconds: 6)
+        }
+        for side in t.sides where !wanted.contains(where: { $0.id == side.screenID }) { closeSide(side) }
+        let new = wanted.filter { fresh.contains($0) }.map { openSide($0.id, of: t) }
+        guard !new.isEmpty else { return }
+        placeWindows(of: t, new: new)
+        // The window that is being used keeps the keyboard.
+        for side in new { side.popoutController?.window.orderFront(nil) }
+        if t.popoutController?.window.isMiniaturized == false, focusedPopoutTile == nil || focusedPopoutTile === t { t.popoutController?.window.makeKeyAndOrderFront(nil) }
+        refreshTileUI()
+    }
+    private func openSide(_ id: UInt32, of t: RemoteTileSession) -> RemoteTileSession {
+        let side = RemoteTileSession(screen: id, of: t)
+        side.containerView = TileContainerView(session: side, controller: self)
+        side.curDisplayIdx = t.screens?.list.firstIndex { $0.id == id } ?? 0 // until the host says so
+        t.sides.append(side)
+        _ = openWindow(for: side)
+        side.connectWithPin(t.pin, resuming: true)
+        return side
+    }
+    private func closeSide(_ side: RemoteTileSession) {
+        let t = side.owner, hadKeys = focusedPopoutTile === side
+        side.stop()
+        closeWindow(of: side)
+        t.sides.removeAll { $0 === side }
+        if hadKeys, let next = t.popoutController?.window, !next.isMiniaturized { next.makeKeyAndOrderFront(nil) }
+        updateSystemShortcuts()
+    }
+    // On another display of this Mac if there is one, otherwise next to each other, as the screens stand over there.
+    private func placeWindows(of t: RemoteTileSession, new: [RemoteTileSession]) {
+        guard let window = t.popoutController?.window, let home = window.screen ?? NSScreen.main else { return }
+        let others = NSScreen.screens.filter { $0 != home }.sorted { $0.frame.minX < $1.frame.minX }
+        let order = t.screens?.inOrder ?? []
+        func place(_ s: RemoteTileSession) -> Int { order.firstIndex(of: s.screenID ?? t.screens?.current ?? 0) ?? 0 }
+        if !others.isEmpty {
+            for (i, side) in t.sides.enumerated() where new.contains(where: { $0 === side }) {
+                guard let w = side.popoutController?.window else { continue }
+                let room = others[i % others.count].visibleFrame, size = NSSize(width: min(w.frame.width, room.width - 40), height: min(w.frame.height, room.height - 40))
+                w.setFrame(NSRect(x: room.midX - size.width / 2, y: room.midY - size.height / 2, width: size.width, height: size.height), display: true)
+            }
+            return
+        }
+        let all = ([t] + t.sides).sorted { place($0) < place($1) }, room = home.visibleFrame, width = floor(room.width / CGFloat(all.count))
+        // They overlap where there is no room. A window that fills the display on purpose stays as it is.
+        guard width >= window.minSize.width, new.count == t.sides.count, !window.styleMask.contains(.fullScreen), !window.isZoomed else { return }
+        for (i, s) in all.enumerated() {
+            guard let w = s.popoutController?.window else { continue }
+            let shape = CGFloat(s === t ? t.streamH : 9) / CGFloat(max(1, s === t ? t.streamW : 16))
+            let height = min(room.height, max(window.minSize.height, w.frameRect(forContentRect: NSRect(x: 0, y: 0, width: width, height: width * shape + 40)).height))
+            w.setFrame(NSRect(x: room.minX + CGFloat(i) * width, y: room.midY - height / 2, width: width, height: height), display: true)
+        }
+    }
+    // The user has closed the window of one screen. The others stay.
+    func closeScreen(_ s: RemoteTileSession) {
+        let t = s.owner
+        if let id = s.screenID {
+            t.closedScreens.insert(id)
+            closeSide(s)
+            t.popoutController?.showNote("已关闭一个屏幕的窗口，按 ⌃⌥M 重新打开", seconds: 4)
+        } else if let heir = t.sides.first, let id = heir.screenID, let shown = t.screens?.current, t.connected { // The main connection goes on with that one.
+            let frame = heir.popoutController?.window.frame, isBig = heir.popoutController?.window.styleMask.contains(.fullScreen) == true
+            t.closedScreens.insert(shown)
+            closeSide(heir)
+            t.show(id)
+            if let frame, !isBig, t.popoutController?.window.styleMask.contains(.fullScreen) == false { t.popoutController?.window.setFrame(frame, display: true) }
+            t.popoutController?.showNote("已关闭一个屏幕的窗口，按 ⌃⌥M 重新打开", seconds: 4)
+        } else { dockTileBackToWall(t) }
+        refreshTileUI()
+    }
+    // Opens what is closed, otherwise goes to the window of the next one. Without separate windows this one shows the next.
+    func nextScreen(_ s: RemoteTileSession) {
+        let t = s.owner
+        guard separateScreens, t.isPoppedOut, let screens = t.screens, !screens.others().isEmpty else { t.sendSetConfig(0x03, 0); return }
+        if t.sides.count < screens.others().count {
+            t.closedScreens = []; t.opensAnyway = true
+            screensChanged(t)
+            return
+        }
+        let order = screens.inOrder, all = [t] + t.sides
+        guard let here = order.firstIndex(of: s.screenID ?? screens.current) else { return }
+        let next = order[(here + 1) % order.count]
+        guard let window = all.first(where: { ($0.screenID ?? screens.current) == next })?.popoutController?.window else { return }
+        if window.isMiniaturized { window.deminiaturize(nil) }
+        window.makeKeyAndOrderFront(nil)
+    }
+    func screenView(at point: NSPoint, of s: RemoteTileSession) -> TileVideoView? {
+        let number = NSWindow.windowNumber(at: point, belowWindowWithWindowNumber: 0)
+        return ([s.owner] + s.owner.sides).first { $0.connected && $0.popoutController?.window.windowNumber == number }?.containerView.videoView
+    }
+    @objc func menuToggleScreens(_ sender: Any?) {
+        separateScreens.toggle()
+        UserDefaults.standard.set(separateScreens, forKey: "separateScreens")
+        for t in tiles where t.isPoppedOut { t.closedScreens = []; screensChanged(t) }
     }
 
     func dockAllPopouts() {
@@ -5921,8 +6722,14 @@ final class UnifiedAppController: NSObject, NSApplicationDelegate, NSWindowDeleg
     }
 
     func refreshTileUI() {
+        for side in tiles.flatMap(\.sides) {
+            side.name = side.owner.name; side.routeInfo = side.owner.routeInfo
+            side.updateColors(); side.updateGame()
+            side.containerView.videoView.updateStatusOverlay()
+            side.popoutController?.updateTelemetry()
+        }
         for t in tiles {
-            t.updateAudio(); t.updateColors()
+            t.updateAudio(); t.updateColors(); t.updateGame()
             let isSel = (t === selectedTile)
             let hdr = t.containerView.headerView
             hdr.layer?.backgroundColor = (isSel ? TechTheme.hdrSelected : TechTheme.hdrNormal).cgColor
@@ -6085,7 +6892,7 @@ final class UnifiedAppController: NSObject, NSApplicationDelegate, NSWindowDeleg
         let cleanChars = rawName.map { ($0 == " " || $0 == "/" || $0 == ":" || $0 == "@" || $0 == "\"" || $0 == "\\") ? Character("-") : $0 }
         var macName = String(cleanChars.prefix(30))
         if macName.isEmpty { macName = "Mac-Host" }
-        let toml = meshConfig(hostname: macName, network: identity.name, secret: identity.secret, relayOnly: etRelayOnly)
+        let toml = meshConfig(hostname: macName, network: identity.name, secret: identity.secret, relayOnly: etRelayOnly, instance: meshInstance(of: MacHostServer.hostID))
         do {
             try toml.write(to: tomlUrl, atomically: true, encoding: .utf8)
             try? FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: tomlUrl.path)
@@ -6240,6 +7047,22 @@ final class UnifiedAppController: NSObject, NSApplicationDelegate, NSWindowDeleg
                 showMessage("没能保存公网组网设置", error.localizedDescription)
                 return
             }
+        }
+    }
+
+    @objc func menuPrivacySettings() {
+        let form = PrivacyForm(.load())
+        while true {
+            let alert = NSAlert()
+            alert.messageText = "本机的隐私屏"
+            alert.informativeText = "其他电脑控制这台 Mac 并开启隐私屏时，这台的屏幕会这样显示。要改另一台的，请在那台上设置。\n解除快捷键会一直显示在屏幕上。"
+            alert.addButton(withTitle: "保存"); alert.addButton(withTitle: "取消"); alert.addButton(withTitle: "恢复默认")
+            alert.accessoryView = form
+            let answer = alert.runModal()
+            form.stopRecording()
+            if NSColorPanel.sharedColorPanelExists { NSColorPanel.shared.close() }
+            if answer == .alertThirdButtonReturn { form.reset(); continue }
+            if answer != .alertFirstButtonReturn || form.save() { return }
         }
     }
 
@@ -6522,16 +7345,21 @@ final class UnifiedAppController: NSObject, NSApplicationDelegate, NSWindowDeleg
 
     // Blocking. Nil if the tunnel process does not answer.
     private func queryMeshPeers() -> (local: String, peers: [MeshPeer])? {
+        guard let table = askMesh([]) else { return nil }
+        directoryLock.lock(); defer { directoryLock.unlock() }
+        return directory.read(table, me: MacHostServer.hostID) { askMesh(["-v"]) }
+    }
+    private func askMesh(_ options: [String]) -> Data? {
         let proc = Process()
         proc.executableURL = URL(fileURLWithPath: easyTierBinaryDir() + "/easytier-cli")
-        proc.arguments = ["-p", "127.0.0.1:15888", "-o", "json", "peer"]
+        proc.arguments = ["-p", "127.0.0.1:15888"] + options + ["-o", "json", "peer"]
         let pipe = Pipe()
         proc.standardOutput = pipe
         proc.standardError = FileHandle.nullDevice
         do { try proc.run() } catch { return nil }
         let data = pipe.fileHandleForReading.readDataToEndOfFile()
         proc.waitUntilExit()
-        return proc.terminationStatus == 0 ? MeshPeer.parse(data) : nil
+        return proc.terminationStatus == 0 ? data : nil
     }
 
     func refreshWanPeers() {
@@ -6565,19 +7393,24 @@ final class UnifiedAppController: NSObject, NSApplicationDelegate, NSWindowDeleg
                 self.relays.look(missing: peers.contains { $0.relayed && self.relays.way(to: $0.ip) == nil })
                 // Those that the public servers have lost sight of.
                 var peers = peers
-                for way in self.relays.found where !peers.contains(where: { $0.ip == way.address }) { peers.append(MeshPeer(ip: way.address, name: way.name, relayed: true, latencyMs: way.ms)) }
+                for way in self.relays.found where way.id != MacHostServer.hostID && !peers.contains(where: { $0.ip == way.address || ($0.id != nil && $0.id == way.id) }) {
+                    peers.append(MeshPeer(ip: way.address, name: way.name, relayed: true, latencyMs: way.ms, id: way.id))
+                }
                 if self.isMinimized { return }
                 self.followMesh(peers)
                 // One that is also on the local network is better reached there.
                 let twins = Set(peers.filter { peer in
-                    peers.filter { meshName($0.name) == meshName(peer.name) }.count == 1
-                        && self.tiles.contains { !$0.useSocks5 && $0.isOnline && meshName($0.name) == meshName(peer.name) }
+                    let here = self.tiles.filter { !$0.useSocks5 && $0.isOnline }
+                    if let id = peer.id, here.contains(where: { $0.hostID == id }) { return true }
+                    return peers.filter { meshName($0.name) == meshName(peer.name) }.count == 1
+                        && here.contains { meshName($0.name) == meshName(peer.name) && (peer.id == nil || $0.hostID == nil) }
                 }.map(\.ip))
-                for peer in peers where !self.removed.contains(peer.ip) {
+                for peer in peers where !self.removed.contains(peer.ip) && !self.removed.contains(peer.id ?? "") {
                     if twins.contains(peer.ip) && !self.tiles.contains(where: { $0.key == peer.ip }) { continue }
                     if !self.tiles.contains(where: { $0.key == peer.ip }) { self.makeRoomForFound() }
                     // STANDBY ONLY (autoConnect: false): zero auto-connect, zero multi-machine storm!
-                    self.addOrGetTile(ip: peer.ip, name: peer.name, pin: "", wanMode: true, routeInfo: self.routeText(peer), startZoomed: false, autoConnect: false)
+                    let tile = self.addOrGetTile(ip: peer.ip, name: peer.name, pin: "", wanMode: true, routeInfo: self.routeText(peer), startZoomed: false, autoConnect: false)
+                    if let id = peer.id { tile?.hostID = id }
                 }
                 let onlineIps = Set(peers.map(\.ip))
                 for tile in self.tiles where tile.useSocks5 { tile.missed = onlineIps.contains(tile.key) ? 0 : 3 }
@@ -6742,7 +7575,7 @@ final class UnifiedAppController: NSObject, NSApplicationDelegate, NSWindowDeleg
         let cc = NSPasteboard.general.changeCount
         guard cc != lastClipCount else { return }
         lastClipCount = cc
-        if let z = focusedPopoutTile, z.connected { syncLocalClipboardTo(z) }
+        if let z = focusedPopoutTile?.owner, z.connected { syncLocalClipboardTo(z) }
     }
 
     func syncLocalClipboardTo(_ tile: RemoteTileSession) {
@@ -6774,7 +7607,7 @@ final class UnifiedAppController: NSObject, NSApplicationDelegate, NSWindowDeleg
     private func noteRemoteCopy(_ count: Int, _ text: String, from tile: RemoteTileSession) {
         tile.clipCount = count; tile.clipText = text; tile.clipFromRemote = true
         // If the user has moved on to another remote screen, that one should get it as well.
-        if focusedPopoutTile == nil || focusedPopoutTile === tile { lastClipCount = count }
+        if focusedPopoutTile == nil || focusedPopoutTile?.owner === tile { lastClipCount = count }
     }
 
     private func targetTileForActions(_ sender: Any? = nil) -> RemoteTileSession? {
@@ -6842,6 +7675,18 @@ final class UnifiedAppController: NSObject, NSApplicationDelegate, NSWindowDeleg
         pop.window.makeKeyAndOrderFront(nil)
         view.holdMouse(true)
     }
+    @objc func menuToggleGameMode(_ sender: NSMenuItem) { if let t = sender.representedObject as? RemoteTileSession ?? focusedPopoutTile { toggleGameMode(t) } }
+    // For this device until it is turned off or the app ends. For text the usual picture is better.
+    func toggleGameMode(_ t: RemoteTileSession) {
+        guard let pop = t.popoutController, t.gameMode || t.connected else { return }
+        guard t.gameMode || t.hostModes?.canGame == true else {
+            pop.showNote(t.hostModes == nil ? "游戏模式需要对方的 Mac 更新到 5.4" : "公网中继带宽太小，不能用游戏模式", seconds: 5)
+            return
+        }
+        t.gameMode.toggle()
+        refreshTileUI()
+        pop.showNote(t.gameMode ? "游戏模式已打开：优先保证 60 帧和低延时。要转动视角，再按 ⌃⌥L" : "游戏模式已关闭：优先保证清晰", seconds: t.gameMode ? 5 : 2)
+    }
     func toggleFullColor() {
         wantsFullColor.toggle()
         UserDefaults.standard.set(wantsFullColor, forKey: "fullColor")
@@ -6880,13 +7725,13 @@ final class UnifiedAppController: NSObject, NSApplicationDelegate, NSWindowDeleg
     @objc func menuQual1920() { setQuality(1) }
     @objc func menuQual1600() { setQuality(2) }
     @objc func menuQual1280() { setQuality(3) }
-    @objc func menuNextDisplay(_ sender: Any?) { targetTileForActions(sender)?.sendSetConfig(0x03, 0) }
+    @objc func menuNextDisplay(_ sender: Any?) { if let t = targetTileForActions(sender) { nextScreen(t) } }
     @objc func menuPrevSpace(_ sender: Any?) { targetTileForActions(sender)?.sendSetConfig(0x04, 0) }
     @objc func menuNextSpace(_ sender: Any?) { targetTileForActions(sender)?.sendSetConfig(0x04, 1) }
     @objc func menuTaskView(_ sender: Any?) { targetTileForActions(sender)?.sendSetConfig(0x04, 2) }
     @objc func menuRemoteIME(_ sender: Any?) { targetTileForActions(sender)?.sendSetConfig(0x07, 2) }
     @objc func menuForceSyncClip(_ sender: Any?) {
-        guard let t = targetTileForActions(sender) else { return }
+        guard let t = targetTileForActions(sender)?.owner else { return }
         t.clipCount = -1; t.clipText = ""
         syncLocalClipboardTo(t)
     }
@@ -6931,7 +7776,7 @@ final class UnifiedAppController: NSObject, NSApplicationDelegate, NSWindowDeleg
         let menu = NSMenu()
         if let t = tile, t.connected {
             let priv = menu.addItem(withTitle: "🛡 开启/关闭远端隐私保护屏保 (⌃⌥P)", action: #selector(menuTogglePrivacy(_:)), keyEquivalent: "")
-            priv.target = self; priv.representedObject = t; priv.state = t.remotePrivacyActive ? .on : .off
+            priv.target = self; priv.representedObject = t; priv.state = t.owner.remotePrivacyActive ? .on : .off
         }
         let i1 = NSMenuItem(title: "🌐 切换远端输入法 (Ctrl+Option+Space)", action: #selector(menuRemoteIME(_:)), keyEquivalent: ""); i1.target = self; i1.representedObject = tile
         let i2 = NSMenuItem(title: "📋 立即同步本机剪贴板到远端", action: #selector(menuForceSyncClip(_:)), keyEquivalent: ""); i2.target = self; i2.representedObject = tile
@@ -6944,6 +7789,9 @@ final class UnifiedAppController: NSObject, NSApplicationDelegate, NSWindowDeleg
         if let t = tile, t.connected {
             if t.isPoppedOut {
                 let canHold = t.hostControl?.gameMouse == true, canColor = t.hostControl?.fullColor == true
+                let canPlay = t.hostModes?.canGame == true
+                let play = menu.addItem(withTitle: "🕹 游戏模式：60 帧和低延时优先 (⌃⌥Y)" + (canPlay ? "" : t.hostModes == nil ? "（对方需更新）" : "（当前连接不支持）"), action: canPlay || t.gameMode ? #selector(menuToggleGameMode(_:)) : nil, keyEquivalent: "")
+                play.target = self; play.representedObject = t; play.state = t.gameMode ? .on : .off
                 let hold = menu.addItem(withTitle: "🎮 游戏鼠标：转动视角、锁定指针 (⌃⌥L)" + (canHold ? "" : "（对方需更新）"), action: canHold ? #selector(menuToggleGameMouse(_:)) : nil, keyEquivalent: "")
                 hold.target = self; hold.representedObject = t; hold.state = t.containerView.videoView.holdsMouse ? .on : .off
                 let color = menu.addItem(withTitle: "🎨 专业色彩 4:4:4：彩色细线和小字更清楚 (⌃⌥C)" + (canColor ? "" : "（当前连接不支持）"), action: #selector(menuToggleFullColor(_:)), keyEquivalent: "")
@@ -6962,7 +7810,7 @@ final class UnifiedAppController: NSObject, NSApplicationDelegate, NSWindowDeleg
             }
             let names = t.displayNames
             if let main = names.firstIndex(where: { $0.contains("[主屏]") }),
-               main != t.curDisplayIdx, main < t.displayCount {
+               t.owner.sides.isEmpty, main != t.curDisplayIdx, main < t.displayCount {
                 let item = menu.addItem(withTitle: "切到被控 Mac 主屏", action: #selector(menuRemotePrimary(_:)), keyEquivalent: "")
                 item.target = self
                 item.representedObject = t
@@ -6971,6 +7819,11 @@ final class UnifiedAppController: NSObject, NSApplicationDelegate, NSWindowDeleg
             let probe = menu.addItem(withTitle: "被控屏幕自检（5 秒）", action: #selector(menuVideoProbe(_:)), keyEquivalent: "")
             probe.target = self
             probe.representedObject = t
+            menu.addItem(.separator())
+        }
+        if let t = tile, t.connected, t.isPoppedOut, t.owner.screens?.others().isEmpty == false {
+            let each = menu.addItem(withTitle: "🖥 每个屏幕一个窗口（⌃⌥M 到下一个）", action: #selector(menuToggleScreens(_:)), keyEquivalent: "")
+            each.target = self; each.state = separateScreens ? .on : .off
             menu.addItem(.separator())
         }
         menu.addItem(i1); menu.addItem(i2); menu.addItem(i3); menu.addItem(i4)

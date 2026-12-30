@@ -30,6 +30,9 @@ grep -q 'guard acceptTestFrame(' "$dir/main.swift"
 sed -n '/^private var testID:/,/^private extension MacHostSession/p' "$tests/StreamSmoke.swift" |
     sed -e '/^private extension MacHostSession/d' \
         -e 's/window.backgroundColor = NSColor(calibratedHue:.*$/window.backgroundColor = phaseColor()/' \
+        -e 's/guard display.displayID == testID, testID > 0 else/let (testID, testNumber) = display.displayID == secondID ? (secondID, secondNumber) : (testID, testNumber)\
+    guard display.displayID == testID, testID > 0 else/' \
+        -e 's/^private var testID: .*/&; private var secondID: CGDirectDisplayID = 0, secondNumber: CGWindowID = 0/' \
         -e 's/window.orderFrontRegardless()/window.ignoresMouseEvents = true; window.orderFrontRegardless()/' >> "$dir/main.swift"
 cat "$tests/H264Decoder.swift" "$tests/${LANMAC_PROBE:-SlowLink}.swift" >> "$dir/main.swift"
 if grep -En 'excludingWindows:|NSPasteboard|\.post\(tap:|Darwin\.(connect|socket)\(|cfg.showsCursor = true' "$dir/main.swift"; then
@@ -43,6 +46,7 @@ flags=(-module-cache-path "$modules" -import-objc-header VirtualDisplay.h)
 if [[ $# == 1 ]] && ! grep -q '^struct HostVideoMetrics' CapturePolicy.swift; then flags+=(-D LEGACY_HOST); fi
 if grep -q '^func automaticStart(fast: Bool, wan' CapturePolicy.swift; then flags+=(-D LANMAC_WAN_START); fi
 if grep -q 'own: Bool = false, channel' LanDeskMac.swift; then flags+=(-D LANMAC_OWN_RELAY); fi
+if grep -q 'side: (screen' LanDeskMac.swift; then flags+=(-D LANMAC_SCREENS); fi
 sources=(CapturePolicy.swift)
 for file in FileExchange.swift RemoteAudio.swift SecureLink.swift TrackpadGestures.swift; do if [ -f "$file" ]; then sources+=("$file"); fi; done
 swiftc -O "${flags[@]}" "$dir/main.swift" "${sources[@]}" "$dir/bridge.o" -framework AppKit -framework CoreGraphics -o "$dir/slow-link"

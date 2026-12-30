@@ -98,7 +98,13 @@ enum AppInstaller {
     static let destination = URL(fileURLWithPath: "/Applications/LanMac Pro.app", isDirectory: true)
     static let toTrash: Discard = { try FileManager.default.trashItem(at: $0, resultingItemURL: nil) }
     // The version before the last update, in case the new one does not start.
-    static let previous = files.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0].appendingPathComponent("LanMac/Previous/LanMac Pro.app", isDirectory: true)
+    static let previous = files.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0].appendingPathComponent("LanMac/Previous.noindex/LanMac Pro.app", isDirectory: true)
+    // Up to 5.3.0 it was kept where Spotlight finds it, and offered as a second LanMac Pro.
+    static func hidePrevious(in folder: URL = previous.deletingLastPathComponent().deletingLastPathComponent()) {
+        let old = folder.appendingPathComponent("Previous", isDirectory: true), new = folder.appendingPathComponent("Previous.noindex", isDirectory: true)
+        guard files.fileExists(atPath: old.appendingPathComponent("LanMac Pro.app").path) else { return }
+        if files.fileExists(atPath: new.path) { try? files.removeItem(at: old) } else { try? files.moveItem(at: old, to: new) }
+    }
     static func keep(at place: URL = previous) -> Discard {
         return { old in
             try files.createDirectory(at: place.deletingLastPathComponent(), withIntermediateDirectories: true)

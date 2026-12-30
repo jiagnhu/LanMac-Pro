@@ -138,6 +138,49 @@ private func checkFineColor() {
     print("PASS blue lines one pixel wide are off by \(full) of 255 in full colours, \(plain) without")
 }
 
+// A game: every picture arrives, about as large as the bitrate says, and the first one after a rest is a small one if asked for.
+private func checkGame(hevc: Bool) {
+    let w = 1920, h = 1080
+    var random = UInt32(5), noise = [UInt8](repeating: 0, count: (w + 400) * (h + 200))
+    for i in noise.indices { random = random &* 1664525 &+ 1013904223; let x = i % (w + 400), y = i / (w + 400); noise[i] = UInt8(clamping: 120 + Int(50 * sin(Double(x) / 37) * cos(Double(y) / 29)) + Int(random >> 26) - 32) }
+    func picture(_ dx: Int, _ dy: Int) -> CVPixelBuffer {
+        var buffer: CVPixelBuffer?
+        CVPixelBufferCreate(nil, w, h, kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange, [kCVPixelBufferIOSurfacePropertiesKey: [:] as CFDictionary] as CFDictionary, &buffer)
+        guard let pb = buffer, CVPixelBufferLockBaseAddress(pb, []) == kCVReturnSuccess else { fail("game buffer") }
+        noise.withUnsafeBytes { from in for y in 0..<h { memcpy(CVPixelBufferGetBaseAddressOfPlane(pb, 0)! + y * CVPixelBufferGetBytesPerRowOfPlane(pb, 0), from.baseAddress! + (y + dy) * (w + 400) + dx, w) } }
+        memset(CVPixelBufferGetBaseAddressOfPlane(pb, 1)!, 128, CVPixelBufferGetBytesPerRowOfPlane(pb, 1) * h / 2)
+        CVPixelBufferUnlockBaseAddress(pb, [])
+        return pb
+    }
+    func first(after limit: Int?) -> Int {
+        var sizes: [Int] = [], keys = 0, time = 0
+        let encoder = MacHostH264Encoder(width: Int32(w), height: Int32(h), fps: 60, bitrate: 6_000_000, game: true, hevc: hevc)
+        guard encoder.isReady, encoder.isHEVC == hevc, !encoder.isFullColor else { fail("no encoder for games, HEVC \(hevc)") }
+        func send(_ pb: CVPixelBuffer) {
+            time += 1
+            let done = DispatchSemaphore(value: 0)
+            encoder.encode(pb, pts: CMTime(value: Int64(time), timescale: 60)) { data, key in
+                guard let data = data else { fail("game picture") }
+                sizes.append(data.count); if key { keys += 1 }
+                done.signal()
+            }
+            guard done.wait(timeout: .now() + 3) == .success else { fail("game encoder waits") }
+        }
+        encoder.updateFinest(24)
+        for i in 0..<60 { send(picture(i * 5, i * 2)) }
+        let mbps = Double(sizes.suffix(30).reduce(0, +)) * 8 * 2 / 1e6
+        guard !sizes.contains(0), keys == 1, mbps > 3, mbps < 9 else { fail("game: \(sizes), \(keys) whole pictures, \(mbps) Mbps") }
+        for _ in 0..<40 { send(picture(300, 120)) }
+        if let limit = limit { encoder.updateFinest(limit) }
+        send(picture(20, 160))
+        encoder.stop()
+        return sizes.last!
+    }
+    let free = first(after: nil), small = first(after: 40)
+    guard small < 80_000, small * 2 < free else { fail("after a rest: \(small) bytes, \(free) if not limited") }
+    print("PASS game in \(hevc ? "HEVC" : "H.264"), the first picture after a rest has \(small / 1000) kB instead of \(free / 1000)")
+}
+
 // Known colours through HEVC in full colours must come back the same, with the right labels.
 private func checkFullColors(wide: Bool) {
     guard MacHostH264Encoder.offersFullColor else { return }
@@ -210,6 +253,8 @@ struct EncoderSmoke {
         checkColor(wide: false)
         checkColor(wide: true)
         checkFineColor()
+        checkGame(hevc: true)
+        checkGame(hevc: false)
         checkFullColors(wide: false)
         checkFullColors(wide: true)
     }

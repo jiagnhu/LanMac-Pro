@@ -8,7 +8,7 @@ Ultra-lightweight, native **Windows ↔ macOS** all-in-one multi-device surveill
 ## 核心特性 (Highlights)
 
 - **全向四通 · 单程序二合一**：一台电脑只需运行 **1 个程序**，自动同时具备「主控监控墙」与「后台被控待机」能力，完整支持 `Win ↔ Win`、`Win ↔ Mac`、`Mac ↔ Win`、`Mac ↔ Mac`。
-- **多独立大屏并发操控**：支持在 2×2 / 3×3 监控墙中同时双击弹出 **多个独立大屏窗口**（可拖到不同显示器、各自独立全屏/切画质/切多屏）；点击大屏 `×` 或 `⊞ 缩回宫格` 仅将该台设备无损缩回监控墙，不中断连接也不暂停其他大屏。
+- **多独立大屏并发操控**：支持在 2×2 / 3×3 监控墙中同时双击弹出 **多个独立大屏窗口**（可拖到不同显示器、各自独立全屏/切画质/切多屏）；点击大屏 `×` 或 `⊞ 缩回宫格` 仅将该台设备无损缩回监控墙，不中断连接也不暂停其他大屏。两端都是 5.5 起的 Mac 时，对方有几个屏幕就自动打开几个窗口。
 - **极致低功耗硬件管线**：
   - **Windows**：纯原生 Win32 + Direct3D 11 + Media Foundation DXVA 硬解 + Intel QuickSync / NVENC / AMF 硬编 + DXGI Desktop Duplication，待机内存仅 **~12 MB**、空闲 **0% GPU**。
   - **macOS**：纯原生 Swift + AppKit + ScreenCaptureKit + VideoToolbox 硬件编解码 + `AVSampleBufferDisplayLayer` 零拷贝渲染。
@@ -123,12 +123,13 @@ chmod +x src/macos/build_mac_app.command src/macos/start_mac_lan.command
 | 收起主窗口，软件继续运行 | - | 点主窗口的关闭按钮，点程序坞图标还原 |
 | 切换画质（自动 / 1920 / 1600 / 1280 / 2K / 原生） | `Ctrl+Alt+0` ~ `3` / `5` / `6` | `⌃⌥0` ~ `3` / `5` / `6` |
 | 开关远端声音 / 静音对方扬声器 | `Ctrl+Alt+S` / `Ctrl+Alt+U` | 菜单栏「声音」 |
-| 开启/关闭远端隐私保护屏保 | `Ctrl+Alt+P`（本机紧急解除 `Ctrl+Alt+Esc`） | `⌃⌥P`（本机紧急解除 `⌃⌥Esc`） |
-| 切换远端下一块物理显示器 | `Ctrl+Alt+M` | `⌃⌥M` |
+| 开启/关闭远端隐私保护屏保 | `Ctrl+Alt+P`（本机紧急解除 `Ctrl+Alt+Esc`） | `⌃⌥P`（在被控端解除 `⌃⌥Esc`，随即锁屏，可自定义） |
+| 切换远端下一块物理显示器 | `Ctrl+Alt+M` | `⌃⌥M`（两端都是 Mac 时，5.5 起每个屏幕一个窗口，此键到下一个窗口） |
 | 切换远端虚拟桌面（上/下） | `Ctrl+Alt+[` / `Ctrl+Alt+]` | `⌃⌥[` / `⌃⌥]` |
 | 远端调度中心 / 任务视图 | `Ctrl+Alt+↑` | `⌃⌥↑` |
 | 远端 App Exposé（Windows 为显示桌面） | `Ctrl+Alt+↓` | 三指向下轻扫 |
 | 游戏鼠标（锁定指针、转动视角，5.3 起，两端都是 Mac） | - | `⌃⌥L` |
+| 游戏模式（60 帧和低延时优先，5.4 起，两端都是 Mac） | - | `⌃⌥Y` |
 | 专业色彩 4:4:4（5.3 起，两端都是 Mac） | - | `⌃⌥C` |
 | 切换远端输入法 | `Ctrl+Alt+Space` | `⌃⌥Space` |
 | 强制刷新关键帧 | `Ctrl+Alt+R` | `⌃⌥R` |

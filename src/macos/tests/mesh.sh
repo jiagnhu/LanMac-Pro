@@ -1,6 +1,7 @@
 #!/bin/bash
 # Three made-up computers on this Mac, two with one pairing code and one with another, meet
-# through the public servers. Needs the internet, and EasyTier from an installed app.
+# through the public servers. One of them starts again and must not appear twice. Needs the internet, and
+# EasyTier from an installed app.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 tools="${LANMAC_EASYTIER_DIR:-/Applications/LanMac Pro.app/Contents/MacOS}"
@@ -12,10 +13,15 @@ let args = CommandLine.arguments
 if args[1] == "sees" { // the output of easytier-cli
     guard let mesh = MeshPeer.parse(FileHandle.standardInput.readDataToEndOfFile()), !mesh.local.isEmpty else { print("nothing yet"); exit(0) }
     print("\(mesh.local) sees " + mesh.peers.map { "\($0.name) at \($0.ip), \($0.relayed ? "relayed" : "direct")" }.joined(separator: "; "))
+} else if args[1] == "once" { // the same twice, short and in detail, as the app asks for it
+    let files = args[2...3].map { try! Data(contentsOf: URL(fileURLWithPath: $0)) }
+    var directory = MeshDirectory()
+    let plain = MeshPeer.parse(files[0])?.peers ?? [], once = directory.read(files[0], me: UUID().uuidString) { files[1] }?.peers ?? []
+    print(plain.count, once.map { "\($0.ip) \($0.id == nil ? "unknown" : "known")" }.joined(separator: ", "))
 } else {
     let mesh = MeshIdentity.create()
     for (i, id) in [mesh, MeshIdentity(code: mesh.code)!, .create()].enumerated() {
-        try! meshConfig(hostname: "test-\(i)", network: id.name, secret: id.secret, relayOnly: args[2] == "relay")
+        try! meshConfig(hostname: "test-\(i)", network: id.name, secret: id.secret, relayOnly: args[2] == "relay", instance: meshInstance(of: UUID().uuidString)!)
             .replacingOccurrences(of: ":10880", with: ":2388\(i)").write(toFile: "\(args[1])/\(i).toml", atomically: true, encoding: .utf8)
     }
 }
@@ -38,6 +44,22 @@ for way in direct relay; do
     [ "${nat:-0}" != 0 ] || { echo "FAIL $way: the public address is unknown" >&2; exit 1; }
     printf '%s\n' "$way: $one" "$way: $two" "$way, another code: $other" "$way: kind of network $nat"
     [ -n "$found" ] && [[ "$other" != *test-* && "$other" == *sees* ]] || { echo "FAIL $way" >&2; exit 1; }
+    if [ $way = direct ]; then
+        cli() { "$tools/easytier-cli" -p 127.0.0.1:23890 "$@" peer 2>/dev/null; }
+        kill "${pids[1]}"; wait "${pids[1]}" 2>/dev/null || true
+        DYLD_INSERT_LIBRARIES="$dir/libmeshsocket.dylib" "$tools/easytier-core" -c "$dir/1.toml" -r 127.0.0.1:23891 --tcp-whitelist 38900 --console-log-level off > /dev/null 2>&1 & pids[1]=$!
+        twice=0; new=
+        for _ in $(seq 20); do
+            sleep 1; cli -o json > "$dir/plain" || continue; cli -v -o json > "$dir/details" || continue
+            read -r listed once <<< "$("$dir/tool" once "$dir/plain" "$dir/details")"
+            now="$(sees 1)"; now="${now%% sees*}"
+            [[ "$once" != *,* ]] || { echo "FAIL shown twice: $once" >&2; exit 1; }
+            if [ "$listed" = 2 ]; then twice=$((twice+1)); fi
+            if [[ "$once" == "$now known" ]]; then new="$now"; [ $twice = 0 ] || break; fi
+        done
+        echo "started again: at $new, listed twice $twice times, shown once"
+        [ -n "$new" ] || { echo "FAIL not found again: $once" >&2; exit 1; }
+    fi
     kill "${pids[@]}"; for p in "${pids[@]}"; do for _ in 1 2 3 4 5 6; do kill -0 "$p" 2>/dev/null || break; sleep 0.5; done; kill -9 "$p" 2>/dev/null || true; done
 done
 echo "PASS computers with the same pairing code find each other"

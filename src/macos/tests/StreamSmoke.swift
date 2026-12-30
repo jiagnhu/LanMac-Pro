@@ -113,12 +113,18 @@ private func checkLastLevelWins(_ fd: Int32, _ levels: [UInt8], width: Int) {
     for level in levels {
         guard sendAll(fd, buildPacket(PKT_SET_CONFIG, Data([1, level]))) else { fail("set level \(level)") }
     }
-    DispatchQueue.global().asyncAfter(deadline: .now() + 1.2) { _ = sendAll(fd, buildPacket(PKT_PING, Data([7]))) }
-    var last = 0
-    while let (kind, data) = readPacket(fd), kind != PKT_PONG {
-        if kind == PKT_STREAM_INFO { last = Int(data[2]) * 256 + Int(data[3]) }
-    }
+    // A switch takes about 0.1 s, but over one while macOS is busy with a new display or another app records the screen.
+    let start = ProcessInfo.processInfo.systemUptime
+    var last = 0, took = 0.0, rounds = 0
+    repeat {
+        DispatchQueue.global().asyncAfter(deadline: .now() + 1.2) { _ = sendAll(fd, buildPacket(PKT_PING, Data([7]))) }
+        while let (kind, data) = readPacket(fd), kind != PKT_PONG {
+            if kind == PKT_STREAM_INFO { last = Int(data[2]) * 256 + Int(data[3]); took = ProcessInfo.processInfo.systemUptime - start }
+        }
+        rounds += 1
+    } while (last != width || took > Double(rounds) * 1.2 - 0.5) && rounds < 5 // It must also stay.
     guard last == width else { fail("levels \(levels) ended at \(last), expected \(width)") }
+    print(String(format: "    levels \(levels) settled at \(width) after %.2f s", took))
 }
 private func checkColors(_ fd: Int32, _ on: UInt8, width: Int) {
     guard sendAll(fd, buildPacket(PKT_SET_CONFIG, Data([12, on]))) else { fail("set colours") }
@@ -126,11 +132,13 @@ private func checkColors(_ fd: Int32, _ on: UInt8, width: Int) {
     checkKinds(fd, width: width, hevc: on == 1)
 }
 // The first picture after the switch is a key picture of the right kind, also on a static desktop.
+private var modes: HostModes?
 private func checkKinds(_ fd: Int32, width: Int, hevc: Bool) {
     let start = ProcessInfo.processInfo.systemUptime
     var size = 0
     while ProcessInfo.processInfo.systemUptime - start < 4, let (kind, data) = readPacket(fd) {
         if kind == PKT_STREAM_INFO { size = Int(data[2]) * 256 + Int(data[3]) }
+        if kind == PKT_HOST_MODES { modes = HostModes(payload: data) }
         guard kind == PKT_H264_AU, size == width, (data[0] & 2 != 0) == hevc else { continue }
         guard data[0] & 1 == 1 else { fail("no key picture first") }
         print("PASS \(width) \(hevc ? "HEVC" : "H.264") after \(Int((ProcessInfo.processInfo.systemUptime - start) * 1000)) ms, \(data.count) bytes")
@@ -225,6 +233,13 @@ private func exercise() async throws -> UInt32 {
     checkKinds(client, width: 1920, hevc: MacHostH264Encoder.offersFullColor)
     checkColors(client, 0, width: 1920)
     print("PASS full colours on and off, \(MacHostH264Encoder.offersFullColor ? "HEVC" : "not offered by this Mac")")
+    // Game mode, on a desktop that stands still
+    for (command, width, hevc, on) in [([13, 1], 1920, true, true), ([1, 5], 2560, true, true), ([1, 4], 480, false, false), ([1, 1], 1920, true, true), ([13, 0], 1920, false, false), ([13, 2], 1920, false, true), ([13, 0], 1920, false, false)] as [([UInt8], Int, Bool, Bool)] {
+        guard sendAll(client, buildPacket(PKT_SET_CONFIG, Data(command))) else { fail("game \(command)") }
+        checkKinds(client, width: width, hevc: hevc)
+        guard modes == HostModes(canGame: true, isGame: on) else { fail("game \(command): \(String(describing: modes))") }
+    }
+    print("PASS game mode on and off")
     await MainActor.run { startTicker() }
     try await session.simulateLoss()
     checkStream(client, width: 1920, count: 16)

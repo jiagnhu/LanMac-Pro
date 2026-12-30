@@ -74,6 +74,14 @@ struct InstallTests {
             try AppInstaller.keep(at: saved)(copy)
         }
         check(AppInstaller.shortVersion(of: saved) == "5.1", "only the last previous version is kept")
+        let support = work.appendingPathComponent("support"), visible = support.appendingPathComponent("Previous/LanMac Pro.app"), hidden = support.appendingPathComponent("Previous.noindex/LanMac Pro.app")
+        func putThere() throws { try files.createDirectory(at: visible.deletingLastPathComponent(), withIntermediateDirectories: true); try files.copyItem(at: app("old"), to: visible) }
+        AppInstaller.hidePrevious(in: support)
+        try putThere(); AppInstaller.hidePrevious(in: support)
+        check(AppInstaller.shortVersion(of: hidden) == "5.0" && !files.fileExists(atPath: visible.path), "kept where nobody finds it by accident")
+        try files.removeItem(at: hidden); try files.copyItem(at: app("new"), to: hidden)
+        try putThere(); AppInstaller.hidePrevious(in: support)
+        check(AppInstaller.shortVersion(of: hidden) == "5.1" && !files.fileExists(atPath: visible.path), "the later one stays")
         await refuses("a different app of the same name", "同名") { _ = try AppInstaller.install(app("other"), to: target, discard: keep) }
         check(AppInstaller.shortVersion(of: target) == "5.1", "the installed app is untouched")
 

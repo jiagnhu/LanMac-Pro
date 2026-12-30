@@ -27,6 +27,7 @@ extension NSAlert { // Nobody is there to answer.
     var labels: [String] { views(NSTextField.self).filter { !$0.isEditable }.map(\.stringValue) }
     var status: String { views(NSTextField.self).first { !($0 is PasteField) }!.stringValue }
 }
+extension NSSavePanel { func answer() -> NSApplication.ModalResponse { print("FAIL asked for a file"); finish(1) } }
 func wait(_ what: String, _ ready: () -> Bool) {
     let end = Date() + 12
     while !ready() { if Date() > end { check(false, what) }; RunLoop.main.run(until: Date() + 0.05) }
@@ -114,7 +115,107 @@ extension UnifiedAppController {
         tile.pretend(state); Darwin.close(pair[0]); Darwin.close(pair[1])
     }
 
+    // What the privacy screen of this Mac looks like
+    private func testPrivacySettings() {
+        func form(_ alert: NSAlert) -> PrivacyForm { alert.accessoryView as! PrivacyForm }
+        func type(_ field: NSTextField, _ text: String) { field.stringValue = text; NotificationCenter.default.post(name: NSControl.textDidChangeNotification, object: field) }
+        check(PrivacyStyle.folder == Self.meshFolder, "the picture is kept with the other settings")
+        let red = NSBitmapImageRep(bitmapDataPlanes: nil, pixelsWide: 5000, pixelsHigh: 2000, bitsPerSample: 8, samplesPerPixel: 4, hasAlpha: true, isPlanar: false, colorSpaceName: .deviceRGB, bytesPerRow: 0, bitsPerPixel: 0)!
+        NSGraphicsContext.saveGraphicsState(); NSGraphicsContext.current = NSGraphicsContext(bitmapImageRep: red)
+        NSColor.systemTeal.setFill(); NSRect(x: 0, y: 0, width: 5000, height: 2000).fill(); NSGraphicsContext.restoreGraphicsState()
+
+        answers = [{ alert in
+            let form = form(alert)
+            check(form.style == PrivacyStyle() && form.keys.title.contains("⌃⌥ esc") && form.locks.state == .on, "starts with the usual look")
+            self.shot("privacy", of: alert)
+            type(form.title, "请勿触碰"); type(form.text, "")
+            form.take(0x23, .maskCommand, "p")
+            check(form.note.stringValue.contains("至少两个") && form.style.keyCode == 0x35, "one modifier is too little")
+            form.take(0x23, [.maskShift, .maskCommand, .maskAlphaShift], "p")
+            check(form.note.stringValue.isEmpty && form.keys.title.contains("⇧⌘ P") && form.style.title == "请勿触碰", "other keys")
+            form.locks.state = .off; form.background.selectItem(at: 1); form.changed()
+            return 1
+        }, { alert in
+            let form = form(alert)
+            check(form.note.stringValue.contains("选择一张图片") && PrivacyStyle.load() == PrivacyStyle(), "asks for the picture, and has saved nothing")
+            form.usePicture(Data("no picture".utf8)); check(form.note.stringValue.contains("打不开"), "not a picture")
+            form.usePicture(red.representation(using: .png, properties: [:])!); check(form.note.stringValue.isEmpty, "a picture")
+            self.shot("privacy-picture", of: alert)
+            return 1
+        }]
+        menuPrivacySettings()
+        var style = PrivacyStyle.load()
+        check(answers.isEmpty && style.title == "请勿触碰" && style.text.isEmpty && style.keys == ["⇧ shift", "⌘ command", "P"] && !style.locks && style.usesPicture, "saved, \(style)")
+        check(style.picture.map { $0.representations[0].pixelsWide } == 3840, "with a picture that is not larger than needed")
+
+        answers = [{ alert in form(alert).locks.state = .on; form(alert).changed(); return 2 }]
+        menuPrivacySettings(); check(PrivacyStyle.load() == style, "cancelled")
+        answers = [{ _ in 3 }, { alert in check(form(alert).style == PrivacyStyle(), "the usual look again"); type(form(alert).title, "  "); return 1 }]
+        menuPrivacySettings()
+        style = .load(); check(answers.isEmpty && style == PrivacyStyle() && style.locks, "never without a title")
+    }
+
+    // A computer with two screens, as if it were connected
+    private func testScreens() {
+        func picture(_ name: String, _ s: RemoteTileSession) {
+            guard let folder = ProcessInfo.processInfo.environment["LANMAC_TEST_SHOTS"], let view = s.popoutController?.window.contentView, let image = view.bitmapImageRepForCachingDisplay(in: view.bounds) else { return }
+            view.cacheDisplay(in: view.bounds, to: image)
+            try? image.representation(using: .png, properties: [:])?.write(to: URL(fileURLWithPath: folder).appendingPathComponent(name + ".png"))
+        }
+        let t = tiles[0], left = RemoteScreen(id: 9, x: -2560, y: 0, width: 2560, height: 1440), own = RemoteScreen(id: 7, x: 0, y: 0, width: 1512, height: 982)
+        let both = RemoteScreens(current: 7, list: [own, left]), route = t.routeInfo
+        func sides() -> [UInt32?] { t.sides.map(\.screenID) }
+        t.connected = true; t.routeInfo = "中继「阿里云」"
+        popOutTile(t)
+        check(t.sides.isEmpty, "one window for a host that says nothing about its screens")
+        t.screens = both; screensChanged(t); screensChanged(t)
+        check(sides() == [9] && t.sides[0].isPoppedOut && t.sides[0].connecting && tiles.count == 1, "the second screen gets a window by itself, not a place on the wall")
+        let side = t.sides[0], a: NSWindow = t.popoutController!.window, b: NSWindow = side.popoutController!.window
+        if NSScreen.screens.count == 1 {
+            let room = NSScreen.screens[0].visibleFrame, l: NSRect = b.frame, r: NSRect = a.frame
+            let touch: Bool = l.minX == room.minX && r.minX == l.maxX, fit: Bool = l.width == r.width && r.maxX <= room.maxX
+            check(touch && fit, "next to each other, as they stand over there: \(b.frame) \(a.frame)")
+        }
+        side.streamW = 2560; side.streamH = 1440; side.displayCount = 2; side.curDisplayIdx = 1; side.displayNames = ["屏幕 1 [主屏] (1512x982)", "屏幕 2 (2560x1440)"]
+        t.streamW = 1920; t.streamH = 1246; t.displayCount = 2; t.displayNames = side.displayNames
+        refreshTileUI()
+        check(b.title.contains("屏2/2") && a.title.contains("屏1/2"), "which is which: \(a.title)")
+        picture("screen-1", t); picture("screen-2", side)
+
+        side.popoutController!.windowDidBecomeKey(Notification(name: NSWindow.didBecomeKeyNotification))
+        check(focusedPopoutTile === side && selectedTile === t && t.front === side, "the window that is used")
+        side.popoutController!.windowDidResignKey(Notification(name: NSWindow.didResignKeyNotification))
+        check(focusedPopoutTile == nil && t.front === t, "and is not used any more")
+
+        closeScreen(side); screensChanged(t)
+        check(t.sides.isEmpty && t.isPoppedOut, "closed by the user, it stays closed")
+        nextScreen(t); check(sides() == [9], "Ctrl+Option+M opens it again")
+        closeScreen(t)
+        check(t.sides.isEmpty && t.isPoppedOut && t.screens?.current == 9, "without the first window, it goes on with the other screen")
+        screensChanged(t); check(t.sides.isEmpty, "and does not come back by itself")
+        nextScreen(t); check(sides() == [7], "until it is asked for")
+
+        t.screens = RemoteScreens(current: 9, list: [left]); screensChanged(t)
+        check(t.sides.isEmpty && t.isPoppedOut, "unplugged over there")
+        t.closedScreens = []; t.opensAnyway = false; t.screens = both; screensChanged(t); check(sides() == [9], "and plugged in again")
+        menuToggleScreens(nil); check(t.sides.isEmpty && t.isPoppedOut, "one window for all, if the user wants that")
+        menuToggleScreens(nil); check(sides() == [9], "or one for each")
+
+        t.sides[0].connectWithPin("k7m4p9x2", resuming: true); t.sides[0].stop(); onTileStateChanged()
+        check(t.sides.isEmpty && t.isPoppedOut && t.closedScreens == [9], "one that cannot be opened is given up")
+        dockTileBackToWall(t); popOutTile(t); check(sides() == [9], "but tried with the next big window")
+        dockTileBackToWall(t.sides[0]); check(t.sides.isEmpty && !t.isPoppedOut && t.connected, "back to the wall together")
+
+        t.routeInfo = "公网中继"; popOutTile(t); check(t.sides.isEmpty && t.isPoppedOut, "not by itself over a public relay")
+        nextScreen(t); check(sides() == [9], "only when asked for")
+        t.connected = false; onTileStateChanged(); check(t.sides.isEmpty && !t.isPoppedOut, "all windows end with the connection")
+        t.routeInfo = route; t.screens = nil; t.closedScreens = []; t.opensAnyway = false
+        t.disconnectToStandby()
+    }
+
     func testWall(_ host: MadeUpHost) {
+        testPrivacySettings()
+        testScreens()
         check(tiles.map(\.key) == ["192.0.2.5"] && tiles[0].name == "Air" && !tiles[0].discovered, "a known computer is there from the start")
         check(!tiles[0].connecting && window.title.contains("在线 0"), "without connecting to it, or saying that it is on")
         host.answer = "LANMAC_HOST|[Mac] Air|39900|a1"
@@ -248,6 +349,36 @@ extension UnifiedAppController {
         check(mesh?.code == code && findMesh() == mesh, "joined with the code")
         wait("everything is there again") { self.tiles.count == 2 && isRunning(1) }
         check(tiles.contains { $0.key == "10.126.126.3" && $0.name == "My Air" }, "the known one too")
+        check(text(toml).contains("\ninstance_id = \"\(meshInstance(of: MacHostServer.hostID)!)\"\n"), "the tunnel says which Mac this is")
+
+        // Both have started again. For a while the mesh lists them twice.
+        func members(_ list: [(number: Int, ip: String, name: String, id: String)]) {
+            let rows: [[String: Any]] = [["id": "1", "ipv4": "10.126.126.1/24", "hostname": "me", "cost": "Local", "lat_ms": "-"]] + list.map { ["id": "\($0.number)", "ipv4": $0.ip + "/24", "hostname": $0.name, "cost": "relay(2)", "lat_ms": "501"] }
+            let details = list.map { ["route": ["peer_id": $0.number, "inst_id": meshInstance(of: $0.id)!, "stun_info": ["last_update_time": $0.number]] as [String: Any]] }
+            try! JSONSerialization.data(withJSONObject: details).write(to: URL(fileURLWithPath: folder + "/details"), options: .atomic)
+            try! JSONSerialization.data(withJSONObject: rows).write(to: URL(fileURLWithPath: folder + "/peers"), options: .atomic)
+        }
+        let air = "7A2C4E66-1B2D-4C3E-8F00-ABCDEF012345", list = known
+        known = KnownDevices(); tiles.forEach(removeTile)
+        saveTrustedPin(key: "10.126.126.3", name: "My Air", pin: "k7m4p9x2")
+        known.remember(KnownDevice(key: "10.126.126.3", id: nil, name: "My Air", windows: false, wan: true, relay: false))
+        resume(ResumedScreen(key: "10.126.126.3", name: "My Air", knownName: "My Air", pin: "k7m4p9x2", route: "公网", wan: true, relay: false, big: false, quality: 5))
+        check(tiles.count == 1 && tiles[0].reconnecting, "connects again after the update")
+        members([(20, "10.126.126.3", "My-Air", air), (21, "10.126.126.7", "My-Air", air), (22, "10.126.126.8", "me", MacHostServer.hostID)])
+        wait("goes on at the new address") { self.tiles.count == 1 && self.tiles[0].key == "10.126.126.7" }
+        check(tiles[0].reconnecting && tiles[0].preferredQuality == 5 && tiles[0].name == "My Air" && tiles[0].pin == "k7m4p9x2", "with the same settings")
+        check(known.list.map(\.key) == ["10.126.126.7"] && known.list[0].id == air && window.title.contains("在线 1"), "every computer once, and not this Mac: \(known.list) \(window.title)")
+        members([(21, "10.126.126.7", "My-Air", air)])
+        RunLoop.main.run(until: Date() + 0.5)
+        check(tiles.count == 1 && tiles[0].key == "10.126.126.7", "and stays")
+        // What versions up to 5.3.0 have left behind
+        known.remember(KnownDevice(key: "10.126.126.2", id: nil, name: "My Air", windows: false, wan: true, relay: false))
+        resume(ResumedScreen(key: "10.126.126.2", name: "My Air", knownName: "My Air", pin: "k7m4p9x2", route: "公网", wan: true, relay: false, big: false, quality: 0))
+        check(tiles.count == 2, "twice at first")
+        wait("the old one goes") { self.tiles.map(\.key) == ["10.126.126.7"] && self.known.list.count == 1 }
+        tiles.forEach(removeTile); known = list; clearTrustedPin(key: "10.126.126.7", name: ""); saveTrustedPin(key: "10.126.126.3", name: "My Air", pin: "k7m4p9x2")
+        peers([("10.126.126.2", "PC"), ("10.126.126.3", "My-Air")])
+        wait("as before") { self.tiles.count == 2 }
         testRelays { peers([("10.126.126.2", "PC"), ("10.126.126.3", "My-Air")], $0) }
     }
 

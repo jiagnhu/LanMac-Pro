@@ -42,16 +42,22 @@ private func startTier() -> UInt8 {
 // A server of the user's own nearby: a shorter way, and always the 1920 level.
 private let ownRelay = ProcessInfo.processInfo.environment["LANMAC_OWN_RELAY"] == "1"
 private let fullColor = ProcessInfo.processInfo.environment["LANMAC_FULL_COLOR"] == "1"
+private let game = ProcessInfo.processInfo.environment["LANMAC_GAME"] == "1"
+// Another screen of the same Mac shows a video in its own window, through the same link. The mouse is on the first one.
+private let two = ProcessInfo.processInfo.environment["LANMAC_SCREENS"] == "2"
+private let shared = NSLock()
+private var sharedFree = 0.0
 private func now() -> Double { ProcessInfo.processInfo.systemUptime }
 
 // A page of text beside a photo. The squares at the bottom are the number of the change, for the viewer to read.
 private let cells = 12 // up to 4095 changes
 private final class Page: NSView {
-    var number = 0, top = 0, typed = "", photo = 0
+    var number = 0, top = 0, typed = "", photo = 0, view: Double? // looks around in a game
     // As much detail as a photo has, coarse and fine.
     // Made beforehand: it takes a while and must not hold up the main thread.
+    // For a game large enough to look around in without enlarging it, which would blur the grain.
     static let photos: [NSImage] = (0..<3).map { seed in
-        let w = 1600, h = 900
+        let w = game ? 2000 : 1600, h = game ? 1200 : 900
         let rep = NSBitmapImageRep(bitmapDataPlanes: nil, pixelsWide: w, pixelsHigh: h, bitsPerSample: 8, samplesPerPixel: 4, hasAlpha: true, isPlanar: false, colorSpaceName: .deviceRGB, bytesPerRow: w * 4, bitsPerPixel: 32)!
         let p = rep.bitmapData!, s = Double(seed + 1)
         var r = UInt32(seed + 7)
@@ -74,7 +80,10 @@ private final class Page: NSView {
             let words = (0..<14).map { String((n * 7919 + $0 * 104729) % 99991, radix: 36) }.joined(separator: n % 3 == 0 ? " = " : " ")
             (row == 30 ? "> " + typed : "\(n): \(words)" as String).draw(at: NSPoint(x: 20, y: 10 + CGFloat(row) * 21), withAttributes: [.font: font, .foregroundColor: n % 4 == 0 ? NSColor.systemBlue : NSColor.black])
         }
-        Page.photos[photo % 3].draw(in: NSRect(x: bounds.width * 0.55, y: 0, width: bounds.width * 0.45, height: bounds.height - 90))
+        if let x = view { Page.photos[photo % 3].draw(at: NSPoint(x: -Int(200 + 190 * sin(x)), y: -Int(120 + 110 * sin(x * 0.7))), from: .zero, operation: .copy, fraction: 1)
+            // Something that moves the other way, else the encoder has it easy.
+            Page.photos[(photo + 1) % 3].draw(at: NSPoint(x: -Int(200 - 190 * sin(x)), y: -Int(120 - 110 * sin(x * 1.3))), from: .zero, operation: .sourceOver, fraction: 0.5) } else {
+        Page.photos[photo % 3].draw(in: NSRect(x: bounds.width * 0.55, y: 0, width: bounds.width * 0.45, height: bounds.height - 90)) }
         let side = bounds.width / CGFloat(cells)
         for i in 0..<cells { ((number >> i) & 1 == 1 ? NSColor.black : NSColor.white).setFill(); NSRect(x: CGFloat(i) * side, y: bounds.height - 90, width: side, height: 90).fill() }
     }
@@ -95,13 +104,20 @@ private final class Viewer {
     private var pair = [Int32](repeating: -1, count: 2), far = [Int32](repeating: -1, count: 2)
     private var queue: [(at: Double, data: Data)] = [], waiting = 0
     private let mine = NSCondition()
-    var clear: [(number: Int, at: Double, dB: Double)] = []
+    var clear: [(number: Int, at: Double, dB: Double)] = [], arrived: [(at: Double, bytes: Int)] = []
     var seen: [(number: Int, at: Double)] = [], keys = 0, colored = 0, bytes = 0, began = now(), size = ""
 
-    init(kbps: Int, quality: UInt8, bunch: Double, sources: HostDisplays, bounds: CGRect) {
+    init(kbps: Int, quality: UInt8, bunch: Double, sources: HostDisplays, bounds: CGRect, beside: (screen: UInt32, of: MacHostSession)? = nil) {
         self.kbps = kbps; self.quality = quality; self.bunch = bunch; way = ownRelay ? 0.02 : 0.05
         guard socketpair(AF_UNIX, SOCK_STREAM, 0, &pair) == 0, socketpair(AF_UNIX, SOCK_STREAM, 0, &far) == 0 else { fail("socketpair") }
         hostSide = pair[1]; link = far[1]
+#if LANMAC_SCREENS
+        if let beside {
+            host = MacHostSession(fd: pair[0], screens: sources, streamW: 1920, streamH: 1080, fps: 60, isWan: true, initialTier: automaticStart(fast: false, wan: true, own: true), bounds: bounds, own: true, side: beside)
+            guard beside.of.attach(host) else { fail("second screen") }
+            return
+        }
+#endif
 #if LANMAC_OWN_RELAY
         if ownRelay {
             host = MacHostSession(fd: pair[0], screens: sources, streamW: 1920, streamH: 1080, fps: 60, isWan: true, initialTier: automaticStart(fast: false, wan: true, own: true), bounds: bounds, own: true)
@@ -116,6 +132,7 @@ private final class Viewer {
         guard sendAll(hostSide, buildPacket(PKT_SET_CONFIG, Data([9, 1]))) else { fail("configure") }
         host.start()
         if fullColor { DispatchQueue.global().asyncAfter(deadline: .now() + 1) { [self] in _ = sendAll(hostSide, buildPacket(PKT_SET_CONFIG, Data([12, 1]))) } }
+        if game { DispatchQueue.global().asyncAfter(deadline: .now() + 1) { [self] in _ = sendAll(hostSide, buildPacket(PKT_SET_CONFIG, Data([13, 1]))) } }
         if quality > 0 { DispatchQueue.global().asyncAfter(deadline: .now() + 0.1) { [self] in _ = sendAll(hostSide, buildPacket(PKT_SET_CONFIG, Data([1, quality]))) } }
         Thread.detachNewThread { [self] in
             while cut == nil {
@@ -133,7 +150,9 @@ private final class Viewer {
                 guard n > 0 else { cut = now() - began; return }
                 mine.lock()
                 while waiting > 65536 { mine.wait() }
+                if two { shared.lock(); free = sharedFree }
                 free = max(free, now()) + Double(n) * 8 / Double(kbps) / 1000
+                if two { sharedFree = free; shared.unlock() }
                 queue.append(((bunch > 0 ? (free / bunch).rounded(.up) * bunch : free) + way, Data(buffer[0..<n]))); waiting += n
                 mine.broadcast(); mine.unlock()
             }
@@ -156,7 +175,7 @@ private final class Viewer {
                 if type != PKT_H264_AU { kinds[type, default: 0] += 1 }
                 if type == PKT_PONG, data.count == 8 { pings.append(now() + way - data.withUnsafeBytes { $0.loadUnaligned(as: Double.self) }) }
                 guard type == PKT_H264_AU else { continue }
-                count += 1; bytes += data.count
+                count += 1; bytes += data.count; arrived.append((now() - began, data.count))
                 if data[0] & 1 == 1 { keys += 1; decoder = Decoder() }
                 if data[0] & 2 != 0 { colored += 1 }
                 let number = decoder.decode(data) { image, _ -> Int in
@@ -180,6 +199,12 @@ private final class Viewer {
             }
         }
     }
+    func reportVideo() {
+        let clear = self.clear.map(\.dB).sorted(), time = max(0.1, (seen.last?.at ?? 0) - (seen.first?.at ?? 0))
+        guard !clear.isEmpty, cut == nil else { fail("the second screen shows nothing") }
+        print(String(format: "second screen: %.1f pictures/s, %@, clear: worst %.0f, half %.0f dB, %.1f Mbps", Double(seen.count) / time, size, clear[clear.count / 10], clear[clear.count / 2], Double(bytes) * 8 / time / 1e6))
+        if clear[clear.count / 2] < 30 { fail("the second screen is blurred") }
+    }
     func report() -> [String: Double] {
         var worst: [String: Double] = [:]
         let trips = pings.sorted()
@@ -187,7 +212,7 @@ private final class Viewer {
         worst["ping"] = trips.isEmpty ? 30 : trips[trips.count * 9 / 10]
         worst["cut"] = cut; worst["colored"] = Double(colored)
         worst["width"] = Double(size.split(separator: "x").first ?? "0")
-        var line = "\(kbps) kbps, quality \(quality): first picture \(seen.first.map { String(format: "%.1f s", $0.at - began) } ?? "never"), \(cut.map { String(format: "CUT OFF after %.1f s", $0) } ?? "stayed connected"), \(keys) whole pictures, \(colored) of \(seen.count) in full colours, \(bytes / 1000) kB, \(sizes.joined(separator: " "))"
+        var line = "\(kbps) kbps, quality \(quality): first picture \(seen.first.map { String(format: "%.1f s", $0.at - began) } ?? "never"), \(cut.map { String(format: "CUT OFF after %.1f s", $0) } ?? "stayed connected"), \(keys) whole pictures, \(colored) of \(seen.count) in \(game ? "HEVC" : "full colours"), \(bytes / 1000) kB, \(sizes.joined(separator: " "))"
         if !trips.isEmpty { line += String(format: "\n    shown delay: half %.0f ms, 90%% %.0f ms, longest %.0f ms", trips[trips.count / 2] * 1000, worst["ping"]! * 1000, trips.last! * 1000) }
         for (i, phase) in phases.enumerated() {
             let last = i + 1 < phases.count ? phases[i + 1].first : drawn.count
@@ -197,7 +222,8 @@ private final class Viewer {
             }.sorted()
             let shown = Set(seen.filter { $0.number > phase.first && $0.number <= last }.map(\.number)).count
             line += String(format: "\n    %@: half within %.2f s, 90%% within %.2f s, longest %.2f s, %.1f pictures/s", phase.name, late[late.count / 2], late[late.count * 9 / 10], late.last!, Double(shown) / (drawn[last - 1] - drawn[phase.first] + 0.001))
-            worst[phase.name] = late[late.count * 9 / 10]
+            worst[phase.name] = late[late.count * 9 / 10]; worst["part " + phase.name] = Double(shown) / Double(max(1, last - phase.first))
+            if game { line += String(format: " of %.1f drawn", Double(last - phase.first) / (drawn[last - 1] - drawn[phase.first] + 0.001)) }
             let clear = self.clear.filter { $0.number > phase.first && $0.number <= last }.map(\.dB).sorted()
             if !clear.isEmpty { line += String(format: ", clear: worst %.0f, half %.0f, best %.0f dB", clear[0], clear[clear.count / 2], clear.last!); worst["clear " + phase.name] = clear[clear.count / 10] }
         }
@@ -222,10 +248,61 @@ private func exercise() async throws {
     let only = Int(ProcessInfo.processInfo.environment["LANMAC_KBPS"] ?? "") // a single viewer, so that they do not share the encoder
     let viewers = (only != nil ? [(only!, 0, 0)] : ownRelay ? [(3_000, 0, 0), (5_000, 0, 0), (20_000, 0, 0)] : [(150, 0, 0.3), (400, 3, 0.3), (12_000, 0, 0)]).map { Viewer(kbps: $0.0, quality: UInt8($0.1), bunch: $0.2, sources: sources, bounds: CGDisplayBounds(id)) }
     for v in viewers { v.start() }
+    var video: Viewer?, display: LMVirtualDisplay?
+    if two {
+        display = LMVirtualDisplay.create()
+        guard let id = display?.displayID, id != CGMainDisplayID(), id != testID else { fail("second virtual display") }
+        for _ in 0..<40 where CGDisplayIsActive(id) != 1 { try await Task.sleep(nanoseconds: 100_000_000) }
+        try await Task.sleep(nanoseconds: 1_000_000_000)
+        await MainActor.run {
+            guard let screen = NSScreen.screens.first(where: { ($0.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber)?.uint32Value == id }) else { fail("second screen") }
+            let window = NSWindow(contentRect: screen.frame.insetBy(dx: 160, dy: 90), styleMask: [.borderless], backing: .buffered, defer: false), film = Page(frame: NSRect(origin: .zero, size: window.frame.size))
+            window.isReleasedWhenClosed = false; window.ignoresMouseEvents = true; window.contentView = film; film.number = 2048 // apart from the first one's
+            window.orderFrontRegardless(); window.display()
+            secondID = id; secondNumber = CGWindowID(window.windowNumber)
+            let start = now()
+            RunLoop.main.add(Timer(timeInterval: 1.0 / 30, repeats: true) { _ in film.view = (now() - start) * 1.5; film.number = 2048 + (film.number + 1) % 2048; film.display() }, forMode: .common)
+        }
+        let all = try await HostDisplays.resolve(mode: .system)
+        guard all.list.contains(where: { $0.displayID == id }) else { fail("second screen is not listed") }
+        video = Viewer(kbps: viewers[0].kbps, quality: 0, bunch: 0, sources: all, bounds: CGDisplayBounds(id), beside: (id, viewers[0].host))
+        video!.start()
+    }
+    defer { withExtendedLifetime(display) {} }
     func phase(_ name: String, _ seconds: Double, every gap: Double, _ body: @escaping @MainActor (Page) -> Void) async throws {
         lock.lock(); phases.append((name, drawn.count)); lock.unlock()
         let end = now() + seconds
         while now() < end { await MainActor.run { change(body) }; try await Task.sleep(nanoseconds: UInt64(gap * 1e9)) }
+    }
+    if game {
+        func play(_ name: String, _ seconds: Double) async throws {
+            lock.lock(); phases.append((name, drawn.count)); lock.unlock()
+            let start = now(); var next = start
+            while now() < start + seconds {
+                await MainActor.run { change { $0.view = (now() - start) * 1.5 } }
+                next = max(next + 1.0 / 60, now()); try await Task.sleep(nanoseconds: UInt64(max(0, next - now()) * 1e9))
+            }
+        }
+        try await phase("connecting", 3, every: 1) { $0.typed += "." }
+        try await play("first seconds of the game", 4)
+        try await play("game", 10)
+        try await Task.sleep(nanoseconds: 1_000_000_000)
+        lock.lock(); let end = drawn.count; lock.unlock()
+        let still = viewers.map { v in v.clear.last { $0.number == end }?.dB ?? 0 }
+        try await phase("menu", 2, every: 0.5) { $0.view = nil; $0.top += 1 }
+        try await play("game after it", 4)
+        try await Task.sleep(nanoseconds: 1_000_000_000)
+        lock.lock(); defer { lock.unlock() }
+        for (v, still) in zip(viewers, still) {
+            let result = v.report()
+            print(String(format: "    a second after it stops: %.0f dB\n    Mbps in each second:", still) + (0..<Int(v.arrived.last?.at ?? 0)).map { s in String(format: " %.1f", Double(v.arrived.filter { Int($0.at) == s }.reduce(0) { $0 + $1.bytes }) * 8 / 1e6) }.joined())
+            if ProcessInfo.processInfo.environment["LANMAC_COMPARE_ONLY"] == "1" { continue }
+            if result["cut"] != nil || result["colored"]! < 300 { fail("cut off, or no game") }
+            for name in ["game", "game after it"] where result[name]! > 0.15 || result["part " + name]! < 0.8 { fail("\(name) is slow at \(v.kbps) kbps") }
+            if still < 32 { fail("stays blurred when it stops, \(still) dB") }
+        }
+        print("PASS a game stays quick and smooth")
+        exit(0)
     }
     try await phase("connecting", 7, every: 1) { $0.typed += "." }
     let type: @MainActor (Page) -> Void = { $0.typed += String(UnicodeScalar(97 + UInt8($0.number % 26))) ; if $0.typed.count > 60 { $0.typed = "" } }
@@ -237,6 +314,7 @@ private func exercise() async throws {
     try await Task.sleep(nanoseconds: 4_000_000_000)
     lock.lock(); defer { lock.unlock() }
     let results = viewers.map { ($0.kbps, $0.report()) }
+    video?.reportVideo()
     if ProcessInfo.processInfo.environment["LANMAC_COMPARE_ONLY"] != "1" {
         for (kbps, worst) in results {
             if fullColor, worst["colored"]! < 100 { fail("no full colours") }

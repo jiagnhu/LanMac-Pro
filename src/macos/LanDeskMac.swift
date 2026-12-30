@@ -4607,6 +4607,7 @@ final class UnifiedAppController: NSObject, NSApplicationDelegate, NSWindowDeleg
     var gridLayoutMode = 0
     var hostAllowed = true
     var isMinimized = false
+    private var minimizeAfterFullScreen = false
     let myLocalIp = getLocalIPv4()
     var myWanIp = ""
     var wanGatewayOnline = false
@@ -4956,7 +4957,7 @@ final class UnifiedAppController: NSObject, NSApplicationDelegate, NSWindowDeleg
         }
     }
 
-    func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { return true }
+    func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { return false }
 
     func applicationDidBecomeActive(_ notification: Notification) { updateSystemShortcuts() }
     func applicationDidResignActive(_ notification: Notification) { systemShortcuts.forward(false); inputSourceKeys.forward(false); systemGestures.forward(false) }
@@ -4982,11 +4983,19 @@ final class UnifiedAppController: NSObject, NSApplicationDelegate, NSWindowDeleg
         stopManagedEasyTier()
     }
 
+    // The app goes on in the Dock: connections stay, and this Mac can still be controlled.
+    // Only the menu or the Dock quits it.
     func windowShouldClose(_ sender: NSWindow) -> Bool {
-        hostServer.stop()
-        closeAllTiles()
-        stopManagedEasyTier()
-        return true
+        if sender.styleMask.contains(.fullScreen) { // cannot be minimized
+            minimizeAfterFullScreen = true
+            sender.toggleFullScreen(nil)
+        } else { sender.miniaturize(nil) }
+        return false
+    }
+    func windowDidExitFullScreen(_ notification: Notification) {
+        guard minimizeAfterFullScreen else { return }
+        minimizeAfterFullScreen = false
+        window.miniaturize(nil)
     }
 
     func windowDidMiniaturize(_ notification: Notification) {

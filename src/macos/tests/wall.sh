@@ -13,10 +13,10 @@ sed -e '/^\/\/ MARK: - Entry Point/,$d' \
     -e 's/NSApp\.setActivationPolicy(\.regular)/NSApp.setActivationPolicy(.prohibited)/; s/NSApp\.activate(ignoringOtherApps: true)//; s/refreshUpdateButton(); window\.makeKeyAndOrderFront(nil)/refreshUpdateButton()/; s/makeKeyAndOrderFront(nil)/orderOut(nil)/' \
     -e 's/^            showAddHostSheet()$//; s/^        checkForUpdate(manual: false)$//; s/self?\.offerInstall(canSkip: true)//; s/\.runModal()/.answer()/' \
     -e 's/^        FileManager\.default\.homeDirectoryForCurrentUser.*LanMac", isDirectory: true)$/        URL(fileURLWithPath: CommandLine.arguments[1])/; s/easytier-core\.\*mac_unified_wan/no-such-process/; s/NSPasteboard\.general/testPasteboard/' \
-    -e 's/"com\.lanmac\.desk\.relay"/"com.lanmac.wall-test.relay"/; s/NSApp\.stopModal(withCode: \.OK)/isDone = true/' \
+    -e 's/"com\.lanmac\.desk\.relay"/"com.lanmac.wall-test.relay"/; s/NSApp\.stopModal(withCode: \.OK)/isDone = true/; s/sender\.miniaturize(nil)/isDone = true/' \
     -e 's/myIP: myLocalIp/myIP: "" \/* the made-up computer has it *\//' LanDeskMac.swift > "$dir/main.swift"
 cat tests/Wall.swift >> "$dir/main.swift"
-if grep -Eq '= 3890|hostServer\.start\(|makeKeyAndOrderFront|Policy\(\.regular|activate\(ignoring|runModal|Application Support|homeDirectory|core\.\*mac|desk\.relay|stopModal\(withCode: \.OK|NSPasteboard\.general' "$dir/main.swift"; then echo "Refusing to run an unrestricted test" >&2; exit 1; fi
+if grep -Eq '= 3890|hostServer\.start\(|makeKeyAndOrderFront|Policy\(\.regular|activate\(ignoring|runModal|Application Support|homeDirectory|core\.\*mac|desk\.relay|stopModal\(withCode: \.OK|sender\.miniaturize|NSPasteboard\.general' "$dir/main.swift"; then echo "Refusing to run an unrestricted test" >&2; exit 1; fi
 clang -O2 RelaySocket.c -o "$dir/lanmac-relay-socket"
 clang -fobjc-arc -fmodules -fmodules-cache-path="$dir/modules" -c VirtualDisplay.m -o "$dir/bridge.o"
 swiftc -module-cache-path "$dir/modules" -import-objc-header VirtualDisplay.h "$dir/main.swift" AppInstall.swift CapturePolicy.swift DirectLink.swift FileExchange.swift \

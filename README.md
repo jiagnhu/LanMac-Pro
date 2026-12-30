@@ -57,7 +57,8 @@ LanMac-Pro/
 │       └── start_mac_lan.command  # macOS 纯局域网模式启动脚本
 ├── assets/
 │   ├── LanMac.ico                 # Windows 4 分辨率高分图标 (256/48/32/16)
-│   └── LanMac.png                 # macOS AppIcon 源文件 (512x512)
+│   ├── LanMac.png                 # macOS AppIcon 源文件 (1024x1024)
+│   └── DrawIcon.swift             # 绘制图标的代码
 ├── licenses/                      # 随安装包附带的 EasyTier（LGPL-3.0）与 Concentus（BSD-3-Clause）许可说明
 ├── build_windows.ps1              # Windows 一键编译脚本（支持单文件封装 EasyTier 与私有 mesh.conf）
 ├── release_win.ps1                # Windows 公开版自动打包与发布脚本（生成 zip 与 latest-win.json 供应用内更新）
@@ -119,6 +120,7 @@ chmod +x src/macos/build_mac_app.command src/macos/start_mac_lan.command
 |---|---|---|
 | 切换全屏 / 退出全屏 | `Ctrl+Alt+F`（监控墙支持 `Esc` / `F11`） | `⌃⌥F` / `⌃⌥Esc` |
 | 将当前大屏缩回监控宫格 | `Ctrl+Alt+G`（或点大屏 `×`） | `⌃⌥G`（或点大屏 `×`） |
+| 收起主窗口，软件继续运行 | - | 点主窗口的关闭按钮，点程序坞图标还原 |
 | 切换画质（自动 / 1920 / 1600 / 1280 / 2K / 原生） | `Ctrl+Alt+0` ~ `3` / `5` / `6` | `⌃⌥0` ~ `3` / `5` / `6` |
 | 开关远端声音 / 静音对方扬声器 | `Ctrl+Alt+S` / `Ctrl+Alt+U` | 菜单栏「声音」 |
 | 开启/关闭远端隐私保护屏保 | `Ctrl+Alt+P`（本机紧急解除 `Ctrl+Alt+Esc`） | `⌃⌥P`（本机紧急解除 `⌃⌥Esc`） |

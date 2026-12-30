@@ -102,6 +102,14 @@ extension UnifiedAppController {
         check(asked() == [9, 1, 0, 0], "but nothing as long as it stays the same")
         gridLayoutMode = 1; layoutWall(); settle()
         check(asked() == first, "back again")
+        // The close button puts the app into the Dock. Nothing is cut off.
+        isDone = false
+        check(!windowShouldClose(window) && isDone && !applicationShouldTerminateAfterLastWindowClosed(app), "closing the window does not quit the app")
+        isDone = false
+        windowDidMiniaturize(Notification(name: NSWindow.didMiniaturizeNotification))
+        check(asked().prefix(2) == [6, 1] && tile.connected && tiles.contains { $0 === tile }, "in the Dock the picture rests, but the connection stays")
+        windowDidDeminiaturize(Notification(name: NSWindow.didDeminiaturizeNotification))
+        check(asked() == first && asked().prefix(2) == [6, 0], "and it goes on when the window is back")
         gridLayoutMode = 0; layoutWall()
         tile.pretend(state); Darwin.close(pair[0]); Darwin.close(pair[1])
     }

@@ -177,7 +177,7 @@ struct VideoFlowControl {
     private var sent: UInt32
     private var acked: UInt32
     private var feedback = false
-    private var history: [(sequence: UInt32, time: TimeInterval, bytes: Int, alone: Bool)] = []
+    private var history: [(sequence: UInt32, time: TimeInterval, bytes: Int, alone: Bool, tiny: Bool, telling: Bool)] = []
     private var smoothedMs: Double?
     private(set) var lastAckMs: Double?
     // Relayed connections keep the short window. Their buffers are not ours.
@@ -233,6 +233,7 @@ struct VideoFlowControl {
     }
 
     func canEncode(encoding: Int, sending: Int, now: TimeInterval) -> Bool {
+        let outstanding = self.outstanding - history.reduce(0) { $0 + ($1.tiny ? 1 : 0) }
         guard encoding + sending < 2 else { return false }
         guard feedback else { return true }
         // How large the frame in the encoder gets is not known yet, so on a narrow link wait for it.
@@ -245,11 +246,14 @@ struct VideoFlowControl {
             now - (history.last?.time ?? now) >= patience
     }
 
-    mutating func queued(at time: TimeInterval, bytes: Int = 0) {
+    // repeated: the same picture once more, see StillPicture. That it takes a while, or that a change waits
+    // behind it, does not mean that the link is overloaded. tiny: nothing needs to wait for this one.
+    mutating func queued(at time: TimeInterval, bytes: Int = 0, repeated: Bool = false, tiny: Bool = false) {
+        let telling = !repeated && !history.contains { !$0.telling && !$0.tiny }
         let alone = sent == acked
         sent &+= 1
         if history.count == 32 { history.removeFirst() }
-        history.append((sent, time, bytes, alone))
+        history.append((sent, time, bytes, alone, tiny, telling))
     }
 
     @discardableResult
@@ -261,7 +265,7 @@ struct VideoFlowControl {
         lastAckMs = nil
         if let index = history.firstIndex(where: { $0.sequence == seq }) {
             let sample = max(0, (now - history[index].time) * 1000)
-            lastAckMs = sample
+            lastAckMs = history[index].telling ? sample : nil
             smoothedMs = 0.8 * (smoothedMs ?? sample) + 0.2 * sample
             let bytes = history[...index].reduce(0) { $0 + $1.bytes }
             measure(bytes, at: now)
@@ -305,8 +309,9 @@ struct VideoFlowControl {
         return outstanding >= (direct ? limit : 1) && oldestAgeMs(at: now) >= patience
     }
 
-    func oldestAgeMs(at now: TimeInterval) -> Double {
-        guard feedback, outstanding > 0, let oldest = history.first else { return 0 }
+    // telling: only what says something about how busy the link is.
+    func oldestAgeMs(at now: TimeInterval, telling: Bool = false) -> Double {
+        guard feedback, outstanding > 0, let oldest = history.first(where: { $0.telling || !telling }) else { return 0 }
         return max(0, (now - oldest.time) * 1000)
     }
 }
@@ -346,6 +351,69 @@ func bitrateLimits(_ flow: VideoFlowControl, floor: Int32, top: Int32, at now: T
     return (min(floor, top), max(floor, Int32(min(Double(top), through * 0.85))))
 }
 
+// Windows key codes that often change much of the screen: Return, Page Up and Down, and Control or Command, which begin a shortcut.
+func changesMuch(_ key: UInt16) -> Bool { [0x0D, 0x21, 0x22, 0x11, 0xA2, 0xA3, 0x5B, 0x5C].contains(key) }
+
+// What moves is sent coarse so that it arrives soon. Once it stands still the same picture goes out again,
+// each time a bit finer, until nothing is left to add. The encoder then stays that fine, so a letter that is
+// typed is sharp at once. Another page would take four times as long, though. A few repeats at a tiny bitrate
+// lead the encoder back first. They cost about 10 ms each and next to no data.
+struct StillPicture {
+    static let backBitrate: Int32 = 10_000
+    private static let finest = 10
+
+    private var changed: TimeInterval = 0
+    private var wait: TimeInterval = 0.3
+    private var room = 0 // bytes, in proportion to what has changed
+    private var repeats = 0, quiet = 0
+    private var moved = 0 // bytes since the encoder was at its finest
+    private var fine = 0 // steps from what it uses for motion
+
+    mutating func arrived(at now: TimeInterval) { changed = now }
+
+    // A changed picture has been encoded.
+    // part: how much of it. slow: a repeat takes so long that it must not get between two letters.
+    mutating func sent(_ bytes: Int, pixels: Int, part: Double = 1, slow: Bool = false) {
+        if part < 0.03 {
+            fine = min(Self.finest, fine + 1) // While only something small turns, the encoder sharpens the rest by itself.
+        } else {
+            moved += bytes
+            if moved >= 40_000 { fine = 0 } // By now the encoder has gone back on its own.
+        }
+        guard fine < Self.finest || room > 0 else { return } // As sharp as the rest.
+        room = min(pixels * 2 / 5, room + max(4000, bytes * 16))
+        wait = slow ? 0.5 : bytes < 6000 ? 0.12 : 0.3 // typing or a whole window
+        repeats = 60; quiet = 0
+    }
+
+    private var isDone: Bool { room <= 0 || repeats == 0 || quiet >= 3 && fine >= Self.finest }
+    // How long until the next repeat, nil if there is nothing to add.
+    func delay(at now: TimeInterval) -> TimeInterval? {
+        changed > 0 && !isDone ? max(0, wait - (now - changed)) : nil
+    }
+    mutating func repeated(_ bytes: Int) {
+        room -= bytes; repeats -= 1
+        fine = min(Self.finest, fine + 1); moved = 0
+        quiet = bytes < 400 ? quiet + 1 : 0
+        if isDone { room = 0 }
+    }
+
+    // How many repeats should lead the encoder back before a change of this part of the picture. None if
+    // the link carries the finer picture in the time that they take: about one bit more for each pixel of text.
+    func stepsBack(area: Double, pixels: Int, throughput: Double?, direct: Bool) -> Int {
+        let steps = min(8, fine), more = area * Double(pixels) / (direct ? 100e6 : max(300_000, throughput ?? 2_000_000))
+        return more > Double(steps) * 0.012 ? steps : 0
+    }
+    mutating func wentBack(at now: TimeInterval) { fine = 0; changed = now; wait = 0.3 }
+
+    // About what the link carries in the meantime, so that one repeat never keeps the next change waiting for long.
+    static func bitrate(throughput: Double?, current: Int32, direct: Bool) -> Int32 {
+        guard !direct else { return 40_000_000 }
+        let through = throughput ?? 0
+        return Int32(min(40e6, max(Double(current), through * (through < 2_000_000 ? 1 : 1.8))))
+    }
+}
+
 struct VideoMean {
     private var total = 0.0
     private(set) var count = 0
@@ -379,14 +447,16 @@ let qualityChoices: [(title: String, tier: UInt8)] = [
 
 // nativeWidth counts pixels, bounds may count points. The levels above 1920 never
 // enlarge the picture. H.264 encoders stop at 2304 lines.
-func computeHostStreamSize(bounds: CGRect, nativeWidth: Int, tier: UInt8) -> (Int, Int) {
+// small: the room that the viewer has for the thumbnail, in pixels. As large as it is shown it is as sharp
+// as it can be there. Viewers before 5.2.9 do not say, and enlarge 480.
+func computeHostStreamSize(bounds: CGRect, nativeWidth: Int, tier: UInt8, small: (w: Int, h: Int) = (0, 0)) -> (Int, Int) {
     let targetW: Int, maxH: Int, minW: Int, minH: Int
     let aspect = Double(bounds.width) / max(1.0, Double(bounds.height))
     let tallest = max(1440, Int(round(Double(nativeWidth) / aspect)))
     switch tier {
     case 2: targetW = 1600; maxH = 1200; minW = 640; minH = 480
     case 3: targetW = 1280; maxH = 960;  minW = 640; minH = 480
-    case 4: targetW = 480;  maxH = 360;  minW = 320; minH = 200
+    case 4: targetW = max(480, min(small.w, 1920, nativeWidth)); maxH = max(360, min(small.h, 1440)); minW = 320; minH = 200
     case 5: targetW = min(2560, max(1920, nativeWidth)); maxH = min(1920, tallest); minW = 640; minH = 480
     case 6: targetW = min(3840, max(1920, nativeWidth)); maxH = min(2304, tallest); minW = 640; minH = 480
     default: targetW = 1920; maxH = 1440; minW = 640; minH = 480
@@ -400,10 +470,10 @@ func hostTierFps(tier: UInt8, baseFps: Int) -> Int { return tier == 4 ? 5 : max(
 
 // own: through a relay of the user's own, which carries more than a public one. What it does not
 // carry shows in the throughput, so the limits are those of the local network.
-func hostTierBitrate(tier: UInt8, isWan: Bool, fast: Bool = false, own: Bool = false) -> Int32 {
+func hostTierBitrate(tier: UInt8, isWan: Bool, fast: Bool = false, own: Bool = false, width: Int = 480) -> Int32 {
     let mbps: Double, isWan = isWan && !own
     switch tier {
-    case 4: return 220_000
+    case 4: return Int32(min(isWan ? 600_000 : 3_500_000, 220_000 * pow(Double(max(480, width)) / 480, 2)))
     case 6: mbps = fast ? 70 : (isWan ? 4.4 : 22)
     case 5: mbps = fast ? 45 : (isWan ? 3.6 : 14)
     case 3: mbps = fast ? 16 : (isWan ? 1.1 : 3.5)
@@ -413,12 +483,12 @@ func hostTierBitrate(tier: UInt8, isWan: Bool, fast: Bool = false, own: Bool = f
     return Int32(mbps * 1_000_000)
 }
 
-// Automatic quality moves along this list. Over a cable it begins at 2560. Through an own relay it stays
-// at 1920, where text can be read, and a narrow link only makes it coarser for a moment.
-private func automaticTiers(fast: Bool, own: Bool = false) -> [UInt8] { own ? [1] : fast ? [5, 1, 2, 3] : [1, 2, 3] }
+// Automatic quality moves along this list. Over a cable it begins at 2560. Through an own relay it begins at
+// 1920 and never goes below, where text can be read. A narrow link only makes it coarser for a moment.
+private func automaticTiers(fast: Bool, own: Bool = false) -> [UInt8] { own ? [5, 1] : fast ? [5, 1, 2, 3] : [1, 2, 3] }
 
 // Through the internet it begins at the smallest one. What a relay carries only shows with the first pictures.
-func automaticStart(fast: Bool, wan: Bool = false, own: Bool = false) -> UInt8 { wan && !own ? 3 : automaticTiers(fast: fast, own: own)[0] }
+func automaticStart(fast: Bool, wan: Bool = false, own: Bool = false) -> UInt8 { own ? 1 : wan ? 3 : automaticTiers(fast: fast)[0] }
 
 // Bits per second for the first picture, and after a level that says nothing about this one.
 func startBitrate(_ ceiling: Int32, wan: Bool, throughput: Double?, own: Bool = false) -> Int32 {
@@ -430,6 +500,9 @@ func startBitrate(_ ceiling: Int32, wan: Bool, throughput: Double?, own: Bool = 
 func automaticMayClimb(to tier: UInt8, throughput: Double?) -> Bool {
     (throughput ?? 0) >= Double(hostTierBitrate(tier: tier, isWan: true)) * 1.5
 }
+
+// An own relay rarely carries 60 large pictures a second. That alone is no reason for a smaller one.
+func isCongested(dropped: Int, sent: Int, delayed: Bool, own: Bool) -> Bool { delayed || dropped >= 12 && !(own && sent >= 20) }
 
 func automaticStep(from tier: UInt8, down: Bool, fast: Bool, own: Bool = false) -> UInt8? {
     let tiers = automaticTiers(fast: fast, own: own)

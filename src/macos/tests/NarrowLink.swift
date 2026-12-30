@@ -193,7 +193,8 @@ private func exercise() async throws {
         testWindow!.contentView = page; change { _ in }
     }
     try await Task.sleep(nanoseconds: 250_000_000)
-    let viewers = (ownRelay ? [(3_000, 0, 0), (5_000, 0, 0), (20_000, 0, 0)] : [(150, 0, 0.3), (400, 3, 0.3), (12_000, 0, 0)]).map { Viewer(kbps: $0.0, quality: UInt8($0.1), bunch: $0.2, sources: sources, bounds: CGDisplayBounds(id)) }
+    let only = Int(ProcessInfo.processInfo.environment["LANMAC_KBPS"] ?? "") // a single viewer, so that they do not share the encoder
+    let viewers = (only != nil ? [(only!, 0, 0)] : ownRelay ? [(3_000, 0, 0), (5_000, 0, 0), (20_000, 0, 0)] : [(150, 0, 0.3), (400, 3, 0.3), (12_000, 0, 0)]).map { Viewer(kbps: $0.0, quality: UInt8($0.1), bunch: $0.2, sources: sources, bounds: CGDisplayBounds(id)) }
     for v in viewers { v.start() }
     func phase(_ name: String, _ seconds: Double, every gap: Double, _ body: @escaping @MainActor (Page) -> Void) async throws {
         lock.lock(); phases.append((name, drawn.count)); lock.unlock()

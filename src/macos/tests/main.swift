@@ -98,6 +98,10 @@ check(HostControlStatus(payload: Data([1, 11, 0, 7]))?.sharp == false, "older ho
 let wide = CGRect(x: 0, y: 0, width: 2560, height: 1440)
 func size(_ tier: UInt8, _ native: Int, _ b: CGRect = wide) -> [Int] { let r = computeHostStreamSize(bounds: b, nativeWidth: native, tier: tier); return [r.0, r.1] }
 check(size(1, 2560) == [1920, 1080] && size(4, 2560) == [480, 270], "existing levels unchanged")
+func small(_ w: Int, _ h: Int, _ native: Int = 3024, _ b: CGRect = CGRect(x: 0, y: 0, width: 1512, height: 982)) -> [Int] { let r = computeHostStreamSize(bounds: b, nativeWidth: native, tier: 4, small: (w, h)); return [r.0, r.1] }
+check(small(0, 0) == [480, 312] && small(300, 200) == [480, 312] && small(1220, 1000) == [1220, 792] && small(1220, 500) == [770, 500], "small pictures are as large as they are shown, \(small(1220, 1000)) \(small(1220, 500))")
+check(small(5000, 5000) == [1920, 1246] && small(1700, 1200, 1440) == [1440, 934], "but not larger than 1920 or than the screen, \(small(5000, 5000)) \(small(1700, 1200, 1440))")
+check(hostTierBitrate(tier: 4, isWan: false, width: 960) == 880_000 && hostTierBitrate(tier: 4, isWan: true, width: 1920) == 600_000 && hostTierBitrate(tier: 4, isWan: true, own: true, width: 1920) == 3_500_000, "and get as much data as their size needs, except through public relays")
 check(size(5, 2560) == [2560, 1440] && size(6, 2560) == [2560, 1440], "2560 monitor")
 check(size(5, 5120) == [2560, 1440] && size(6, 5120) == [3840, 2160], "4K monitor in Retina mode")
 check(size(6, 1920) == [1920, 1080] && size(5, 1440) == [1920, 1080], "small monitors are not enlarged past 1920")
@@ -355,7 +359,61 @@ check(automaticStart(fast: false, wan: true) == 3 && startBitrate(2_600_000, wan
     && startBitrate(2_600_000, wan: true, throughput: 150_000) == 127_500 && startBitrate(9_000_000, wan: false, throughput: nil) == 9_000_000, "begin small through the internet only")
 check([1, 5, 6].map { hostTierBitrate(tier: $0, isWan: true, own: true) } == [1, 5, 6].map { hostTierBitrate(tier: $0, isWan: false) } && automaticStart(fast: false, wan: true, own: true) == 1
     && startBitrate(9_000_000, wan: true, throughput: nil, own: true) == 2_000_000, "an own relay carries what the local network does, and shows 1920 from the start")
-check(automaticStep(from: 1, down: true, fast: false, own: true) == nil && automaticStep(from: 1, down: false, fast: false, own: true) == nil && automaticStep(from: 3, down: true, fast: false, own: true) == nil, "and never less")
+check(automaticStep(from: 1, down: true, fast: false, own: true) == nil && automaticStep(from: 3, down: true, fast: false, own: true) == nil, "and never less")
+check(automaticStep(from: 1, down: false, fast: false, own: true) == 5 && automaticStep(from: 5, down: true, fast: false, own: true) == 1
+    && automaticMayClimb(to: 5, throughput: 7_400_000) && !automaticMayClimb(to: 5, throughput: 4_000_000), "but 2560 if there is room for it")
+check(!isCongested(dropped: 24, sent: 36, delayed: false, own: true) && isCongested(dropped: 40, sent: 12, delayed: false, own: true)
+    && isCongested(dropped: 0, sent: 60, delayed: true, own: true) && isCongested(dropped: 12, sent: 48, delayed: false, own: false), "36 pictures a second are enough to stay there")
+
+// A picture that stands still. size: what a repeat costs, given how many there have been.
+func standStill(_ still: inout StillPicture, from start: TimeInterval, size: (Int) -> Int) -> (repeats: Int, bytes: Int, first: Double?) {
+    var t = start, repeats = 0, bytes = 0, first: Double?
+    while t < start + 20 {
+        if still.delay(at: t) == 0 { first = first ?? t - start; let b = size(repeats); repeats += 1; bytes += b; still.repeated(b) }
+        t += 0.01
+    }
+    return (repeats, bytes, first)
+}
+let screen = 1920 * 1246
+func back(_ still: StillPicture, _ area: Double, _ throughput: Double? = 7_400_000, direct: Bool = false) -> Int { still.stepsBack(area: area, pixels: screen, throughput: throughput, direct: direct) }
+var still = StillPicture()
+check(still.delay(at: 5) == nil && back(still, 1) == 0, "nothing to sharpen before the first picture")
+still.arrived(at: 10); still.sent(100_000, pixels: screen)
+check(abs((still.delay(at: 10.2) ?? 9) - 0.1) < 0.001 && still.delay(at: 10.31) == 0 && back(still, 1) == 0, "what moves is left alone")
+var done = standStill(&still, from: 10) { $0 < 12 ? 60_000 : 160 }
+check(done.repeats == 15 && still.delay(at: 40) == nil, "it ends once nothing is left to add, \(done)")
+still.arrived(at: 41); still.sent(300, pixels: screen)
+check(still.delay(at: 42) == nil && back(still, 0.01) == 0, "a letter or a clock is sharp right away and costs no repeats")
+check(back(still, 1) == 8 && back(still, 0.4) == 8 && back(still, 0.1) == 0 && back(still, 1, 100_000_000) == 0 && back(still, 1, nil, direct: true) == 0 && back(still, 1, nil) == 8, "before another page the encoder is led back, unless the link is wide")
+still.wentBack(at: 45); still.arrived(at: 45.1); still.sent(100_000, pixels: screen)
+check(back(still, 1) == 0 && still.delay(at: 45.2)! > 0, "only once")
+done = standStill(&still, from: 45.1) { _ in 60_000 }
+check(done.bytes < 1_100_000 && still.delay(at: 80) == nil, "there is a limit if there is always more to add, \(done)")
+still.wentBack(at: 81)
+check(still.delay(at: 90) == nil, "a click that changes nothing costs no repeats")
+still.arrived(at: 91); still.sent(300, pixels: screen)
+done = standStill(&still, from: 91) { _ in 150 }
+check(done.repeats == 10 && done.first! < 0.14, "a letter after it gets as sharp as the rest, \(done)")
+for i in 0..<40 { still.arrived(at: 120 + Double(i) / 30); still.sent(9_000, pixels: screen) }
+check(back(still, 1) == 0 && still.delay(at: 122) == 0, "a small video ends sharp as well")
+still.repeated(60_000); still.arrived(at: 122.1)
+check(still.delay(at: 122.2)! > 0 && back(still, 1, 1_000_000) == 1, "and sharpening stops at once when something moves")
+still.wentBack(at: 130)
+for i in 0..<40 { still.arrived(at: 130 + Double(i) / 30); still.sent(9_000, pixels: screen, part: 0.001) }
+check(back(still, 1) == 8, "while only something small turns the encoder gets fine as well")
+check([0x0D, 0x5B, 0x11].allSatisfy { changesMuch($0) } && ![0x41, 0x20, 0x08, 0x10].contains { changesMuch($0) }, "typing keeps the encoder fine")
+var tiny = VideoFlowControl(); tiny.enableFeedback()
+for _ in 0..<8 { tiny.queued(at: 1, bytes: 150, tiny: true) }
+check(tiny.canEncode(encoding: 0, sending: 0, now: 1.001), "what leads the encoder back holds nothing up")
+var busy = VideoFlowControl(); busy.enableFeedback()
+busy.queued(at: 1, bytes: 90_000, repeated: true); busy.queued(at: 1.05, bytes: 300)
+check(busy.oldestAgeMs(at: 1.3, telling: true) == 0 && busy.oldestAgeMs(at: 1.3) > 290, "sharpening is no sign of a busy link")
+busy.acknowledge(1, at: 1.3); check(busy.lastAckMs == nil, "nor its own time"); busy.acknowledge(2, at: 1.31); check(busy.lastAckMs == nil, "nor that of a letter behind it")
+busy.queued(at: 2, bytes: 300); check(busy.oldestAgeMs(at: 2.2, telling: true) > 190, "unlike a change on its own")
+still = StillPicture(); still.arrived(at: 1); still.sent(300, pixels: screen, slow: true)
+check(still.delay(at: 1.2)! > 0.29, "on a slow link sharpening waits for a pause in the typing")
+check(StillPicture.bitrate(throughput: 7_000_000, current: 4_000_000, direct: false) == 12_600_000 && StillPicture.bitrate(throughput: 1_000_000, current: 700_000, direct: false) == 1_000_000
+    && StillPicture.bitrate(throughput: nil, current: 2_000_000, direct: false) == 2_000_000 && StillPicture.bitrate(throughput: nil, current: 9_000_000, direct: true) == 40_000_000, "no more at a time than the link carries")
 check(!automaticMayClimb(to: 2, throughput: nil) && !automaticMayClimb(to: 2, throughput: 800_000) && automaticMayClimb(to: 1, throughput: 5_000_000), "larger pictures only through a wide link")
 check(relay(kbps: 150, bytes: 400).sent > 200, "small changes go through at once on a narrow link")
 for bytes in [4_000, 18_000] {

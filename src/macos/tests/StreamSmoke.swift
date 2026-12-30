@@ -97,6 +97,17 @@ private func checkSharp(_ fd: Int32, within limit: Double) {
     }
     fail("large view of a static desktop stays blurred, contrast \(seen)")
 }
+// A picture that stands still is sent again until it is sharp, and then no more.
+private func checkEnds(_ fd: Int32, within limit: Double) {
+    let start = ProcessInfo.processInfo.systemUptime
+    DispatchQueue.global().asyncAfter(deadline: .now() + limit) { _ = sendAll(fd, buildPacket(PKT_PING, Data([7]))) }
+    var last = 0.0, count = 0
+    while let (kind, _) = readPacket(fd), kind != PKT_PONG {
+        if kind == PKT_H264_AU { count += 1; last = ProcessInfo.processInfo.systemUptime - start }
+    }
+    guard count > 3, last < limit - 1.5 || count < 40 else { fail("static picture sent \(count) times, last after \(last) s") }
+    print("PASS static picture sharpened with \(count) pictures in \(Int(last * 1000)) ms, then only what changes")
+}
 // Levels chosen in quick succession, as with the shortcuts. The last one must win.
 private func checkLastLevelWins(_ fd: Int32, _ levels: [UInt8], width: Int) {
     for level in levels {
@@ -170,6 +181,12 @@ private func exercise() async throws -> UInt32 {
         checkStream(client, width: width, count: 1)
     }
     guard session.liveStream === original else { fail("larger level restarted capture") }
+    // As large as the viewer shows it on the wall: 960 x 600 pixels of room for a display of 16:9.
+    guard sendAll(client, buildPacket(PKT_SET_CONFIG, Data([1, 4, 3, 192, 2, 88]))) else { fail("set small size") }
+    checkStream(client, width: 960, count: 1)
+    checkEnds(client, within: 6)
+    guard sendAll(client, buildPacket(PKT_SET_CONFIG, Data([1, 4]))) else { fail("set small size") }
+    checkStream(client, width: 480, count: 1)
     checkLastLevelWins(client, [1], width: 1920)
     checkLastLevelWins(client, [5, 1], width: 1920)
     checkLastLevelWins(client, [4, 0], width: automatic)

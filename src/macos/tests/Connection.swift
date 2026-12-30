@@ -55,8 +55,12 @@ private func testFilter(_ display: SCDisplay) async throws -> SCContentFilter {
 }
 
 // What the session needs from the app around it
-final class VideoViewStub { func forgetModifiers() {} }
-final class TileContainerView { let videoView = VideoViewStub() }
+final class VideoViewStub {
+    var bounds = NSRect.zero // no size of its own, see sendSmallQuality
+    func convertToBacking(_ rect: NSRect) -> NSRect { rect }
+    func forgetModifiers() {}
+}
+final class TileContainerView { let videoView = VideoViewStub(); func layoutSubtreeIfNeeded() {} }
 final class PopoutBigScreenController { func showTransfer(_ state: FileExchange.Status, lane: UInt8) { transfers.append((lane, state)) }; func updateTelemetry() {} }
 final class UnifiedAppController {
     var hostServer = MacHostServer() // never started

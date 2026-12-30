@@ -53,6 +53,12 @@ final class MadeUpHost {
     }
 }
 
+extension RemoteTileSession {
+    typealias State = (channel: PacketChannel?, alive: Bool, connected: Bool)
+    func pretendConnected(_ link: PacketChannel) -> State { let state = (channel, alive, connected); pretend((link, true, true)); return state }
+    func pretend(_ state: State) { sendLock.lock(); (channel, alive, connected) = state; sendLock.unlock() }
+}
+
 extension UnifiedAppController {
     // Does not wait for the timer.
     private func scan(_ times: Int = 1) {
@@ -70,6 +76,34 @@ extension UnifiedAppController {
         NSGraphicsContext.restoreGraphicsState()
         view.cacheDisplay(in: view.bounds, to: image)
         try? image.representation(using: .png, properties: [:])?.write(to: URL(fileURLWithPath: folder).appendingPathComponent(name + ".png"))
+    }
+
+    // What a computer on the wall is asked for: a picture as large as it is shown there.
+    private func testSmallPicture(_ tile: RemoteTileSession) {
+        var pair = [Int32](repeating: -1, count: 2)
+        check(socketpair(AF_UNIX, SOCK_STREAM, 0, &pair) == 0, "socketpair")
+        setSocketTimeouts(pair[1], readSec: 2, writeSec: 2)
+        let state = tile.pretendConnected(PacketChannel(fd: pair[0]))
+        func asked() -> [Int] {
+            while let (type, p) = readPacket(pair[1]) { // The app also asks for the delay now and then.
+                if type == PKT_SET_CONFIG { return p.count == 6 ? [Int(p[0]), Int(p[1]), Int(p[2]) << 8 | Int(p[3]), Int(p[4]) << 8 | Int(p[5])] : p.map(Int.init) }
+            }
+            return []
+        }
+        func shown() -> [Int] { let s = tile.containerView.videoView.convertToBacking(tile.containerView.videoView.bounds).size; return [1, 4, (Int(s.width.rounded(.up)) + 1) & ~1, (Int(s.height.rounded(.up)) + 1) & ~1] }
+        func settle() { contentView.layoutSubtreeIfNeeded(); RunLoop.main.run(until: Date() + 0.6) }
+        gridLayoutMode = 1; layoutWall(); applyAutoPausePolicy(for: tile)
+        let first = asked()
+        check(first == shown() && first[2] > 200 && asked() == [6, 0, 0, 0], "a picture as large as on the wall, \(first) \(shown())")
+        gridLayoutMode = 2; layoutWall(); settle()
+        let second = asked()
+        check(second == shown() && second[2] < first[2], "and a smaller one in a smaller place, \(second) \(shown())")
+        layoutWall(); settle(); tile.sendSetConfig(9, 1)
+        check(asked() == [9, 1, 0, 0], "but nothing as long as it stays the same")
+        gridLayoutMode = 1; layoutWall(); settle()
+        check(asked() == first, "back again")
+        gridLayoutMode = 0; layoutWall()
+        tile.pretend(state); Darwin.close(pair[0]); Darwin.close(pair[1])
     }
 
     func testWall(_ host: MadeUpHost) {
@@ -119,6 +153,7 @@ extension UnifiedAppController {
         scan()
         check(tiles.count == MAX_TILES && tiles.contains { $0.name == "PC" } && window.title.contains("在线 1"), "one that is on gets a place")
         host.answer = nil
+        testSmallPicture(tiles[0])
         testMesh()
         print("PASS \(passed) checks of the wall"); finish(0)
     }

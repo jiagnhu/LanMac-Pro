@@ -15,8 +15,7 @@ sed -e '/^final class MacHostServer/,$d' \
     -e '/^final class MacInputInjector/,/^}/d' \
     -e '/injector\.wakeDisplayNudge()/d' \
     -e '/injector\.releaseAllInputs()/d' \
-    -e '/case PKT_MOUSE_MOVE:/,/case PKT_KEY_EVENT:/d' \
-    -e '/injector\.handleKey/d' \
+    -e '/case PKT_MOUSE_MOVE:/,/case PKT_REQ_KEYFRAME:/{/case PKT_REQ_KEYFRAME:/!d;}' \
     -e '/injector\.trigger/d' \
     -e '/case PKT_CLIP_TEXT:/,/case PKT_PING:/{/case PKT_PING:/!d;}' \
     -e '/let cc = NSPasteboard.general.changeCount/,/^            }$/d' \

@@ -573,11 +573,38 @@ private struct HostDisplays {
     }
 }
 
+// How much of a captured picture has changed, 0 to 1. The rectangles are in its own pixels.
+func changedArea(_ rects: Any?, of image: CVPixelBuffer) -> Double {
+    guard let list = rects as? [[String: Any]] else { return 1 }
+    let sum = list.compactMap { CGRect(dictionaryRepresentation: $0 as CFDictionary) }.reduce(0) { $0 + Double($1.width * $1.height) }
+    return min(1, sum / Double(max(1, CVPixelBufferGetWidth(image) * CVPixelBufferGetHeight(image))))
+}
+
+// The same, by comparing the brightness in every 16th line, 16 pixels at a time. Takes up to 0.5 ms.
+func differingPart(_ a: CVPixelBuffer, _ b: CVPixelBuffer) -> Double {
+    let w = CVPixelBufferGetWidth(a), h = CVPixelBufferGetHeight(a)
+    guard w == CVPixelBufferGetWidth(b), h == CVPixelBufferGetHeight(b), w >= 16, h >= 16,
+          CVPixelBufferLockBaseAddress(a, .readOnly) == kCVReturnSuccess else { return 1 }
+    defer { CVPixelBufferUnlockBaseAddress(a, .readOnly) }
+    guard CVPixelBufferLockBaseAddress(b, .readOnly) == kCVReturnSuccess else { return 1 }
+    defer { CVPixelBufferUnlockBaseAddress(b, .readOnly) }
+    guard let p = CVPixelBufferGetBaseAddressOfPlane(a, 0), let q = CVPixelBufferGetBaseAddressOfPlane(b, 0) else { return 1 }
+    let rowA = CVPixelBufferGetBytesPerRowOfPlane(a, 0), rowB = CVPixelBufferGetBytesPerRowOfPlane(b, 0)
+    var differ = 0
+    for y in stride(from: 8, to: h, by: 16) {
+        let l = p + y * rowA, r = q + y * rowB
+        if memcmp(l, r, w) == 0 { continue }
+        for x in stride(from: 0, to: w - 15, by: 16) where memcmp(l + x, r + x, 16) != 0 { differ += 1 }
+    }
+    return Double(differ) / Double((h + 7) / 16 * (w / 16))
+}
+
 final class MacHostH264Encoder {
     var isReady: Bool { session != nil }
     private var session: VTCompressionSession?
     private let onAnnexB: (Data, Bool) -> Void
     private var forceKeyNext = true
+    private var bitrate: Int32, lastTime = CMTime.negativeInfinity
     // Display P3 or sRGB pixels. Viewers read this from the stream. Without it they
     // assume video colours, which look washed out.
     private let primaries: CFString
@@ -585,7 +612,7 @@ final class MacHostH264Encoder {
     private let matrix = kCVImageBufferYCbCrMatrix_ITU_R_709_2
 
     init(width: Int32, height: Int32, fps: Int32, bitrate: Int32, lowLatency: Bool = false, wideColor: Bool = false, onAnnexB: @escaping (Data, Bool) -> Void = { _, _ in }) {
-        self.onAnnexB = onAnnexB
+        self.onAnnexB = onAnnexB; self.bitrate = bitrate
         primaries = wideColor ? kCVImageBufferColorPrimaries_P3_D65 : kCVImageBufferColorPrimaries_ITU_R_709_2
         var sess: VTCompressionSession?
         var spec: [CFString: Any] = [kVTVideoEncoderSpecification_EnableHardwareAcceleratedVideoEncoder: true]
@@ -618,9 +645,9 @@ final class MacHostH264Encoder {
         let rateLimits: [NSNumber] = [NSNumber(value: Double(bitrate) / 8.0 * (isWan ? 1.35 : 1.5) * span), NSNumber(value: span)]
         VTSessionSetProperty(s, key: kVTCompressionPropertyKey_DataRateLimits, value: rateLimits as CFArray)
         VTSessionSetProperty(s, key: kVTCompressionPropertyKey_ExpectedFrameRate, value: NSNumber(value: fps))
-        // Nothing gets lost on the way, and viewers ask for a whole picture when they need one. Through a
-        // relay it takes seconds, in which nothing else arrives.
-        let kfSec = isWan ? 300 : 5
+        // Nothing gets lost on the way, and viewers ask for a whole picture when they need one. One that is
+        // as fine as a picture that stands still, see StillPicture, would hold up everything else.
+        let kfSec = lowLatency ? 5 : 300
         VTSessionSetProperty(s, key: kVTCompressionPropertyKey_MaxKeyFrameInterval, value: NSNumber(value: fps * Int32(kfSec)))
         VTSessionSetProperty(s, key: kVTCompressionPropertyKey_MaxKeyFrameIntervalDuration, value: NSNumber(value: Double(kfSec)))
         VTCompressionSessionPrepareToEncodeFrames(s)
@@ -628,8 +655,10 @@ final class MacHostH264Encoder {
     }
 
     func requestKeyframe() { forceKeyNext = true }
+    var isKeyframeDue: Bool { forceKeyNext }
     func updateBitrate(_ bps: Int32) {
-        guard let s = session else { return }
+        guard let s = session, bps != bitrate else { return }
+        bitrate = bps
         VTSessionSetProperty(s, key: kVTCompressionPropertyKey_AverageBitRate, value: NSNumber(value: bps))
         // On a narrow link a picture of a second's worth of data takes that second. Rather a coarse one soon.
         let span = bps < 1_000_000 ? 0.4 : 1.0
@@ -638,8 +667,11 @@ final class MacHostH264Encoder {
     }
     // Completes with nil on failure and with empty data if the encoder chose to
     // skip the frame to stay within its bitrate.
-    func encode(_ pb: CVPixelBuffer, pts: CMTime, completion: ((Data?, Bool) -> Void)? = nil) {
+    func encode(_ pb: CVPixelBuffer, pts: CMTime, mayBeKey: Bool = true, completion: ((Data?, Bool) -> Void)? = nil) {
         guard let s = session else { completion?(nil, false); return }
+        // A repeat of a picture can carry a later time than the change that follows it.
+        let pts = CMTimeMaximum(pts, CMTimeAdd(lastTime, CMTime(value: 1, timescale: 1_000_000)))
+        lastTime = pts
         // ScreenCaptureKit labels every frame as BT.709 video, whatever its colour
         // space. VideoToolbox would convert from that and lighten the greys.
         CVBufferRemoveAttachment(pb, kCVImageBufferCGColorSpaceKey)
@@ -647,7 +679,7 @@ final class MacHostH264Encoder {
         CVBufferSetAttachment(pb, kCVImageBufferTransferFunctionKey, transfer, .shouldPropagate)
         CVBufferSetAttachment(pb, kCVImageBufferYCbCrMatrixKey, matrix, .shouldPropagate)
         var props: CFDictionary? = nil
-        let forced = forceKeyNext
+        let forced = forceKeyNext && mayBeKey
         if forced { forceKeyNext = false; props = [kVTEncodeFrameOptionKey_ForceKeyFrame: kCFBooleanTrue] as CFDictionary }
         let status = VTCompressionSessionEncodeFrame(s, imageBuffer: pb, presentationTimeStamp: pts,
                 duration: .invalid, frameProperties: props, infoFlagsOut: nil) { [weak self] error, flags, sb in
@@ -980,7 +1012,10 @@ private final class MacHostSession: NSObject, SCStreamOutput, SCStreamDelegate {
         let image: CVPixelBuffer
         let pts: CMTime
         let arrived: TimeInterval
+        var isRepeat = false
+        var area = 1.0 // the part of the picture that has changed
     }
+    private enum FrameKind { case change, finer, back } // see StillPicture
     // All flow control state including the one replaceable source is protected by frameLock.
     private var flow: VideoFlowControl
     private var rateController = VideoRateController()
@@ -1011,7 +1046,9 @@ private final class MacHostSession: NSObject, SCStreamOutput, SCStreamDelegate {
     private var clipTimer: DispatchSourceTimer?
     private var sleepActivity: NSObjectProtocol?
     private var lastWakeCheck: TimeInterval = 0
-    private var refinements = 0 // of the picture that stands still
+    private var still = StillPicture(), stillCheck = false
+    private var shown: RawFrame? // what the encoder has seen last
+    private var smallBox = (w: 0, h: 0) // see computeHostStreamSize
     private let channel: PacketChannel
     // Only on encrypted connections. Set before the receive loop starts.
     private var copies: FileExchange?, drops: FileExchange?
@@ -1223,7 +1260,7 @@ private final class MacHostSession: NSObject, SCStreamOutput, SCStreamDelegate {
     }
 
     private func configure(_ request: SwitchRequest) async throws {
-        let (old, oldIdx, oldTier) = locked { (screens, curDisplayIdx, activeTier) }
+        let (old, oldIdx, oldTier, small) = locked { (screens, curDisplayIdx, activeTier, smallBox) }
         let oldID = old.list[oldIdx].displayID
         let sources = request.refresh
             ? try await HostDisplays.resolve(mode: old.mode, keeping: old.owner) : old
@@ -1234,17 +1271,24 @@ private final class MacHostSession: NSObject, SCStreamOutput, SCStreamDelegate {
         let tier = max(1, min(6, request.tier ?? oldTier))
         let bounds = CGDisplayBounds(display.displayID)
         guard !bounds.isEmpty, !bounds.isInfinite else { throw HostDisplayError.unavailable }
-        let (w, h) = computeHostStreamSize(bounds: bounds, nativeWidth: nativePixelWidth(display.displayID), tier: tier)
+        let (w, h) = computeHostStreamSize(bounds: bounds, nativeWidth: nativePixelWidth(display.displayID), tier: tier, small: small)
+        let bps = hostTierBitrate(tier: tier, isWan: isWanMode, fast: isFastLink, own: isOwnRelay, width: w)
+        // On a small display several levels have the same size. The thumbnail has fewer pictures a second.
         if !request.recovery && display.displayID == oldID &&
-            tier == oldTier && locked({ running && scStream != nil && streamW == w && streamH == h }) {
-            locked { screens = sources; curDisplayIdx = idx }
+            (tier == 4) == (oldTier == 4) && locked({ running && scStream != nil && streamW == w && streamH == h }) {
+            locked {
+                screens = sources; curDisplayIdx = idx
+                if tier != oldTier {
+                    activeTier = tier; maxBitrate = bps; curBitrate = min(curBitrate, bps)
+                    autoCongestSecs = 0; autoClearSecs = 0; lastSwitchTime = ProcessInfo.processInfo.systemUptime
+                }
+            }
             injector.updateBounds(bounds)
             sendStreamInfo()
             return
         }
         guard alive, CGPreflightScreenCaptureAccess() else { throw HostDisplayError.permission }
         let rate = hostTierFps(tier: tier, baseFps: fps)
-        let bps = hostTierBitrate(tier: tier, isWan: isWanMode, fast: isFastLink, own: isOwnRelay)
         let cfg = SCStreamConfiguration()
         cfg.width = w; cfg.height = h
         cfg.minimumFrameInterval = CMTime(value: 1, timescale: CMTimeScale(rate))
@@ -1304,6 +1348,7 @@ private final class MacHostSession: NSObject, SCStreamOutput, SCStreamDelegate {
                 intervalSent = 0; intervalReplaced = 0; longestWriteMs = 0
                 ackInterval = VideoMean()
                 encoding = 0; latest = nil; cached = nil; consecutiveFailures = 0
+                still = StillPicture(); shown = nil
                 lastSwitchTime = ProcessInfo.processInfo.systemUptime
                 lastSampleTime = 0
                 watchdog.arm(lastSwitchTime)
@@ -1351,6 +1396,7 @@ private final class MacHostSession: NSObject, SCStreamOutput, SCStreamDelegate {
                 rateController = VideoRateController()
                 autoCongestSecs = 0; autoClearSecs = 0
                 lastSwitchTime = ProcessInfo.processInfo.systemUptime
+                still = StillPicture(); shown = nil; still.arrived(at: lastSwitchTime)
             }
             sendStreamInfo()
             // A static desktop may not produce another sample at the new size.
@@ -1390,12 +1436,34 @@ private final class MacHostSession: NSObject, SCStreamOutput, SCStreamDelegate {
 
     // Called under frameLock. A decoder can ask for an IDR while there is no
     // new ScreenCaptureKit callback. Never resend pixels from a retired stream.
-    private func resendStaticImage(at now: TimeInterval) {
+    private func resendStaticImage(at now: TimeInterval, isRepeat: Bool = false) {
         guard running, !videoPaused, scStream != nil, latest == nil, let frame = cached else { return }
-        let pts = CMTimeAdd(frame.pts, CMTime(value: 1, timescale: 1_000_000))
-        latest = RawFrame(image: frame.image, pts: pts, arrived: now)
+        // The encoder goes by these times. A picture that has long stood still must not look like fast motion.
+        var pts = CMTimeAdd(frame.pts, CMTime(value: 1, timescale: 1_000_000))
+        if isRepeat { pts = CMTimeMaximum(pts, CMTimeAdd(frame.pts, CMTime(seconds: now - frame.arrived, preferredTimescale: 1_000_000))) }
+        latest = RawFrame(image: frame.image, pts: pts, arrived: now, isRepeat: isRepeat)
         cached = nil
         wakeSenderIfNeeded()
+    }
+
+    // Called under frameLock whenever something has been encoded or has arrived at the viewer.
+    private func continueStillPicture() {
+        // Over a cable it is sharp at once, and that encoder leaves out frames instead.
+        guard running, !videoPaused, !isSwitching, !(isFastLink && activeTier != 4), latest == nil, cached != nil, encoding == 0 else { return }
+        let now = ProcessInfo.processInfo.systemUptime
+        guard let delay = still.delay(at: now) else { return }
+        if delay == 0 {
+            // One at a time, so that a change never waits behind several.
+            if pendingVideoFrames == 0 && flow.outstanding == 0 { resendStaticImage(at: now, isRepeat: true) }
+        } else if !stillCheck {
+            stillCheck = true
+            captureQueue.asyncAfter(deadline: .now() + max(0.01, delay)) { [weak self] in
+                self?.locked { [weak self] in
+                    self?.stillCheck = false
+                    self?.continueStillPicture()
+                }
+            }
+        }
     }
 
     // Timer and manual test requests both run on the main queue. Check the
@@ -1474,10 +1542,11 @@ private final class MacHostSession: NSObject, SCStreamOutput, SCStreamDelegate {
         if displayed > 0 && displayed <= ticks {
             captureTimes.add(CMTimeGetSeconds(CMClockMakeHostTimeFromSystemUnits(ticks - displayed)) * 1000)
         }
-        lastSampleTime = now; refinements = 0
-        if latest != nil { droppedInSec += 1; intervalReplaced += 1 }
+        lastSampleTime = now; still.arrived(at: now)
+        var area = changedArea(info?[.dirtyRects], of: image)
+        if let waiting = latest, !waiting.isRepeat { droppedInSec += 1; intervalReplaced += 1; area = min(1, area + waiting.area) }
         cached = nil
-        latest = RawFrame(image: image, pts: CMSampleBufferGetPresentationTimeStamp(sampleBuffer), arrived: now)
+        latest = RawFrame(image: image, pts: CMSampleBufferGetPresentationTimeStamp(sampleBuffer), arrived: now, area: area)
         frameLock.unlock()
         drainLatest()
     }
@@ -1497,10 +1566,48 @@ private final class MacHostSession: NSObject, SCStreamOutput, SCStreamDelegate {
         cached = frame
         latest = nil
         encoding += 1
-        waitTimes.add((now - frame.arrived) * 1000)
+        let whole = encoder.isKeyframeDue, isRepeat = frame.isRepeat && !whole
+        if !isRepeat { waitTimes.add((now - frame.arrived) * 1000) }
+        let rate = isRepeat ? StillPicture.bitrate(throughput: flow.throughput, current: curBitrate, direct: !isWanMode) : curBitrate
+        let old = shown, pixels = streamW * streamH
+        // Some apps draw their whole window again for every letter, so look what is really different.
+        let part = isRepeat ? 0 : whole ? 1 : frame.area < 0.03 ? frame.area : old.map { differingPart($0.image, frame.image) } ?? 1
+        let before = isRepeat ? 0 : still.stepsBack(area: part, pixels: pixels, throughput: flow.throughput, direct: !isWanMode)
+        shown = frame
+        if before > 0, old != nil { still.wentBack(at: now); encoding += before }
         frameLock.unlock()
+        if before > 0, let old = old { leadBack(encoder, old, before, stream) }
+        encoder.updateBitrate(rate)
         encoder.encode(frame.image, pts: frame.pts) { [weak self, weak stream] bytes, key in
-            self?.encoded(bytes, key: key, from: stream, started: now)
+            self?.encoded(bytes, key: key, from: stream, started: now, kind: isRepeat ? .finer : .change, part: part)
+        }
+    }
+
+    // On captureQueue, not under frameLock. See StillPicture.
+    private func leadBack(_ encoder: MacHostH264Encoder, _ old: RawFrame, _ steps: Int, _ stream: SCStream) {
+        let now = ProcessInfo.processInfo.systemUptime
+        encoder.updateBitrate(StillPicture.backBitrate)
+        for _ in 0..<steps {
+            encoder.encode(old.image, pts: old.pts, mayBeKey: false) { [weak self, weak stream] bytes, key in
+                self?.encoded(bytes, key: key, from: stream, started: now, kind: .back)
+            }
+        }
+    }
+
+    // A click, scrolling or a shortcut often changes much of the screen. Use the time until it does.
+    private func expectChange() {
+        captureQueue.async { [weak self] in
+            guard let self = self, let encoder = self.encoder else { return }
+            let work = self.locked { () -> (RawFrame, Int, SCStream)? in
+                guard self.running, !self.videoPaused, !self.isSwitching, let stream = self.scStream, let old = self.shown else { return nil }
+                let steps = self.still.stepsBack(area: 1, pixels: self.streamW * self.streamH, throughput: self.flow.throughput, direct: !self.isWanMode)
+                guard steps > 0 else { return nil }
+                if self.latest?.isRepeat == true { self.latest = nil; self.cached = old }
+                self.still.wentBack(at: ProcessInfo.processInfo.systemUptime)
+                self.encoding += steps
+                return (old, steps, stream)
+            }
+            if let (old, steps, stream) = work { self.leadBack(encoder, old, steps, stream) }
         }
     }
 
@@ -1518,7 +1625,7 @@ private final class MacHostSession: NSObject, SCStreamOutput, SCStreamDelegate {
         }
     }
 
-    private func encoded(_ bytes: Data?, key: Bool, from stream: SCStream?, started: TimeInterval) {
+    private func encoded(_ bytes: Data?, key: Bool, from stream: SCStream?, started: TimeInterval, kind: FrameKind, part: Double = 0) {
         let now = ProcessInfo.processInfo.systemUptime
         frameLock.lock()
         encoding = max(0, encoding - 1)
@@ -1538,7 +1645,10 @@ private final class MacHostSession: NSObject, SCStreamOutput, SCStreamDelegate {
         guard !data.isEmpty else {
             // Skipped, not failed. The next frame replaces it. If the desktop is
             // static now, there is none, so offer the same picture again.
-            if !skipRetry {
+            if kind != .change {
+                if kind == .finer { still.repeated(0) }
+                continueStillPicture()
+            } else if !skipRetry {
                 skipRetry = true
                 captureQueue.asyncAfter(deadline: .now() + 0.05) { [weak self] in
                     self?.locked { [weak self] in
@@ -1555,9 +1665,12 @@ private final class MacHostSession: NSObject, SCStreamOutput, SCStreamDelegate {
         encodeTimes.add((now - started) * 1000)
         pendingVideoFrames += 1
         sentInSec += 1
-        intervalSent += 1
-        flow.queued(at: now, bytes: data.count)
-        watchdog.frame(now)
+        flow.queued(at: now, bytes: data.count, repeated: kind != .change, tiny: kind == .back)
+        if kind == .change {
+            still.sent(data.count, pixels: streamW * streamH, part: part, slow: isWanMode && flow.throughput ?? 0 < 1_000_000)
+            intervalSent += 1
+        } else if kind == .finer { still.repeated(data.count) }
+        if kind == .change { watchdog.frame(now) }
         frameLock.unlock()
 
         sendQueue.async { [weak self] in
@@ -1570,8 +1683,8 @@ private final class MacHostSession: NSObject, SCStreamOutput, SCStreamDelegate {
             self.locked {
                 self.pendingVideoFrames -= 1
                 self.writeTimes.add(elapsed)
-                self.longestWriteMs = max(self.longestWriteMs, elapsed)
-                if ok { self.wakeSenderIfNeeded() }
+                if kind == .change { self.longestWriteMs = max(self.longestWriteMs, elapsed) }
+                if ok { self.wakeSenderIfNeeded(); self.continueStillPicture() }
             }
             if !ok { self.stop() }
         }
@@ -1582,7 +1695,7 @@ private final class MacHostSession: NSObject, SCStreamOutput, SCStreamDelegate {
         frameLock.lock()
         defer { frameLock.unlock() }
         guard running, !videoPaused, !isSwitching else { return }
-        let oldest = flow.oldestAgeMs(at: now)
+        let oldest = flow.oldestAgeMs(at: now, telling: true)
         let latency = max(ackInterval.value ?? 0, oldest)
         let minimum: Int32
         switch activeTier {
@@ -1606,18 +1719,9 @@ private final class MacHostSession: NSObject, SCStreamOutput, SCStreamDelegate {
         longestWriteMs = 0
         if rate != curBitrate {
             curBitrate = rate
-            captureQueue.async { [weak self] in
-                guard let self = self, self.locked({ self.running && self.curBitrate == rate }) else { return }
-                self.encoder?.updateBitrate(rate)
-            }
         }
         wakeSenderIfNeeded()
-        // What was coarse because there was little room gets sharper once nothing moves.
-        if isWanMode, curBitrate < 1_000_000, refinements < 3, latest == nil, encoding == 0, pendingVideoFrames == 0,
-           flow.outstanding == 0, lastSampleTime > 0, now - lastSampleTime >= 0.4 {
-            refinements += 1
-            resendStaticImage(at: now)
-        }
+        continueStillPicture()
     }
 
     func sendPacketAsync(_ type: UInt8, _ payload: Data) {
@@ -1671,7 +1775,7 @@ private final class MacHostSession: NSObject, SCStreamOutput, SCStreamDelegate {
         captureTimes = VideoMean(); waitTimes = VideoMean(); encodeTimes = VideoMean()
         writeTimes = VideoMean(); ackTimes = VideoMean()
         if qualityMode == 0 && !isSwitching && !videoPaused {
-            if dropped >= 12 || delayed {
+            if isCongested(dropped: dropped, sent: sent, delayed: delayed, own: isOwnRelay) {
                 autoCongestSecs += 1; autoClearSecs = 0
                 if autoCongestSecs >= 5, (now - lastSwitchTime) >= 8.0, let t = automaticStep(from: activeTier, down: true, fast: isFastLink, own: isOwnRelay) { autoCongestSecs = 0; autoClimbSecs = min(160, autoClimbSecs * 2); nextTier = t }
             } else if dropped == 0 && flow.outstanding <= 2 && sent >= 2 {
@@ -1710,6 +1814,7 @@ private final class MacHostSession: NSObject, SCStreamOutput, SCStreamDelegate {
                             ackTimes.add(flow.lastAckMs)
                             ackInterval.add(flow.lastAckMs)
                             wakeSenderIfNeeded()
+                            continueStillPicture()
                         }
                     }
                 }
@@ -1717,16 +1822,20 @@ private final class MacHostSession: NSObject, SCStreamOutput, SCStreamDelegate {
                 if p.count >= 4 { noteInput(); injector.handleMouseMove((UInt16(p[0]) << 8) | UInt16(p[1]), (UInt16(p[2]) << 8) | UInt16(p[3])) }
             case PKT_MOUSE_BTN:
                 if p.count >= 6 {
-                    if p[1] != 0 { locked { receivedClicks &+= 1 } }
+                    if p[1] != 0 { locked { receivedClicks &+= 1 }; expectChange() }
                     noteInput()
                     injector.handleMouseBtn(p[0], p[1] != 0, (UInt16(p[2]) << 8) | UInt16(p[3]), (UInt16(p[4]) << 8) | UInt16(p[5]))
                 }
             case PKT_MOUSE_WHEEL:
-                if p.count >= 4 { noteInput(); injector.handleWheel(Int16(bitPattern: (UInt16(p[0]) << 8) | UInt16(p[1])), Int16(bitPattern: (UInt16(p[2]) << 8) | UInt16(p[3]))) }
+                if p.count >= 4 { expectChange(); noteInput(); injector.handleWheel(Int16(bitPattern: (UInt16(p[0]) << 8) | UInt16(p[1])), Int16(bitPattern: (UInt16(p[2]) << 8) | UInt16(p[3]))) }
             case PKT_GESTURE:
-                if let step = TrackpadGesture(payload: p) { noteInput(); injector.handleGesture(step) }
+                if let step = TrackpadGesture(payload: p) { expectChange(); noteInput(); injector.handleGesture(step) }
             case PKT_KEY_EVENT:
-                if p.count >= 6 { noteInput(); injector.handleKey((UInt16(p[0]) << 8) | UInt16(p[1]), p[4] != 0, (p[5] & 2) != 0) }
+                if p.count >= 6 {
+                    let key = (UInt16(p[0]) << 8) | UInt16(p[1])
+                    if p[4] != 0, changesMuch(key) { expectChange() }
+                    noteInput(); injector.handleKey(key, p[4] != 0, (p[5] & 2) != 0)
+                }
             case PKT_REQ_KEYFRAME:
                 requestKeyframe(refresh: true)
             case PKT_SET_CONFIG:
@@ -1736,12 +1845,18 @@ private final class MacHostSession: NSObject, SCStreamOutput, SCStreamDelegate {
                     case 0x01:
                         let (ct, switching) = locked { () -> (UInt8, Bool) in
                             qualityMode = val <= 6 ? val : 0
+                            var changed = isSwitching
+                            if val == 4 {
+                                let box = p.count >= 6 ? (w: Int(p[2]) << 8 | Int(p[3]), h: Int(p[4]) << 8 | Int(p[5])) : (w: 0, h: 0)
+                                changed = changed || box != smallBox
+                                smallBox = box
+                            }
                             if videoPaused { watchdog.arm(ProcessInfo.processInfo.systemUptime) }
                             videoPaused = false
                             autoClimbSecs = 10
-                            return (activeTier, isSwitching)
+                            return (activeTier, changed)
                         }
-                        let dt: UInt8 = (1...6).contains(val) ? val : isWanMode && !isOwnRelay && (1...3).contains(ct) ? ct : automaticStart(fast: isFastLink, wan: isWanMode, own: isOwnRelay)
+                        let dt: UInt8 = (1...6).contains(val) ? val : isWanMode && (isOwnRelay ? [1, 5] : [1, 2, 3]).contains(ct) ? ct : automaticStart(fast: isFastLink, wan: isWanMode, own: isOwnRelay)
                         // During a switch the active level is about to change.
                         if dt != ct || switching { reconfigureStream(SwitchRequest(tier: dt)) }
                         else { sendStreamInfo(); requestKeyframe() }
@@ -1749,12 +1864,12 @@ private final class MacHostSession: NSObject, SCStreamOutput, SCStreamDelegate {
                         locked {
                             if videoPaused && val == 0 { watchdog.arm(ProcessInfo.processInfo.systemUptime) }
                             videoPaused = (val != 0)
-                            if videoPaused { latest = nil; cached = nil }
+                            if videoPaused { latest = nil; cached = nil; shown = nil; still = StillPicture() }
                         }
                         if val == 0 { requestKeyframe() }
                     case 0x02: reconfigureStream(SwitchRequest(index: Int(val), refresh: true))
                     case 0x03: reconfigureStream(SwitchRequest(index: locked { curDisplayIdx + 1 }, refresh: true))
-                    case 0x04: injector.triggerMacSpace(val)
+                    case 0x04: expectChange(); injector.triggerMacSpace(val)
                     case 0x05: reconfigureStream(SwitchRequest(refresh: true))
                     case 0x07: injector.triggerRemoteSystemAction(val)
                     case 0x0A: setAudio(val)
@@ -2541,6 +2656,7 @@ final class RemoteTileSession {
     var popoutController: PopoutBigScreenController? = nil
     private var leftBtnDown = false, rightBtnDown = false, midBtnDown = false
     private var lastBtnNx: UInt16 = 0, lastBtnNy: UInt16 = 0
+    private var smallBox: (w: Int, h: Int)?, smallSizeCheck: Timer? // on the main thread
     var preferredQuality: UInt8 = 0, qualityMode: UInt8 = 4, activeTier: UInt8 = 4
     var curDisplayIdx = 0, displayCount = 1, streamW = 480, streamH = 312, lastFps = 0
     var displayNames: [String] = ["屏幕 1"]
@@ -2851,6 +2967,28 @@ final class RemoteTileSession {
             if !sharp { sendSetConfig(0x01, 1) }
             sendSetConfig(0x01, 0)
         } else { sendSetConfig(0x01, preferredQuality > 4 && !sharp ? 1 : preferredQuality) }
+    }
+    // On the main thread. The picture on the wall, as large as it is shown there. Hosts before 5.2.9 send 480.
+    func sendSmallQuality() {
+        guard let container = containerView else { return }
+        container.layoutSubtreeIfNeeded() // It may just have come back from the big window.
+        let box = container.videoView.convertToBacking(container.videoView.bounds).size
+        let w = min(65534, (Int(box.width.rounded(.up)) + 1) & ~1), h = min(65534, (Int(box.height.rounded(.up)) + 1) & ~1)
+        smallBox = (w, h)
+        guard connected else { return }
+        sendPacket(PKT_SET_CONFIG, Data([0x01, 4, UInt8(w >> 8), UInt8(w & 255), UInt8(h >> 8), UInt8(h & 255)]))
+    }
+    // While the window is being resized, wait for the end of it.
+    func smallSizeChanged() {
+        guard !isPoppedOut else { return }
+        smallSizeCheck?.invalidate()
+        let check = Timer(timeInterval: 0.4, repeats: false) { [weak self] _ in
+            guard let self = self, self.connected, !self.isPoppedOut, !self.isPaused, let sent = self.smallBox else { return }
+            let size = self.containerView.videoView.convertToBacking(self.containerView.videoView.bounds).size
+            if abs(Double(sent.w) - size.width) > 2 || abs(Double(sent.h) - size.height) > 2 { self.sendSmallQuality() }
+        }
+        smallSizeCheck = check
+        RunLoop.main.add(check, forMode: .common)
     }
     func sendSetConfig(_ action: UInt8, _ val: UInt8) { guard connected else { return }; sendPacket(PKT_SET_CONFIG, Data([action, val, 0, 0])) }
     func togglePrivacyShield() { guard connected else { return }; sendSetConfig(0x0B, remotePrivacyActive ? 0 : 1) }
@@ -3169,6 +3307,10 @@ final class RemoteTileSession {
             isPaused = true; sendSetConfig(0x06, 1)
         } else {
             sendPacket(PKT_REQ_KEYFRAME)
+            DispatchQueue.main.async { [weak self] in
+                guard let self = self, self.isActiveGeneration(gen), !self.isPoppedOut, !self.isPaused else { return }
+                self.sendSmallQuality()
+            }
         }
 
         while alive && connected {
@@ -3408,6 +3550,14 @@ final class TileVideoView: NSView {
     }
     override var acceptsFirstResponder: Bool { return true }
 
+    override func setFrameSize(_ size: NSSize) {
+        super.setFrameSize(size)
+        session?.smallSizeChanged()
+    }
+    override func viewDidChangeBackingProperties() {
+        super.viewDidChangeBackingProperties()
+        session?.smallSizeChanged()
+    }
     override func layout() {
         super.layout()
         if let s = session {
@@ -4867,7 +5017,7 @@ final class UnifiedAppController: NSObject, NSApplicationDelegate, NSWindowDeleg
                 if !t.isPaused { t.isPaused = true; t.sendSetConfig(0x06, 1) }
             } else {
                 t.isPaused = false
-                t.sendSetConfig(0x01, 4)
+                t.sendSmallQuality()
                 t.sendSetConfig(0x06, 0)
             }
         }

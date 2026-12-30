@@ -63,6 +63,22 @@ static BOOL hasModeInitializer(Class cls) {
     return YES;
 }
 
+static const uint32_t vendor = 0x4c4d, product = 0x1080;
+
+// macOS keeps a record and a colour profile of every monitor that it has ever seen, and looks through all of them
+// again and again. A new serial number is a new monitor: with random ones, hundreds of records brought a Mac to a
+// halt. So always take the lowest number that no other display of ours has at the moment.
+static BOOL isTaken(uint32_t serial) {
+    CGDirectDisplayID displays[64];
+    uint32_t count = 0;
+    if (CGGetOnlineDisplayList(64, displays, &count) != kCGErrorSuccess) return NO;
+    for (uint32_t i = 0; i < count; i++) {
+        if (CGDisplayVendorNumber(displays[i]) == vendor && CGDisplayModelNumber(displays[i]) == product
+            && CGDisplaySerialNumber(displays[i]) == serial) return YES;
+    }
+    return NO;
+}
+
 @implementation LMVirtualDisplay {
     LMDisplayABI *_display;
 }
@@ -105,6 +121,17 @@ static BOOL hasModeInitializer(Class cls) {
 }
 
 + (nullable instancetype)create {
+    @synchronized (self) {
+        for (uint32_t serial = 1; serial <= 4; serial++) {
+            if (isTaken(serial)) continue;
+            LMVirtualDisplay *display = [self createWithSerial:serial];
+            if (display) return display;
+        }
+        return nil;
+    }
+}
+
++ (nullable instancetype)createWithSerial:(uint32_t)serial {
     @try {
         if (!self.isSupported) return nil;
         Class descriptorClass = runtimeClass(@"CGVirtualDisplayDescriptor");
@@ -126,9 +153,8 @@ static BOOL hasModeInitializer(Class cls) {
         descriptor.bluePrimary = CGPointMake(0.1500, 0.0600);
 
         // Sonoma and later require a nonzero vendor and distinct serials.
-        descriptor.vendorID = 0x4c4d;
-        descriptor.productID = 0x1080;
-        uint32_t serial = 1u + arc4random_uniform(UINT32_MAX);
+        descriptor.vendorID = vendor;
+        descriptor.productID = product;
         if (matches(descriptorClass, @selector(setSerialNum:), "v", @encode(uint32_t)))
             descriptor.serialNum = serial;
         if (matches(descriptorClass, @selector(setSerialNumber:), "v", @encode(uint32_t)))

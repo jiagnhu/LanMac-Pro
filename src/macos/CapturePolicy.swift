@@ -177,7 +177,7 @@ struct VideoFlowControl {
     private var sent: UInt32
     private var acked: UInt32
     private var feedback = false
-    private var history: [(sequence: UInt32, time: TimeInterval, bytes: Int)] = []
+    private var history: [(sequence: UInt32, time: TimeInterval, bytes: Int, alone: Bool)] = []
     private var smoothedMs: Double?
     private(set) var lastAckMs: Double?
     // Relayed connections keep the short window. Their buffers are not ours.
@@ -189,15 +189,13 @@ struct VideoFlowControl {
     // counting frames is not enough. Bits per second, nil until a large enough frame has arrived.
     private(set) var throughput: Double?
     private(set) var throughputTime: TimeInterval = 0
+    // Whether the link has been the bottleneck. If not, it carries at least that much, and maybe far more.
+    private(set) var isThroughputLimit = false
     private var lastAckTime: TimeInterval = 0
-    private var quickOnes = 0
-    private var quickest: (old: Double, new: Double, since: TimeInterval) = (.infinity, .infinity, 0)
-    // The round trip without what waits on the way: the quickest ACK of the last half to one minute.
-    // A large frame takes longer, so until a small one has made the trip assume a usual relay.
-    var idleMs: Double {
-        let known = min(quickest.old, quickest.new)
-        return known.isFinite ? min(300, known) : 100
-    }
+    private var trips: [(took: Double, bytes: Int)] = []
+    private var smallMs: Double?
+    // The round trip without what waits on the way. Until a small frame has made the trip assume a usual relay.
+    var idleMs: Double { min(400, smallMs ?? 100) }
 
     init(sequence: UInt32 = 0, direct: Bool = false) {
         sent = sequence; acked = sequence
@@ -248,9 +246,10 @@ struct VideoFlowControl {
     }
 
     mutating func queued(at time: TimeInterval, bytes: Int = 0) {
+        let alone = sent == acked
         sent &+= 1
         if history.count == 32 { history.removeFirst() }
-        history.append((sent, time, bytes))
+        history.append((sent, time, bytes, alone))
     }
 
     @discardableResult
@@ -266,7 +265,7 @@ struct VideoFlowControl {
             smoothedMs = 0.8 * (smoothedMs ?? sample) + 0.2 * sample
             let bytes = history[...index].reduce(0) { $0 + $1.bytes }
             measure(bytes, at: now)
-            if !direct { measureThroughput(bytes, sent: history[0].time, sample, at: now) }
+            if !direct { measureThroughput(bytes, sent: history[0].time, alone: history[0].alone, sample, at: now) }
             history.removeFirst(index + 1)
         }
         return true
@@ -281,26 +280,29 @@ struct VideoFlowControl {
         if total >= budget || now - budgetTime > 3 { budget = total; budgetTime = now }
     }
 
-    private mutating func measureThroughput(_ bytes: Int, sent: TimeInterval, _ sample: Double, at now: TimeInterval) {
-        if now - quickest.since > 30 { quickest = (quickest.new, .infinity, now) }
-        if bytes < 3000 || sample < 100 { quickest.new = min(quickest.new, sample) }
-        // It was on its way since it was sent, or since the one before it had arrived.
-        let took = now - max(sent + idleMs / 1000, lastAckTime), bits = Double(bytes * 8)
+    // Relays pass data on in bunches: several frames arrive at once after a pause. So divide what arrived
+    // by the whole time that something was on its way, over the last two seconds of such time.
+    private mutating func measureThroughput(_ bytes: Int, sent: TimeInterval, alone: Bool, _ sample: Double, at now: TimeInterval) {
+        // A small frame with the way for itself shows how long the way is.
+        if alone && bytes < 3000 { smallMs = smallMs.map { 0.8 * $0 + 0.2 * sample } ?? sample }
+        else if sample < idleMs { smallMs = sample }
+        let trip = max(0, now - max(sent + idleMs / 1000, lastAckTime))
         lastAckTime = now
         guard bytes >= 3000 else { return }
-        if took >= 0.08 {
-            throughput = throughput.map { 0.6 * $0 + 0.4 * bits / took } ?? bits / took
-            quickOnes = 0
-        } else { // Too quick to tell, but at least this. Two ACKs of a narrow link may also come together.
-            quickOnes += 1
-            let least = max(bits / 0.08, quickOnes > 2 ? Double(budget * 8) / 0.1 : 0)
-            if throughput == nil || quickOnes > 1 { throughput = max(throughput ?? 0, least) }
-        }
+        trips.append((trip, bytes))
+        while trips.count > 40 || (trips.count > 1 && trips.dropFirst().reduce(0) { $0 + $1.took } > 2) { trips.removeFirst() }
+        // Less than 20 ms per frame is too quick to tell apart from the time that the viewer needs.
+        let took = trips.reduce(0) { $0 + $1.took }, quick = 0.02 * Double(trips.count)
+        throughput = Double(trips.reduce(0) { $0 + $1.bytes } * 8) / max(took, quick)
         throughputTime = now
+        isThroughputLimit = took >= quick
     }
 
+    // A large picture may need longer than that through a narrow link. It is not lost, so give it time.
     func lostFeedback(at now: TimeInterval) -> Bool {
-        outstanding >= limit && oldestAgeMs(at: now) >= 12_000
+        var patience = 12_000.0
+        if !direct { patience += min(30_000, Double(history.reduce(0) { $0 + $1.bytes } * 8) / max(50_000, (throughput ?? 0) / 2) * 1000) }
+        return outstanding >= (direct ? limit : 1) && oldestAgeMs(at: now) >= patience
     }
 
     func oldestAgeMs(at now: TimeInterval) -> Double {
@@ -334,6 +336,14 @@ struct VideoRateController {
         healthyTicks = 0
         return min(ceiling, current + max(40_000, ceiling / 12))
     }
+}
+
+// How far the bitrate may go through the internet, and how far down. Little motion says little about a wide link.
+func bitrateLimits(_ flow: VideoFlowControl, floor: Int32, top: Int32, at now: TimeInterval) -> (floor: Int32, ceiling: Int32) {
+    guard let through = flow.throughput else { return (min(floor, top), top) }
+    let floor = max(floor, Int32(min(Double(top), through * 0.5)))
+    guard flow.isThroughputLimit, now - flow.throughputTime < 20 else { return (min(floor, top), top) }
+    return (min(floor, top), max(floor, Int32(min(Double(top), through * 0.85))))
 }
 
 struct VideoMean {
@@ -388,8 +398,10 @@ func computeHostStreamSize(bounds: CGRect, nativeWidth: Int, tier: UInt8) -> (In
 
 func hostTierFps(tier: UInt8, baseFps: Int) -> Int { return tier == 4 ? 5 : max(30, min(60, baseFps)) }
 
-func hostTierBitrate(tier: UInt8, isWan: Bool, fast: Bool = false) -> Int32 {
-    let mbps: Double
+// own: through a relay of the user's own, which carries more than a public one. What it does not
+// carry shows in the throughput, so the limits are those of the local network.
+func hostTierBitrate(tier: UInt8, isWan: Bool, fast: Bool = false, own: Bool = false) -> Int32 {
+    let mbps: Double, isWan = isWan && !own
     switch tier {
     case 4: return 220_000
     case 6: mbps = fast ? 70 : (isWan ? 4.4 : 22)
@@ -401,13 +413,26 @@ func hostTierBitrate(tier: UInt8, isWan: Bool, fast: Bool = false) -> Int32 {
     return Int32(mbps * 1_000_000)
 }
 
-// Automatic quality moves along this list. Over a cable it begins at 2560.
-private func automaticTiers(fast: Bool) -> [UInt8] { fast ? [5, 1, 2, 3] : [1, 2, 3] }
+// Automatic quality moves along this list. Over a cable it begins at 2560. Through an own relay it stays
+// at 1920, where text can be read, and a narrow link only makes it coarser for a moment.
+private func automaticTiers(fast: Bool, own: Bool = false) -> [UInt8] { own ? [1] : fast ? [5, 1, 2, 3] : [1, 2, 3] }
 
-func automaticStart(fast: Bool) -> UInt8 { automaticTiers(fast: fast)[0] }
+// Through the internet it begins at the smallest one. What a relay carries only shows with the first pictures.
+func automaticStart(fast: Bool, wan: Bool = false, own: Bool = false) -> UInt8 { wan && !own ? 3 : automaticTiers(fast: fast, own: own)[0] }
 
-func automaticStep(from tier: UInt8, down: Bool, fast: Bool) -> UInt8? {
-    let tiers = automaticTiers(fast: fast)
+// Bits per second for the first picture, and after a level that says nothing about this one.
+func startBitrate(_ ceiling: Int32, wan: Bool, throughput: Double?, own: Bool = false) -> Int32 {
+    guard wan else { return ceiling }
+    return min(ceiling, max(60_000, throughput.map { Int32(min($0 * 0.85, 1e9)) } ?? (own ? 2_000_000 : 300_000)))
+}
+
+// Through the internet a larger picture must fit through easily, else it only comes back down again.
+func automaticMayClimb(to tier: UInt8, throughput: Double?) -> Bool {
+    (throughput ?? 0) >= Double(hostTierBitrate(tier: tier, isWan: true)) * 1.5
+}
+
+func automaticStep(from tier: UInt8, down: Bool, fast: Bool, own: Bool = false) -> UInt8? {
+    let tiers = automaticTiers(fast: fast, own: own)
     guard let i = tiers.firstIndex(of: tier) else { return nil }
     let next = down ? i + 1 : i - 1
     return tiers.indices.contains(next) ? tiers[next] : nil

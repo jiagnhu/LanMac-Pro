@@ -6,12 +6,15 @@ func check(_ ok: Bool, _ what: String) {
     print("FAIL \(what)\n  \(controller.window.title)"); finish(1)
 }
 func finish(_ code: Int32) -> Never {
-    controller.stopManagedEasyTier()
+    controller.stopManagedEasyTier(); mini?.stop()
+    try? RelayServer.save([], to: .standard, keychain: "com.lanmac.wall-test.relay")
     UserDefaults.standard.removePersistentDomain(forName: ProcessInfo.processInfo.processName)
     exit(code)
 }
 
 let testPasteboard = NSPasteboard(name: .init("lanmac-wall-test"))
+var isDone = false // what a window waits for
+var mini: RelayCenter? // another computer at the relay
 var answers: [(NSAlert) -> Int] = [] // the number of the button
 extension NSAlert { // Nobody is there to answer.
     func answer() -> NSApplication.ModalResponse {
@@ -20,7 +23,8 @@ extension NSAlert { // Nobody is there to answer.
         return NSApplication.ModalResponse(rawValue: 999 + answers.removeFirst()(self))
     }
     func views<T: NSView>(_ type: T.Type) -> [T] { accessoryView?.subviews.compactMap { $0 as? T } ?? [] }
-    var field: PasteField { views(PasteField.self)[0] }
+    var field: PasteField { accessoryView as? PasteField ?? views(PasteField.self)[0] }
+    var labels: [String] { views(NSTextField.self).filter { !$0.isEditable }.map(\.stringValue) }
     var status: String { views(NSTextField.self).first { !($0 is PasteField) }!.stringValue }
 }
 func wait(_ what: String, _ ready: () -> Bool) {
@@ -124,14 +128,17 @@ extension UnifiedAppController {
         func text(_ path: String) -> String { (try? String(contentsOfFile: path, encoding: .utf8)) ?? "" }
         func isPrivate(_ path: String) -> Bool { (try? FileManager.default.attributesOfItem(atPath: path)[.posixPermissions] as? Int) == 0o600 }
         func isRunning(_ start: Int) -> Bool { let all = text(folder + "/started").split(separator: "\n"); return all.count > start && kill(pid_t(all[start])!, 0) == 0 }
-        func peers(_ list: [(String, String)]) {
-            let rows = [("10.126.126.1", "me", "Local")] + list.map { ($0.0, $0.1, "p2p") }
+        func peers(_ list: [(String, String)], _ cost: String = "p2p") {
+            let rows = [("10.126.126.1", "me", "Local")] + list.map { ($0.0, $0.1, cost) }
             try? ("[" + rows.map { "{\"ipv4\":\"\($0.0)/24\",\"hostname\":\"\($0.1)\",\"cost\":\"\($0.2)\",\"lat_ms\":\"9\"}" }.joined(separator: ",") + "]").write(toFile: folder + "/peers", atomically: true, encoding: .utf8)
         }
         scan(); tiles.forEach(removeTile); known = KnownDevices()
         refreshTileUI()
         check(window.title.contains("公网未设置") && statusSummary.stringValue.contains("公网未设置"), "says that there is no mesh")
         shot("no-mesh")
+        answers = [{ alert in check(alert.messageText == "先设置公网组网", "a relay needs a mesh"); return 2 }]
+        menuRelays()
+        check(answers.isEmpty, "and nothing else happens without")
 
         answers = [{ alert in
             check(alert.messageText == "设置公网组网" && alert.buttons.map(\.title) == ["加入", "创建新组网", "取消"], "how to set it up")
@@ -198,6 +205,118 @@ extension UnifiedAppController {
         check(mesh?.code == code && findMesh() == mesh, "joined with the code")
         wait("everything is there again") { self.tiles.count == 2 && isRunning(1) }
         check(tiles.contains { $0.key == "10.126.126.3" && $0.name == "My Air" }, "the known one too")
+        testRelays { peers([("10.126.126.2", "PC"), ("10.126.126.3", "My-Air")], $0) }
+    }
+
+    private func testRelays(_ peers: (String) -> Void) {
+        let port = UInt16(ProcessInfo.processInfo.environment["LANMAC_TEST_SSH"]!)!, seed = RelayServer.newSeed(), mesh = mesh!
+        let busy: (NSAlert) -> Int = { alert in wait(alert.messageText) { isDone }; isDone = false; return 1 }
+        var hostKey = ""
+        func fill(_ alert: NSAlert, _ values: [String]) { for (field, value) in zip(alert.views(NSTextField.self).filter(\.isEditable), values) { field.stringValue = value } }
+        answers = [{ alert in
+            check(alert.messageText == "中继服务器" && alert.labels == ["还没有中继服务器。"] && alert.buttons.map(\.title) == ["完成", "添加中继…", "粘贴配对码…"], "no relay yet: \(alert.labels)")
+            self.shot("relay-none", of: alert)
+            return 2
+        }, { alert in
+            fill(alert, ["", "-oProxyCommand=x", "22", "root", "secret"])
+            return 1
+        }, { alert in
+            check(alert.labels.last!.contains("请检查服务器地址"), "an address that is none")
+            fill(alert, ["", "127.0.0.1", "\(port)", "root", ""])
+            return 1
+        }, { alert in
+            check(alert.labels.last!.contains("请填写登录密码"), "no password")
+            fill(alert, ["阿里云", "127.0.0.1", "\(port)", "root", "secret"])
+            return 1
+        }, busy, { alert in
+            let shown = RelaySSH(helper: self.easyTierBinaryDir() + "/lanmac-relay-socket").hostKey(host: "127.0.0.1", port: port)
+            hostKey = shown.key ?? ""
+            check(alert.messageText == "确认这是你的服务器" && !hostKey.isEmpty && alert.informativeText.contains(RelayServer.fingerprint(hostKey) + "\n"), "asks before the password goes there: \(alert.messageText) \(alert.labels.last ?? "") \(shown)")
+            self.shot("relay-trust", of: alert)
+            return 1
+        }, busy, { alert in
+            check(alert.labels.last!.contains("用户名或密码不正确"), "a password that is refused: \(alert.labels)")
+            check(alert.views(SecretField.self).count == 1 && alert.views(PasteField.self).first?.stringValue == "阿里云", "what was typed is kept")
+            self.shot("relay-add", of: alert)
+            return 2
+        }, { alert in
+            check(alert.labels == ["还没有中继服务器。"], "nothing was added")
+            return 1
+        }]
+        menuRelays()
+        check(answers.isEmpty && ownRelays.isEmpty, "not added")
+
+        // The way of the second computer: from the code of the first
+        let server = RelayServer(name: "阿里云", host: "127.0.0.1", port: port, user: NSUserName(), hostKey: hostKey, seed: seed)
+        try? (server.authorizedLine! + "\n").write(toFile: CommandLine.arguments[1] + "/keys", atomically: true, encoding: .utf8)
+        mini = RelayCenter(helper: easyTierBinaryDir() + "/lanmac-relay-socket", about: discoveryReply(name: "[Mac] My Air", port: DEFAULT_PORT, id: "a1")) { Darwin.close($0) }
+        mini!.update(address: "10.126.126.3", direct: [])
+        mini!.use([server], mesh: mesh.secret)
+        let code = mesh.code + RelayServer.code([server]), other = MeshIdentity.create()
+        let steps: [(String, String)] = [("abc", "不完整"), (String(code.dropLast(2)), "不完整"), (other.code + RelayServer.code([server]), "另一个公网组网"), (mesh.code, "没有中继服务器"), (code, "")]
+        answers = [{ _ in 3 }]
+        for (i, step) in steps.enumerated() {
+            answers.append { alert in
+                check(i == 0 || alert.informativeText.contains(steps[i - 1].1), "why not: \(alert.informativeText)")
+                if i == 1 { self.shot("relay-paste", of: alert) }
+                alert.field.stringValue = step.0
+                return 1
+            }
+        }
+        answers += [{ alert in
+            check(alert.labels.first == "阿里云  ·  127.0.0.1:\(port)" && alert.views(NSButton.self).map(\.title) == ["检测", "删除"], "it is there: \(alert.labels)")
+            return 1001 // 检测
+        }, busy, { alert in
+            check(alert.messageText == "中继「阿里云」正常" && alert.informativeText.contains("1920 画质很充裕"), "works: \(alert.informativeText)")
+            self.shot("relay-tried", of: alert)
+            return 1
+        }, { _ in 1 }]
+        menuRelays()
+        check(answers.isEmpty && self.ownRelays == [server] && RelayServer.load(from: .standard, keychain: "com.lanmac.wall-test.relay") == [server], "saved")
+
+        // The computers cannot reach each other directly any more.
+        peers("relay(2)")
+        let air = { self.tiles.first { $0.key == "10.126.126.3" }! }, pc = { self.tiles.first { $0.key == "10.126.126.2" }! }
+        wait("found at the relay") { air().routeInfo.hasPrefix("中继「阿里云」 ") && pc().routeInfo.hasPrefix("公网中继") }
+        let items = routeMenu(for: air()).items
+        check(items.count == 5 && items[0].state == .on && items[1].title.hasPrefix("中继「阿里云」 ") && items[1].title.hasSuffix("ms") && items[2].title.hasPrefix("公网中继") && items[4].title == "中继服务器…", "the ways to it: \(items.map(\.title))")
+        check(routeMenu(for: pc()).items[1].title.contains("现在找不到对方"), "and to one that is not at the relay")
+        setRelay(false, via: server.id, for: air())
+        check(routeMenu(for: air()).items.map(\.state) == [.off, .on, .off, .off, .off], "chosen")
+        known.remember(KnownDevice(key: air().key, id: "a1", name: "My Air", windows: false, wan: true, relay: false, via: server.id)); known.save(to: .standard)
+        check(KnownDevices(from: .standard).list.first?.via == server.id, "and remembered")
+        setRelay(true, for: air())
+        check(air().via == nil && air().relayOnly && air().preferredQuality == 3, "the public relay starts with a small picture")
+        setRelay(false, via: server.id, for: air())
+        check(!air().relayOnly && air().preferredQuality == 0, "which an own one does not")
+        shot("relay-wall")
+        answers = [{ alert in
+            check(alert.field.stringValue == code && alert.informativeText.contains("1 台中继服务器"), "the pairing code has the relay in it")
+            check(alert.field.cell!.cellSize(forBounds: NSRect(x: 0, y: 0, width: alert.field.frame.width, height: 999)).height <= alert.field.frame.height, "all of it can be seen")
+            self.shot("relay-code", of: alert)
+            return 1
+        }, { alert in
+            check(alert.labels[1].contains("可以连接：My Air"), "who is there: \(alert.labels)")
+            self.shot("relay-list", of: alert)
+            return 1002 // 删除
+        }, { alert in
+            check(alert.messageText == "删除中继「阿里云」？" && alert.informativeText.contains("authorized_keys"), "asks first")
+            return 1
+        }, { alert in
+            check(alert.labels == ["还没有中继服务器。"], "removed")
+            return 1
+        }]
+        menuMeshSettings(); menuRelays()
+        check(answers.isEmpty && ownRelays.isEmpty && air().via == nil && RelayServer.load(from: .standard, keychain: "com.lanmac.wall-test.relay").isEmpty, "for good")
+        wait("not shown any more") { air().routeInfo.hasPrefix("公网中继") }
+
+        // One code for a computer that has neither
+        answers = [{ _ in 2 }, { _ in 1 }]
+        menuMeshSettings()
+        answers = [{ $0.field.stringValue = code; return 1 }, { _ in 1 }]
+        menuMeshSettings()
+        check(answers.isEmpty && self.mesh == mesh && ownRelays == [server], "the mesh and the relay at once")
+        wait("found again") { self.tiles.contains { $0.routeInfo.hasPrefix("中继「阿里云」 ") } }
     }
 }
 
@@ -210,6 +329,8 @@ let controller = UnifiedAppController()
 controller.saveTrustedPin(key: "192.0.2.5", name: "", pin: "k7m4p9x2")
 app.delegate = controller
 // From a timer, since the main queue has to go on meanwhile.
-Timer.scheduledTimer(withTimeInterval: 0.1, repeats: false) { _ in controller.testWall(madeUp) }
+NotificationCenter.default.addObserver(forName: NSApplication.didFinishLaunchingNotification, object: nil, queue: nil) { _ in
+    Timer.scheduledTimer(withTimeInterval: 0.1, repeats: false) { _ in controller.testWall(madeUp) }
+}
 DispatchQueue.global().asyncAfter(deadline: .now() + 90) { print("FAIL took too long"); finish(1) }
 app.run()

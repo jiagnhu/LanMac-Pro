@@ -49,7 +49,7 @@ struct ReconnectPolicy {
 // A screen that this app was connected to when it restarted for an update.
 struct ResumedScreen: Codable, Equatable {
     var key: String, name: String, knownName: String, pin: String, route: String
-    var wan: Bool, relay: Bool, big: Bool, quality: UInt8
+    var wan: Bool, relay: Bool, big: Bool, quality: UInt8, via: String? = nil
 
     private struct Note: Codable { var time: TimeInterval, screens: [ResumedScreen] }
     static let board = NSPasteboard.Name("com.lanmac.pro.resume")

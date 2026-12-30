@@ -19,6 +19,18 @@ func isMeshAddress(_ host: String) -> Bool {
     host.hasPrefix("10.126.126.") || host.hasPrefix("10.0.0.")
 }
 
+// In base64url, with the first four bytes of its SHA-256 at the end.
+func checkedCode(_ data: Data) -> String {
+    (data + SHA256.hash(data: data).prefix(4)).base64EncodedString()
+        .replacingOccurrences(of: "+", with: "-").replacingOccurrences(of: "/", with: "_").replacingOccurrences(of: "=", with: "")
+}
+func checkedData(_ code: Substring) -> Data? {
+    var body = code.replacingOccurrences(of: "-", with: "+").replacingOccurrences(of: "_", with: "/")
+    body += String(repeating: "=", count: (4 - body.count % 4) % 4)
+    guard let data = Data(base64Encoded: body), data.count > 4, SHA256.hash(data: data.dropLast(4)).prefix(4).elementsEqual(data.suffix(4)) else { return nil }
+    return data.dropLast(4)
+}
+
 // The private network that the computers of one user share over the internet. Whoever knows
 // it can join, so it is only shown to the user, as a pairing code for the other computers.
 struct MeshIdentity: Equatable {
@@ -56,18 +68,14 @@ struct MeshIdentity: Equatable {
 
     // LMESH- and, in base64url: name, line feed, secret, the first four bytes of their SHA-256
     var code: String {
-        let text = Data("\(name)\n\(secret)".utf8)
-        return "LMESH-" + (text + SHA256.hash(data: text).prefix(4)).base64EncodedString()
-            .replacingOccurrences(of: "+", with: "-").replacingOccurrences(of: "/", with: "_").replacingOccurrences(of: "=", with: "")
+        "LMESH-" + checkedCode(Data("\(name)\n\(secret)".utf8))
     }
     // Also finds it in a message, or broken into lines.
     init?(code text: String) {
         for text in [text, text.components(separatedBy: .whitespacesAndNewlines).joined()] {
             guard let range = text.range(of: "LMESH-[A-Za-z0-9_-]+", options: .regularExpression) else { continue }
-            var body = text[range].dropFirst(6).replacingOccurrences(of: "-", with: "+").replacingOccurrences(of: "_", with: "/")
-            body += String(repeating: "=", count: (4 - body.count % 4) % 4)
-            guard let data = Data(base64Encoded: body), data.count > 4, SHA256.hash(data: data.dropLast(4)).prefix(4).elementsEqual(data.suffix(4)) else { continue }
-            let parts = String(decoding: data.dropLast(4), as: UTF8.self).components(separatedBy: "\n")
+            guard let data = checkedData(text[range].dropFirst(6)) else { continue }
+            let parts = String(decoding: data, as: UTF8.self).components(separatedBy: "\n")
             guard parts.count == 2, let found = MeshIdentity(name: parts[0], secret: parts[1]) else { continue }
             self = found
             return

@@ -614,7 +614,8 @@ final class MacHostH264Encoder {
         VTSessionSetProperty(s, key: kVTCompressionPropertyKey_ProfileLevel, value: kVTProfileLevel_H264_High_AutoLevel)
         VTSessionSetProperty(s, key: kVTCompressionPropertyKey_AverageBitRate, value: NSNumber(value: bitrate))
         let isWan = bitrate <= 4_500_000
-        let rateLimits: [NSNumber] = [NSNumber(value: Double(bitrate) / 8.0 * (isWan ? 1.35 : 1.5)), NSNumber(value: 1.0)]
+        let span = bitrate < 1_000_000 ? 0.4 : 1.0 // see updateBitrate
+        let rateLimits: [NSNumber] = [NSNumber(value: Double(bitrate) / 8.0 * (isWan ? 1.35 : 1.5) * span), NSNumber(value: span)]
         VTSessionSetProperty(s, key: kVTCompressionPropertyKey_DataRateLimits, value: rateLimits as CFArray)
         VTSessionSetProperty(s, key: kVTCompressionPropertyKey_ExpectedFrameRate, value: NSNumber(value: fps))
         // Nothing gets lost on the way, and viewers ask for a whole picture when they need one. Through a
@@ -827,6 +828,7 @@ private final class MacPrivacyShield {
             var ids = Set<CGWindowID>()
             for scr in NSScreen.screens {
                 let win = PrivacyShieldWindow(contentRect: scr.frame, styleMask: [.borderless], backing: .buffered, defer: false)
+                win.isReleasedWhenClosed = false // `windows` owns it. Otherwise closing it releases it twice and crashes.
                 win.setFrame(scr.frame, display: false)
                 win.level = .screenSaver
                 win.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .stationary, .ignoresCycle]
@@ -1000,6 +1002,7 @@ private final class MacHostSession: NSObject, SCStreamOutput, SCStreamDelegate {
     private var lastSwitchTime: TimeInterval = 0
     private let isWanMode: Bool
     private let isFastLink: Bool // wired, chosen by the controller
+    private let isOwnRelay: Bool // see OwnRelay.swift. isWanMode is set as well.
     private var skipRetry = false
     private var running = true
     private var alive: Bool { locked { running } }
@@ -1025,15 +1028,15 @@ private final class MacHostSession: NSObject, SCStreamOutput, SCStreamDelegate {
         return try body()
     }
 
-    init(fd: Int32, screens: HostDisplays, streamW: Int, streamH: Int, fps: Int, isWan: Bool, initialTier: UInt8, bounds: CGRect, fast: Bool = false, channel: PacketChannel? = nil) {
+    init(fd: Int32, screens: HostDisplays, streamW: Int, streamH: Int, fps: Int, isWan: Bool, initialTier: UInt8, bounds: CGRect, fast: Bool = false, own: Bool = false, channel: PacketChannel? = nil) {
         self.channel = channel ?? PacketChannel(fd: fd)
-        self.fd = fd; self.isFastLink = fast; self.screens = screens; self.streamW = streamW; self.streamH = streamH
+        self.fd = fd; self.isFastLink = fast; self.isOwnRelay = own; self.screens = screens; self.streamW = streamW; self.streamH = streamH
         self.fps = fps; self.isWanMode = isWan; self.activeTier = initialTier
         self.flow = VideoFlowControl(direct: !isWan)
         self.captureBounds = bounds
         self.qualityMode = (initialTier == 4) ? 4 : 0
-        let bps = hostTierBitrate(tier: initialTier, isWan: isWan, fast: fast)
-        self.maxBitrate = bps; self.curBitrate = bps
+        let bps = hostTierBitrate(tier: initialTier, isWan: isWan, fast: fast, own: own)
+        self.maxBitrate = bps; self.curBitrate = startBitrate(bps, wan: isWan, throughput: nil, own: own)
         self.injector = MacInputInjector(bounds: bounds)
         super.init()
     }
@@ -1241,7 +1244,7 @@ private final class MacHostSession: NSObject, SCStreamOutput, SCStreamDelegate {
         }
         guard alive, CGPreflightScreenCaptureAccess() else { throw HostDisplayError.permission }
         let rate = hostTierFps(tier: tier, baseFps: fps)
-        let bps = hostTierBitrate(tier: tier, isWan: isWanMode, fast: isFastLink)
+        let bps = hostTierBitrate(tier: tier, isWan: isWanMode, fast: isFastLink, own: isOwnRelay)
         let cfg = SCStreamConfiguration()
         cfg.width = w; cfg.height = h
         cfg.minimumFrameInterval = CMTime(value: 1, timescale: CMTimeScale(rate))
@@ -1283,7 +1286,7 @@ private final class MacHostSession: NSObject, SCStreamOutput, SCStreamDelegate {
             encoder = nil
             guard alive else { throw CancellationError() }
             let startRate = locked {
-                (oldTier == 4 || tier == 4) ? bps : min(bps, curBitrate)
+                (oldTier == 4 || tier == 4) ? startBitrate(bps, wan: isWanMode, throughput: flow.throughput, own: isOwnRelay) : min(bps, curBitrate)
             }
             let next = MacHostH264Encoder(width: Int32(w), height: Int32(h), fps: Int32(rate), bitrate: startRate,
                                           lowLatency: isFastLink && tier != 4, wideColor: isFastLink)
@@ -1324,8 +1327,8 @@ private final class MacHostSession: NSObject, SCStreamOutput, SCStreamDelegate {
     // sending until the new one is ready. Returns false if a restart is needed.
     private func resize(_ live: SCStream, to cfg: SCStreamConfiguration, tier: UInt8, rate: Int,
                         bitrate: Int32, sources: HostDisplays, index: Int) async throws -> Bool {
-        let (oldTier, current) = locked { (activeTier, curBitrate) }
-        let startRate = (oldTier == 4 || tier == 4) ? bitrate : min(bitrate, current)
+        let (oldTier, current, through) = locked { (activeTier, curBitrate, flow.throughput) }
+        let startRate = (oldTier == 4 || tier == 4) ? startBitrate(bitrate, wan: isWanMode, throughput: through, own: isOwnRelay) : min(bitrate, current)
         let next = MacHostH264Encoder(width: Int32(cfg.width), height: Int32(cfg.height), fps: Int32(rate), bitrate: startRate,
                                       lowLatency: isFastLink && tier != 4, wideColor: isFastLink)
         guard next.isReady else { throw HostDisplayError.encoder }
@@ -1581,7 +1584,7 @@ private final class MacHostSession: NSObject, SCStreamOutput, SCStreamDelegate {
         guard running, !videoPaused, !isSwitching else { return }
         let oldest = flow.oldestAgeMs(at: now)
         let latency = max(ackInterval.value ?? 0, oldest)
-        var minimum: Int32
+        let minimum: Int32
         switch activeTier {
         case 4: minimum = isWanMode ? 60_000 : 140_000
         case 3: minimum = isWanMode ? 90_000 : 650_000
@@ -1590,12 +1593,8 @@ private final class MacHostSession: NSObject, SCStreamOutput, SCStreamDelegate {
         }
         // A long way takes its time also when nothing is in the way.
         let way = isWanMode ? max(0, flow.idleMs - 30) : 0
-        var ceiling = maxBitrate
-        if isWanMode, let through = flow.throughput {
-            minimum = max(minimum, Int32(min(Double(maxBitrate), through * 0.5)))
-            if now - flow.throughputTime < 20 { ceiling = max(minimum, Int32(min(Double(maxBitrate), through * 0.85))) }
-        }
-        let rate = min(ceiling, rateController.adapt(current: curBitrate, ceiling: ceiling, floor: min(minimum, maxBitrate),
+        let (floor, ceiling) = isWanMode ? bitrateLimits(flow, floor: minimum, top: maxBitrate, at: now) : (min(minimum, maxBitrate), maxBitrate)
+        let rate = min(ceiling, rateController.adapt(current: curBitrate, ceiling: ceiling, floor: floor,
                                                      latencyMs: max(0, latency - way), blockedMs: longestWriteMs,
                                                      replaced: intervalReplaced, sent: intervalSent))
         if (latency >= 150 || longestWriteMs >= 100) && (intervalReplaced + intervalSent > 0) {
@@ -1674,10 +1673,13 @@ private final class MacHostSession: NSObject, SCStreamOutput, SCStreamDelegate {
         if qualityMode == 0 && !isSwitching && !videoPaused {
             if dropped >= 12 || delayed {
                 autoCongestSecs += 1; autoClearSecs = 0
-                if autoCongestSecs >= 5, (now - lastSwitchTime) >= 8.0, let t = automaticStep(from: activeTier, down: true, fast: isFastLink) { autoCongestSecs = 0; autoClimbSecs = min(160, autoClimbSecs * 2); nextTier = t }
+                if autoCongestSecs >= 5, (now - lastSwitchTime) >= 8.0, let t = automaticStep(from: activeTier, down: true, fast: isFastLink, own: isOwnRelay) { autoCongestSecs = 0; autoClimbSecs = min(160, autoClimbSecs * 2); nextTier = t }
             } else if dropped == 0 && flow.outstanding <= 2 && sent >= 2 {
                 autoClearSecs += 1; autoCongestSecs = 0
-                if autoClearSecs >= autoClimbSecs, (now - lastSwitchTime) >= 10.0, let t = automaticStep(from: activeTier, down: false, fast: isFastLink) { autoClearSecs = 0; nextTier = t }
+                // A link that has shown to be wide need not wait, except after a level proved too heavy.
+                let wait = isWanMode && autoClimbSecs == 10 ? 2 : autoClimbSecs
+                if autoClearSecs >= wait, (now - lastSwitchTime) >= Double(min(10, wait)), let t = automaticStep(from: activeTier, down: false, fast: isFastLink, own: isOwnRelay),
+                   !isWanMode || automaticMayClimb(to: t, throughput: flow.throughput) { autoClearSecs = 0; nextTier = t }
             } else if dropped == 0 { autoCongestSecs = max(0, autoCongestSecs - 1) }
         }
         frameLock.unlock()
@@ -1739,7 +1741,7 @@ private final class MacHostSession: NSObject, SCStreamOutput, SCStreamDelegate {
                             autoClimbSecs = 10
                             return (activeTier, isSwitching)
                         }
-                        let dt: UInt8 = (val == 0 || val > 6) ? automaticStart(fast: isFastLink) : val
+                        let dt: UInt8 = (1...6).contains(val) ? val : isWanMode && !isOwnRelay && (1...3).contains(ct) ? ct : automaticStart(fast: isFastLink, wan: isWanMode, own: isOwnRelay)
                         // During a switch the active level is about to change.
                         if dt != ct || switching { reconfigureStream(SwitchRequest(tier: dt)) }
                         else { sendStreamInfo(); requestKeyframe() }
@@ -2051,28 +2053,36 @@ final class MacHostServer {
 
             while self.isCurrent(start) {
                 let cfd = acceptHostPeer(sfd)
-                if cfd < 0 { continue }
-
-                var nd: Int32 = 1; setsockopt(cfd, IPPROTO_TCP, TCP_NODELAY, &nd, socklen_t(MemoryLayout<Int32>.size))
-                var ns: Int32 = 1; setsockopt(cfd, SOL_SOCKET, SO_NOSIGPIPE, &ns, socklen_t(MemoryLayout<Int32>.size))
-                var ka: Int32 = 1; setsockopt(cfd, SOL_SOCKET, SO_KEEPALIVE, &ka, socklen_t(MemoryLayout<Int32>.size))
-                var sb: Int32 = 128 * 1024; setsockopt(cfd, SOL_SOCKET, SO_SNDBUF, &sb, socklen_t(MemoryLayout<Int32>.size))
-                setSocketTimeouts(cfd, readSec: 5, writeSec: 5)
-
-                // Someone who connects and says nothing must not keep the others waiting.
-                self.lock.lock()
-                let waiting = self.greeting
-                if waiting < 32 { self.greeting += 1 }
-                self.lock.unlock()
-                guard waiting < 32 else { Darwin.close(cfd); continue }
-                DispatchQueue.global(qos: .userInteractive).async {
-                    if waiting >= 16 { self.turnAway(cfd, "对方正忙，请稍后再试") }
-                    let login = waiting >= 16 ? nil : self.greet(cfd)
-                    self.lock.lock(); self.greeting -= 1; self.lock.unlock()
-                    guard let login = login else { Darwin.close(cfd); return }
-                    self.admission.async { if !self.admit(login, listener: sfd) { Darwin.close(cfd) } }
-                }
+                if cfd >= 0 { self.welcome(cfd, listener: sfd) }
             }
+        }
+    }
+
+    // Someone who has come through a relay of the user's own.
+    func welcomeFromRelay(_ cfd: Int32) {
+        lock.lock(); let listener = enabled ? serverFd : -1; lock.unlock()
+        if listener >= 0 { welcome(cfd, listener: listener, own: true) } else { Darwin.close(cfd) }
+    }
+
+    private func welcome(_ cfd: Int32, listener sfd: Int32, own: Bool = false) {
+        var nd: Int32 = 1; setsockopt(cfd, IPPROTO_TCP, TCP_NODELAY, &nd, socklen_t(MemoryLayout<Int32>.size))
+        var ns: Int32 = 1; setsockopt(cfd, SOL_SOCKET, SO_NOSIGPIPE, &ns, socklen_t(MemoryLayout<Int32>.size))
+        var ka: Int32 = 1; setsockopt(cfd, SOL_SOCKET, SO_KEEPALIVE, &ka, socklen_t(MemoryLayout<Int32>.size))
+        var sb: Int32 = 128 * 1024; setsockopt(cfd, SOL_SOCKET, SO_SNDBUF, &sb, socklen_t(MemoryLayout<Int32>.size))
+        setSocketTimeouts(cfd, readSec: 5, writeSec: 5)
+
+        // Someone who connects and says nothing must not keep the others waiting.
+        self.lock.lock()
+        let waiting = self.greeting
+        if waiting < 32 { self.greeting += 1 }
+        self.lock.unlock()
+        guard waiting < 32 else { Darwin.close(cfd); return }
+        DispatchQueue.global(qos: .userInteractive).async {
+            if waiting >= 16 { self.turnAway(cfd, "对方正忙，请稍后再试") }
+            let login = waiting >= 16 ? nil : self.greet(cfd)
+            self.lock.lock(); self.greeting -= 1; self.lock.unlock()
+            guard let login = login else { Darwin.close(cfd); return }
+            self.admission.async { if !self.admit(login, listener: sfd, own: own) { Darwin.close(cfd) } }
         }
     }
 
@@ -2131,7 +2141,7 @@ final class MacHostServer {
     }
 
     // Starts the session, in place of an earlier one. If not, the caller closes the connection.
-    private func admit(_ login: Login, listener: Int32) -> Bool {
+    private func admit(_ login: Login, listener: Int32, own: Bool) -> Bool {
         let channel = login.channel, cfd = channel.fd, p = login.request, pin = login.pin
         let above = ControlChain.read(p.dropFirst(20))
         lock.lock(); let closed = chain.isClosed(by: above); lock.unlock()
@@ -2159,7 +2169,7 @@ final class MacHostServer {
             let kb = Int((UInt16(p[5]) << 8) | UInt16(p[6]))
             if kb >= 150 && kb <= 16000 { reqBps = kb }
         }
-        let isWan = reqBps <= 4500, isFast = reqBps >= 16000
+        let isWan = own || reqBps <= 4500, isFast = !own && reqBps >= 16000
         if isWan { var wb: Int32 = 64 * 1024; setsockopt(cfd, SOL_SOCKET, SO_SNDBUF, &wb, socklen_t(MemoryLayout<Int32>.size)) }
 
         let sources: HostDisplays
@@ -2171,7 +2181,7 @@ final class MacHostServer {
         }
         guard self.isEnabled, self.currentPin == pin else { return false }
         let display = sources.list[0]
-        let initialTier: UInt8 = (reqW > 0 && reqW <= 640) ? 4 : ((reqW > 0 && reqW <= 1280) ? 3 : ((reqW > 0 && reqW <= 1600) ? 2 : automaticStart(fast: isFast)))
+        let initialTier: UInt8 = (reqW > 0 && reqW <= 640) ? 4 : ((reqW > 0 && reqW <= 1280) ? 3 : ((reqW > 0 && reqW <= 1600) ? 2 : automaticStart(fast: isFast, wan: isWan, own: own)))
         let baseFps = (initialTier == 4) ? 60 : reqFps
         let bounds = CGDisplayBounds(display.displayID)
         guard !bounds.isEmpty, !bounds.isInfinite else {
@@ -2189,7 +2199,7 @@ final class MacHostServer {
         okP.append(Data("MAC|\(self.hostName)".utf8))
         guard channel.send(PKT_HELLO_OK, okP) else { return false }
 
-        let session = MacHostSession(fd: cfd, screens: sources, streamW: outW, streamH: outH, fps: baseFps, isWan: isWan, initialTier: initialTier, bounds: bounds, fast: isFast, channel: channel)
+        let session = MacHostSession(fd: cfd, screens: sources, streamW: outW, streamH: outH, fps: baseFps, isWan: isWan, initialTier: initialTier, bounds: bounds, fast: isFast, own: own, channel: channel)
         self.lock.lock()
         guard self.enabled, self.serverFd == listener, self.pin == pin else {
             self.lock.unlock(); return false
@@ -2524,7 +2534,10 @@ final class RemoteTileSession {
     var pinToRemember: String? // once it has worked
     var isWindowsHost = false, connecting = false, connected = false, isZoomed = false, isPaused = false, usedSavedPin = false
     var isPoppedOut = false, popoutFocused = false, popoutMinimized = false
-    var relayOnly = false // mesh sessions only
+    var relayOnly = false // public relays. Mesh sessions only, like the next two
+    var via: String?         // the own relay that the user has chosen, nil for automatic
+    var ownRelay: String?    // the name of the one in use
+    var coarseForRelay = false // The level was chosen for the public relay, not by the user.
     var popoutController: PopoutBigScreenController? = nil
     private var leftBtnDown = false, rightBtnDown = false, midBtnDown = false
     private var lastBtnNx: UInt16 = 0, lastBtnNy: UInt16 = 0
@@ -2617,7 +2630,7 @@ final class RemoteTileSession {
     // The tunnel restarts before the actual connection. Keep the tile busy.
     func beginRouteChange() {
         connecting = true
-        statusText = relayOnly ? "正在切换到公网中继..." : "正在恢复自动线路..."
+        statusText = relayOnly ? "正在切换到公网中继..." : "正在恢复组网线路..."
         notifyUI()
     }
     func failRouteChange(_ reason: String) {
@@ -2654,7 +2667,7 @@ final class RemoteTileSession {
         lastFps = Int((Double(perf.displayed) / interval).rounded())
         decodeMs = perf.decodeMs; displayMs = perf.displayMs; skipped = perf.skipped
         if controller?.focusedPopoutTile === self { lastFocus = now }
-        if connected { sendPing(); checkCable() }
+        if connected { sendPing(); checkCable(); checkRelay() }
     }
     // What was copied there belongs here while the user works with that screen. It may
     // arrive just after they have moved on to another one.
@@ -2688,13 +2701,31 @@ final class RemoteTileSession {
             DispatchQueue.main.async {
                 guard let self = self else { return }
                 self.checkingCable = false
-                guard leave, self.connected, self.isActiveGeneration(gen) else { return }
-                self.sendLock.lock()
-                self.rerouting = true
-                if self.sockFd >= 0 { Darwin.shutdown(self.sockFd, SHUT_RDWR) }
-                self.sendLock.unlock()
+                if leave { self.changeRoute(gen: gen) }
             }
         }
+    }
+    // Once a second. After the network has changed, the mesh may be there before an own relay is.
+    private func checkRelay() {
+        guard isEncrypted, useSocks5, !relayOnly, ownRelay == nil, !checkingCable, let relays = controller?.relays else { return }
+        secondsConnected += 1
+        guard secondsConnected % 5 == 0, !relays.isDirect(host), relays.way(to: host) != nil else { return }
+        checkingCable = true
+        let host = self.host, gen = sessionGen
+        DispatchQueue.global(qos: .utility).async { [weak self] in
+            let better = relays.reaches(host)
+            DispatchQueue.main.async {
+                self?.checkingCable = false
+                if better { self?.changeRoute(gen: gen) }
+            }
+        }
+    }
+    private func changeRoute(gen: UInt64) {
+        guard connected, isActiveGeneration(gen) else { return }
+        sendLock.lock()
+        rerouting = true
+        if sockFd >= 0 { Darwin.shutdown(sockFd, SHUT_RDWR) }
+        sendLock.unlock()
     }
 
     // MARK: Sound, pictures and files. Main thread only.
@@ -2908,21 +2939,28 @@ final class RemoteTileSession {
             statusText = end == .restarting ? "对方正在重新启动，稍后自动连接..." : (refusal.map { $0 + "，稍后自动重试..." } ?? "连接中断，正在自动重连...")
             notifyUI()
             let resume = ProcessInfo.processInfo.systemUptime + delay
-            while ProcessInfo.processInfo.systemUptime < resume, isActiveGeneration(gen) { usleep(50_000) }
+            // An own relay that has just come back need not wait.
+            let relays = useSocks5 && !relayOnly ? controller?.relays : nil, had = relays?.way(to: host, via: via) != nil
+            while ProcessInfo.processInfo.systemUptime < resume, isActiveGeneration(gen), had || relays?.way(to: host, via: via) == nil { usleep(50_000) }
             guard isActiveGeneration(gen) else { return } // stop() has tidied up already.
             controller?.setOutboundActive(key: key, active: true)
         }
     }
 
-    private func openSocket() -> (fd: Int32, cable: WiredInterface?) {
+    private func openSocket() -> (fd: Int32, cable: WiredInterface?, relay: String?) {
         if !useSocks5 && !wanMode {
             // The same Mac may also be at the other end of a cable.
             if let path = findDirectPath(to: host, port: DISCOVERY_PORT) {
                 let fd = path.connect(port: port)
-                if fd >= 0 { return (fd, path.interface) }
+                if fd >= 0 { return (fd, path.interface, nil) }
             }
         }
-        return (useSocks5 ? connectViaSocks5(proxyHost: "127.0.0.1", proxyPort: 10880, targetHost: host, targetPort: port) : connectTcp(host, port: port, timeoutSec: 5), nil)
+        // An own relay is better than a public one, and the direct way better than both.
+        if useSocks5, !relayOnly, let relays = controller?.relays, via != nil || !relays.isDirect(host) {
+            if let (fd, way) = relays.connect(to: host, via: via) { return (fd, nil, relays.name(of: way.relay) ?? way.relay) }
+            if via != nil { return (-1, nil, nil) }
+        }
+        return (useSocks5 ? connectViaSocks5(proxyHost: "127.0.0.1", proxyPort: 10880, targetHost: host, targetPort: port) : connectTcp(host, port: port, timeoutSec: 5), nil, nil)
     }
 
     // Returns how it ended and what to show if that was the last attempt. Calls back once
@@ -2941,13 +2979,13 @@ final class RemoteTileSession {
             fd = -1
         }
         defer { release() }
-        let noRoute = (LinkEnd.lost, useSocks5 ? "连接失败：通道未就绪（双击重试）" : "连接失败（双击重试）")
+        let noRoute = (LinkEnd.lost, via != nil ? "连接失败：所选的中继上找不到对方（双击重试，右键可换线路）" : useSocks5 ? "连接失败：通道未就绪（双击重试）" : "连接失败（双击重试）")
         let noAnswer = (LinkEnd.lost, "连接失败：对方没有响应（双击重试）")
         if !reconnecting { statusText = "正在验证密码并连接..."; notifyUI() }
-        var wire: WiredInterface?
+        var wire: WiredInterface?, relay: String?
         func open() -> Bool {
             release()
-            (fd, wire) = openSocket()
+            (fd, wire, relay) = openSocket()
             guard fd >= 0 else { return false }
             setSocketTimeouts(fd, readSec: 5, writeSec: 5)
             sendLock.lock()
@@ -3014,8 +3052,11 @@ final class RemoteTileSession {
             guard open() else { return noRoute }
             link = PacketChannel(fd: fd)
         }
-        let label = wire?.label ?? (useSocks5 || wanMode ? nil : "局域网")
-        if let label { DispatchQueue.main.async { [weak self] in self?.routeInfo = label } }
+        let label = relay.map { "中继「\($0)」" } ?? wire?.label ?? (useSocks5 || wanMode ? nil : "局域网")
+        DispatchQueue.main.async { [weak self, relay] in
+            self?.ownRelay = relay
+            if let label { self?.routeInfo = label }
+        }
 
         let wantMain = isZoomed || startZoomed
         let reqW: UInt16 = wantMain ? 1920 : 480, reqH: UInt16 = wantMain ? 1080 : 320
@@ -4356,13 +4397,17 @@ final class WallContentView: NSView {
 }
 
 // There is no Edit menu, since ⌘C and ⌘V belong to the remote computer.
+private func editShortcut(_ event: NSEvent, in field: NSTextField) -> Bool {
+    let actions = ["v": #selector(NSText.paste(_:)), "c": #selector(NSText.copy(_:)), "x": #selector(NSText.cut(_:)), "a": #selector(NSText.selectAll(_:))]
+    guard let editor = field.currentEditor(), event.modifierFlags.intersection([.command, .control, .option, .shift]) == .command,
+          let action = actions[event.charactersIgnoringModifiers ?? ""] else { return false }
+    return NSApp.sendAction(action, to: editor, from: field)
+}
 final class PasteField: NSTextField {
-    override func performKeyEquivalent(with event: NSEvent) -> Bool {
-        let actions = ["v": #selector(NSText.paste(_:)), "c": #selector(NSText.copy(_:)), "x": #selector(NSText.cut(_:)), "a": #selector(NSText.selectAll(_:))]
-        guard let editor = currentEditor(), event.modifierFlags.intersection([.command, .control, .option, .shift]) == .command,
-              let action = actions[event.charactersIgnoringModifiers ?? ""] else { return super.performKeyEquivalent(with: event) }
-        return NSApp.sendAction(action, to: editor, from: self)
-    }
+    override func performKeyEquivalent(with event: NSEvent) -> Bool { editShortcut(event, in: self) || super.performKeyEquivalent(with: event) }
+}
+final class SecretField: NSSecureTextField {
+    override func performKeyEquivalent(with event: NSEvent) -> Bool { editShortcut(event, in: self) || super.performKeyEquivalent(with: event) }
 }
 
 // MARK: - Unified App Controller (Auto-Role Switching Host + Controller!)
@@ -4431,6 +4476,9 @@ final class UnifiedAppController: NSObject, NSApplicationDelegate, NSWindowDeleg
         FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library/Application Support/LanMac", isDirectory: true)
     }
     private static let meshOffKey = "LanMacMeshOff"
+    private(set) var relays: RelayCenter! // from the start of the app on
+    private var ownRelays: [RelayServer] = []
+    private static let relayKeychain = "com.lanmac.desk.relay"
     private var etRelayOnly = false // protected by etLock
     private var relayRouteActive = false // last requested route, main thread
 
@@ -4512,6 +4560,10 @@ final class UnifiedAppController: NSObject, NSApplicationDelegate, NSWindowDeleg
         hostServer.start(pin: initialHostPin)
         refreshTileUI()
 
+        relays = RelayCenter(helper: easyTierBinaryDir() + "/lanmac-relay-socket",
+                             about: discoveryReply(name: "[Mac] \(Host.current().localizedName ?? "Mac")", port: DEFAULT_PORT, id: MacHostServer.hostID),
+                             onViewer: { [weak self] in if let self { self.hostServer.welcomeFromRelay($0) } else { Darwin.close($0) } })
+        ownRelays = RelayServer.load(from: .standard, keychain: Self.relayKeychain)
         let resumed = ResumedScreen.take()
         if resumed.contains(where: { $0.relay }) { // The tunnel can start that way at once.
             relayRouteActive = true
@@ -4520,6 +4572,7 @@ final class UnifiedAppController: NSObject, NSApplicationDelegate, NSWindowDeleg
         mesh = findMesh()
         let isHub = wanHubMode
         if mesh == nil { wanHubMode = false }
+        relays.use(ownRelays, mesh: wanHubMode || resumed.contains { isMeshAddress($0.key) } ? mesh?.secret : nil)
         if !wanHubMode && resumed.contains(where: { isMeshAddress($0.key) }) { startManagedEasyTierAsync() }
         resumed.forEach(resume)
         known.list.filter { wanHubMode || !isMeshAddress($0.key) }.prefix(MAX_TILES).forEach(showKnown)
@@ -4593,7 +4646,7 @@ final class UnifiedAppController: NSObject, NSApplicationDelegate, NSWindowDeleg
             try AppInstaller.relaunch(app, arguments: rawArgs, previous: previous)
             // Hosts before 5.0 cannot tell a viewer that comes back by itself from a new one.
             ResumedScreen.leave(tiles.filter { ($0.connected || $0.reconnecting) && $0.isEncrypted }.map {
-                ResumedScreen(key: $0.key, name: $0.name, knownName: $0.knownName, pin: $0.pin, route: $0.routeInfo, wan: $0.wanMode, relay: $0.relayOnly, big: $0.isPoppedOut, quality: $0.preferredQuality)
+                ResumedScreen(key: $0.key, name: $0.name, knownName: $0.knownName, pin: $0.pin, route: $0.routeInfo, wan: $0.wanMode, relay: $0.relayOnly, big: $0.isPoppedOut, quality: $0.preferredQuality, via: $0.via)
             })
             relaunching = true
             menuForceQuit()
@@ -4846,6 +4899,7 @@ final class UnifiedAppController: NSObject, NSApplicationDelegate, NSWindowDeleg
         gridMenu.addItem(.separator())
         gridMenu.addItem(withTitle: "立即扫描公网在线设备 (Win/Mac)", action: #selector(menuRefreshWan), keyEquivalent: "")
         gridMenu.addItem(withTitle: "🌐 公网组网设置…", action: #selector(menuMeshSettings), keyEquivalent: "")
+        gridMenu.addItem(withTitle: "🛰 中继服务器…", action: #selector(menuRelays), keyEquivalent: "")
         gridMenu.addItem(withTitle: "+ 手动添加局域网设备 (Win/Mac)...", action: #selector(menuAddHost), keyEquivalent: "")
         gridMenu.addItem(withTitle: "断开并移除当前选中设备", action: #selector(menuRemoveSelected), keyEquivalent: "")
         gridMenu.addItem(withTitle: "⊞ 将所有独立大屏缩回宫格", action: #selector(menuDockAllPopouts), keyEquivalent: "")
@@ -4965,14 +5019,14 @@ final class UnifiedAppController: NSObject, NSApplicationDelegate, NSWindowDeleg
     }
 
     @discardableResult
-    func addOrGetTile(ip: String, name: String, pin: String, wanMode: Bool, routeInfo: String, startZoomed: Bool, autoConnect: Bool, relayOnly: Bool = false, resuming: Bool = false) -> RemoteTileSession? {
+    func addOrGetTile(ip: String, name: String, pin: String, wanMode: Bool, routeInfo: String, startZoomed: Bool, autoConnect: Bool, relayOnly: Bool = false, via: String? = nil, resuming: Bool = false) -> RemoteTileSession? {
         if let existing = tiles.first(where: { $0.key == ip }) {
             if !name.isEmpty && existing.name == existing.host { existing.name = oneLine(name); existing.knownName = existing.name }
             if !routeInfo.isEmpty { existing.routeInfo = routeInfo }
             if autoConnect { existing.discovered = false; removed.remove(ip) }
             if autoConnect && !existing.connected && !existing.connecting {
                 existing.wanMode = wanMode
-                setRelay(relayOnly, for: existing)
+                setRelay(relayOnly, via: via, for: existing)
                 startConnection(existing, pin: pin)
             }
             return existing
@@ -4988,7 +5042,7 @@ final class UnifiedAppController: NSObject, NSApplicationDelegate, NSWindowDeleg
         if selectedTile == nil { selectedTile = session }
         layoutWall()
         if autoConnect {
-            setRelay(relayOnly, for: session)
+            setRelay(relayOnly, via: via, for: session)
             if resuming { session.connectWithPin(pin, resuming: true) } else { startConnection(session, pin: pin) }
         }
         refreshTileUI()
@@ -5010,14 +5064,14 @@ final class UnifiedAppController: NSObject, NSApplicationDelegate, NSWindowDeleg
         guard let tile = addOrGetTile(ip: device.key, name: device.name, pin: "", wanMode: device.wan, routeInfo: device.relay ? "公网中继" : (mesh || device.wan ? "公网" : "局域网"), startZoomed: false, autoConnect: false) else { return }
         tile.discovered = false
         tile.hostID = device.id
-        if device.relay && !tile.connected && !tile.connecting { setRelay(true, for: tile) }
+        if device.relay || device.via != nil, !tile.connected && !tile.connecting { setRelay(device.relay, via: device.via, for: tile) }
     }
     // Called once a connection works.
     func rememberDevice(_ tile: RemoteTileSession) {
         tile.discovered = false
         // Now it is certain who this is, so the PIN is also found when it is reached another way.
         if tile.isEncrypted, !tile.pin.isEmpty, loadTrustedPin(key: tile.key, name: tile.knownName) == tile.pin { saveTrustedPin(key: tile.key, name: tile.name, pin: tile.pin) }
-        known.remember(KnownDevice(key: tile.key, id: tile.hostID, name: tile.name, windows: tile.isWindowsHost, wan: tile.wanMode, relay: tile.relayOnly))
+        known.remember(KnownDevice(key: tile.key, id: tile.hostID, name: tile.name, windows: tile.isWindowsHost, wan: tile.wanMode, relay: tile.relayOnly, via: tile.via))
         known.save(to: .standard)
     }
     private func forgetDevice(_ tile: RemoteTileSession) {
@@ -5082,7 +5136,7 @@ final class UnifiedAppController: NSObject, NSApplicationDelegate, NSWindowDeleg
     }
 
     private func resume(_ screen: ResumedScreen) {
-        guard let tile = addOrGetTile(ip: screen.key, name: screen.name, pin: screen.pin, wanMode: screen.wan, routeInfo: screen.route, startZoomed: screen.big, autoConnect: true, relayOnly: screen.relay, resuming: true) else { return }
+        guard let tile = addOrGetTile(ip: screen.key, name: screen.name, pin: screen.pin, wanMode: screen.wan, routeInfo: screen.route, startZoomed: screen.big, autoConnect: true, relayOnly: screen.relay, via: screen.via, resuming: true) else { return }
         tile.knownName = screen.knownName
         tile.preferredQuality = screen.quality
         if screen.big { popOutTile(tile) }
@@ -5131,17 +5185,30 @@ final class UnifiedAppController: NSObject, NSApplicationDelegate, NSWindowDeleg
         }
     }
 
-    func setRelay(_ on: Bool, for tile: RemoteTileSession) {
+    // on: only the public relays. via: only this one of the user's own.
+    func setRelay(_ on: Bool, via: String? = nil, for tile: RemoteTileSession) {
         tile.relayOnly = on && tile.useSocks5
+        tile.via = on || !tile.useSocks5 ? nil : via
         // Public relays carry around 1 Mbps. Start with the smallest full view.
-        if tile.relayOnly && tile.preferredQuality == 0 { tile.preferredQuality = 3 }
+        if tile.relayOnly && tile.preferredQuality == 0 { tile.preferredQuality = 3; tile.coarseForRelay = true }
+        else if !tile.relayOnly && tile.coarseForRelay { if tile.preferredQuality == 3 { tile.preferredQuality = 0 }; tile.coarseForRelay = false }
+    }
+    // What the wall says about the way to a computer of the mesh.
+    private func routeText(_ peer: MeshPeer) -> String {
+        guard let tile = tiles.first(where: { $0.key == peer.ip }) else { return relays.isDirect(peer.ip) ? peer.routeText : relayText(relays.way(to: peer.ip)) ?? peer.routeText }
+        if tile.connected { return tile.ownRelay.map { "中继「\($0)」" } ?? peer.routeText }
+        if tile.relayOnly || (tile.via == nil && relays.isDirect(peer.ip)) { return peer.routeText }
+        return relayText(relays.way(to: peer.ip, via: tile.via)) ?? (tile.via == nil ? peer.routeText : "中继「\(relays.name(of: tile.via!) ?? "已删除")」上找不到")
+    }
+    private func relayText(_ way: RelayWay?) -> String? {
+        way.map { "中继「\(relays.name(of: $0.relay) ?? $0.relay)」 \(Int($0.ms.rounded()))ms" }
     }
 
     // All mesh sessions share one tunnel process, so its route applies to every
     // one of them. Restart it only when the requested route differs.
     func startConnection(_ tile: RemoteTileSession, pin: String, usedSavedPin: Bool = false) {
         let relay = tile.relayOnly
-        guard tile.useSocks5, relay != relayRouteActive else {
+        guard tile.useSocks5, tile.via == nil, relay != relayRouteActive else { // An own relay does not use the tunnel.
             tile.connectWithPin(pin, usedSavedPin: usedSavedPin)
             return
         }
@@ -5565,13 +5632,27 @@ final class UnifiedAppController: NSObject, NSApplicationDelegate, NSWindowDeleg
             let fp = NSMenuItem(title: hasSaved ? "🔑 重新输入 / 清除已存密码..." : "🔑 手动输入连接密码...", action: #selector(ctxForgetPin), keyEquivalent: ""); fp.target = self
             menu.addItem(c); menu.addItem(fp)
             if tile.useSocks5 {
-                let r = NSMenuItem(title: tile.relayOnly ? "↩ 改用自动线路连接" : "🌐 改用公网中继连接（不走局域网）", action: #selector(ctxToggleRelay), keyEquivalent: ""); r.target = self
+                let r = NSMenuItem(title: "🌐 连接线路", action: nil, keyEquivalent: ""); r.submenu = routeMenu(for: tile)
                 menu.addItem(r)
             }
         }
         let rm = NSMenuItem(title: "✕ 从监控墙移除此设备", action: #selector(ctxRemove), keyEquivalent: ""); rm.target = self
         menu.addItem(.separator()); menu.addItem(rm)
         NSMenu.popUpContextMenu(menu, with: event, for: view)
+    }
+
+    private func routeMenu(for tile: RemoteTileSession) -> NSMenu {
+        let menu = NSMenu()
+        func add(_ title: String, _ route: String, _ isOn: Bool) {
+            let item = menu.addItem(withTitle: title, action: #selector(ctxPickRoute(_:)), keyEquivalent: "")
+            item.target = self; item.representedObject = route; item.state = isOn ? .on : .off
+        }
+        add("自动（能直连就直连，否则走自己的中继）", "auto", !tile.relayOnly && tile.via == nil)
+        for server in ownRelays { add(relayText(relays.way(to: tile.key, via: server.id)) ?? "中继「\(server.name)」（现在找不到对方）", "own " + server.id, tile.via == server.id) }
+        add("公网中继（不走局域网，延迟较高）", "public", tile.relayOnly)
+        menu.addItem(.separator())
+        menu.addItem(withTitle: "中继服务器…", action: #selector(menuRelays), keyEquivalent: "").target = self
+        return menu
     }
 
     // Embedded EasyTier Lifecycle (zero Terminal window when double-clicking LanMac Pro.app!)
@@ -5640,6 +5721,7 @@ final class UnifiedAppController: NSObject, NSApplicationDelegate, NSWindowDeleg
         relayRouteActive = false; wanGatewayOnline = false; myWanIp = ""; meshPeerCount = 0; meshSince = ProcessInfo.processInfo.systemUptime
         // What was true in the old one must not show up any more.
         etLock.lock(); etGeneration += 1; etSwitching += 1; etIdentity = identity; etRelayOnly = false; etLock.unlock()
+        relays.use(ownRelays, mesh: identity?.secret)
         if identity != nil {
             for device in known.list where isMeshAddress(device.key) && tiles.count < MAX_TILES { showKnown(device) }
             startWanTimer()
@@ -5668,19 +5750,21 @@ final class UnifiedAppController: NSObject, NSApplicationDelegate, NSWindowDeleg
     // Without a mesh the field takes the code of another computer, otherwise it shows ours.
     private func meshAlert(_ field: PasteField, note: String) -> (alert: NSAlert, status: NSTextField) {
         let alert = NSAlert()
-        let box = NSView(frame: NSRect(x: 0, y: 0, width: 400, height: 116))
+        // With relays the code is longer. The button copies all of it, however much can be seen.
+        let more: CGFloat = mesh == nil || ownRelays.isEmpty ? 0 : 60
+        let box = NSView(frame: NSRect(x: 0, y: 0, width: 400, height: 116 + more))
         let status = NSTextField(wrappingLabelWithString: mesh == nil ? note : meshStatus)
-        status.frame = NSRect(x: 0, y: mesh == nil ? 80 : 84, width: 400, height: 32)
+        status.frame = NSRect(x: 0, y: mesh == nil ? 80 : 84 + more, width: 400, height: 32)
         status.textColor = mesh == nil ? .systemRed : .labelColor
-        field.frame = NSRect(x: 0, y: mesh == nil ? 14 : 34, width: 400, height: 44)
+        field.frame = NSRect(x: 0, y: mesh == nil ? 14 : 34, width: 400, height: 44 + more)
         field.usesSingleLineMode = false; field.cell?.wraps = true; field.cell?.isScrollable = false; field.lineBreakMode = .byCharWrapping
         field.font = .monospacedSystemFont(ofSize: 11.5, weight: .regular)
         box.addSubview(status); box.addSubview(field)
         if let mesh {
             alert.messageText = "公网组网已设置"
-            alert.informativeText = "在其他电脑上打开「公网组网设置」，粘贴下面的配对码，它们就会互相出现在监控墙上。\n\n配对码相当于组网的钥匙，只用在自己的电脑上，不要发到公开的地方。连接时仍然需要对方的密码 (PIN)。"
+            alert.informativeText = "在其他电脑上打开「公网组网设置」，粘贴下面的配对码，它们就会互相出现在监控墙上。\n\n配对码相当于组网的钥匙，只用在自己的电脑上，不要发到公开的地方。连接时仍然需要对方的密码 (PIN)。" + (ownRelays.isEmpty ? "" : "\n\n里面也有你的 \(ownRelays.count) 台中继服务器。")
             alert.addButton(withTitle: "完成"); alert.addButton(withTitle: "退出组网…")
-            field.stringValue = mesh.code; field.isEditable = false; field.isSelectable = true
+            field.stringValue = pairingCode(mesh); field.isEditable = false; field.isSelectable = true
             let copy = NSButton(title: "📋 复制配对码", target: self, action: #selector(copyMeshCode(_:)))
             copy.frame = NSRect(x: -4, y: 0, width: 150, height: 28); box.addSubview(copy)
         } else {
@@ -5693,10 +5777,15 @@ final class UnifiedAppController: NSObject, NSApplicationDelegate, NSWindowDeleg
         alert.accessoryView = box
         return (alert, status)
     }
-    @objc private func copyMeshCode(_ sender: NSButton) {
+    private func pairingCode(_ mesh: MeshIdentity) -> String { mesh.code + RelayServer.code(ownRelays.filter { !$0.seed.isEmpty }) }
+    private func copyPairingCode() {
         guard let mesh else { return }
         NSPasteboard.general.clearContents()
-        NSPasteboard.general.setString(mesh.code, forType: .string)
+        NSPasteboard.general.setString(pairingCode(mesh), forType: .string)
+    }
+    @objc private func copyMeshCode(_ sender: NSButton) {
+        guard mesh != nil else { return }
+        copyPairingCode()
         sender.title = "✓ 已复制"
     }
 
@@ -5729,7 +5818,10 @@ final class UnifiedAppController: NSObject, NSApplicationDelegate, NSWindowDeleg
                     if sure.runModal() == .alertFirstButtonReturn { try useMesh(nil); return }
                 } else if answer == .alertFirstButtonReturn {
                     typed = field.stringValue
-                    if let found = MeshIdentity(code: typed) { try useMesh(found); typed = "" }
+                    if let found = MeshIdentity(code: typed), let servers = RelayServer.list(code: typed) {
+                        try useMesh(found); typed = ""
+                        try useRelays(RelayServer.merged(ownRelays, with: servers))
+                    }
                     else { note = typed.isEmpty ? "请先粘贴其他电脑上的配对码。如果这是第一台，请点「创建新组网」。" : "配对码不完整或有误，请在另一台电脑上重新复制。" }
                 } else if answer == .alertSecondButtonReturn {
                     try useMesh(.create())
@@ -5739,6 +5831,209 @@ final class UnifiedAppController: NSObject, NSApplicationDelegate, NSWindowDeleg
                 return
             }
         }
+    }
+
+    // MARK: Relay servers of the user's own, see OwnRelay.swift
+
+    private func useRelays(_ servers: [RelayServer]) throws {
+        try RelayServer.save(servers, to: .standard, keychain: Self.relayKeychain)
+        for old in ownRelays where !servers.contains(where: { $0.id == old.id }) { for tile in tiles where tile.via == old.id { tile.via = nil } }
+        ownRelays = servers
+        relays.use(servers, mesh: mesh?.secret)
+    }
+
+    // Shows a window until the work is done. Nil if the user does not want to wait.
+    private func busy<T>(_ title: String, _ work: @escaping () -> T) -> T? {
+        let alert = NSAlert(), wheel = NSProgressIndicator(frame: NSRect(x: 0, y: 0, width: 24, height: 24))
+        alert.messageText = title
+        alert.addButton(withTitle: "取消")
+        wheel.style = .spinning; wheel.startAnimation(nil)
+        alert.accessoryView = wheel
+        var result: T?, isOver = false
+        DispatchQueue.global(qos: .userInitiated).async {
+            let found = work()
+            RunLoop.main.perform(inModes: [.modalPanel, .default]) {
+                guard !isOver else { return }
+                result = found
+                NSApp.stopModal(withCode: .OK)
+                // The window only looks at that after an event.
+                if let event = NSEvent.otherEvent(with: .applicationDefined, location: .zero, modifierFlags: [], timestamp: 0, windowNumber: 0, context: nil, subtype: 0, data1: 0, data2: 0) { NSApp.postEvent(event, atStart: false) }
+            }
+            CFRunLoopWakeUp(CFRunLoopGetMain())
+        }
+        _ = alert.runModal()
+        isOver = true
+        alert.window.orderOut(nil)
+        return result
+    }
+
+    private func relayStatus(_ server: RelayServer) -> String {
+        switch relays.state(of: server.id) {
+        case .up(let ms)?:
+            let others = relays.found.filter { $0.relay == server.id }.map { "\($0.name) \(Int($0.ms.rounded()))ms" }
+            return "已连接，延时 \(max(1, Int(ms.rounded())))ms。" + (others.isEmpty ? "还没有发现其他电脑。" : "可以连接：" + others.joined(separator: "、"))
+        case .failed(let reason)?: return reason
+        case .connecting?: return "正在连接…"
+        case nil: return "没有启动"
+        }
+    }
+    @objc private func relayRowAction(_ sender: NSButton) { NSApp.stopModal(withCode: NSApplication.ModalResponse(rawValue: 2000 + sender.tag)) }
+
+    // Every server has two buttons: 2000 and 2001 for the first, and so on.
+    private func relayAlert() -> (alert: NSAlert, refresh: () -> Void) {
+        let alert = NSAlert(), row: CGFloat = 50, servers = ownRelays
+        alert.messageText = "中继服务器"
+        alert.informativeText = "两台电脑不能直连时，画面改走你自己的服务器，通常比公网中继快得多。只用服务器已有的 SSH 端口，不需要开放新端口，也不在上面安装程序。\n\n两台电脑都要有同样的中继：在一台上添加，再把配对码粘贴到另一台。"
+        alert.addButton(withTitle: "完成"); alert.addButton(withTitle: "添加中继…"); alert.addButton(withTitle: "粘贴配对码…")
+        let box = NSView(frame: NSRect(x: 0, y: 0, width: 440, height: max(24, row * CGFloat(servers.count))))
+        if servers.isEmpty {
+            let none = NSTextField(labelWithString: "还没有中继服务器。"); none.textColor = .secondaryLabelColor
+            none.frame = NSRect(x: 0, y: 2, width: 440, height: 18); box.addSubview(none)
+        }
+        var lines: [NSTextField] = []
+        for (i, server) in servers.enumerated() {
+            let y = box.frame.height - row * CGFloat(i + 1)
+            let title = NSTextField(labelWithString: "\(server.name)  ·  \(server.host)" + (server.port == 22 ? "" : ":\(server.port)"))
+            title.font = .boldSystemFont(ofSize: 12); title.lineBreakMode = .byTruncatingTail
+            title.frame = NSRect(x: 0, y: y + 30, width: 310, height: 17); box.addSubview(title)
+            let line = NSTextField(wrappingLabelWithString: relayStatus(server))
+            line.font = .systemFont(ofSize: 11); line.textColor = .secondaryLabelColor
+            line.frame = NSRect(x: 0, y: y + 1, width: 310, height: 28); box.addSubview(line); lines.append(line)
+            for (n, name) in ["检测", "删除"].enumerated() {
+                let button = NSButton(title: name, target: self, action: #selector(relayRowAction(_:)))
+                button.tag = i * 2 + n; button.controlSize = .small; button.font = .systemFont(ofSize: 11)
+                button.frame = NSRect(x: 316 + 62 * n, y: Int(y) + 16, width: 62, height: 24); box.addSubview(button)
+            }
+        }
+        alert.accessoryView = box
+        return (alert, { [weak self] in for (line, server) in zip(lines, servers) { line.stringValue = self?.relayStatus(server) ?? "" } })
+    }
+
+    @objc func menuRelays() {
+        if mesh == nil {
+            let first = NSAlert()
+            first.messageText = "先设置公网组网"
+            first.informativeText = "中继服务器用来连接同一个公网组网里的电脑，所以要先创建或加入组网。"
+            first.addButton(withTitle: "设置公网组网…"); first.addButton(withTitle: "取消")
+            guard first.runModal() == .alertFirstButtonReturn else { return }
+            menuMeshSettings()
+            guard mesh != nil else { return }
+        }
+        do {
+            while true {
+                let (alert, refresh) = relayAlert()
+                let timer = Timer(timeInterval: 1, repeats: true) { _ in refresh() }
+                RunLoop.main.add(timer, forMode: .common)
+                let answer = alert.runModal().rawValue
+                timer.invalidate(); alert.window.orderOut(nil)
+                switch answer {
+                case NSApplication.ModalResponse.alertSecondButtonReturn.rawValue: try addRelay()
+                case NSApplication.ModalResponse.alertThirdButtonReturn.rawValue: try pasteRelays()
+                case 2000...:
+                    guard ownRelays.indices.contains((answer - 2000) / 2) else { return }
+                    let server = ownRelays[(answer - 2000) / 2]
+                    if answer % 2 == 0 { try tryRelay(server) } else {
+                        let sure = NSAlert()
+                        sure.messageText = "删除中继「\(server.name)」？"
+                        sure.informativeText = "这台电脑不再使用它，保存的密钥也会删除。" + (server.user == "lanmac-relay" ? "服务器上的专用账号还在，要一并去掉，请登录服务器，以 root 运行：\nuserdel -r lanmac-relay"
+                            : "服务器上还留着它的公钥，要一并去掉，请从账号 \(server.user) 的 ~/.ssh/authorized_keys 里删掉以 lanmac 结尾的那一行。")
+                        sure.addButton(withTitle: "删除"); sure.addButton(withTitle: "取消")
+                        if sure.runModal() == .alertFirstButtonReturn { try useRelays(ownRelays.filter { $0.id != server.id }) }
+                    }
+                default: return
+                }
+            }
+        } catch { showMessage("没能保存中继服务器", error.localizedDescription) }
+    }
+
+    private func pasteRelays() throws {
+        var typed = "", note = "在添加过中继的电脑上打开「公网组网设置」，点「复制配对码」，再粘贴到这里。"
+        while true {
+            let alert = NSAlert(), field = PasteField(string: typed)
+            alert.messageText = "从配对码添加中继"
+            alert.informativeText = note
+            alert.addButton(withTitle: "添加"); alert.addButton(withTitle: "取消")
+            field.frame = NSRect(x: 0, y: 0, width: 400, height: 60)
+            field.usesSingleLineMode = false; field.cell?.wraps = true; field.cell?.isScrollable = false; field.lineBreakMode = .byCharWrapping
+            field.font = .monospacedSystemFont(ofSize: 11.5, weight: .regular); field.placeholderString = "粘贴配对码，以 LMESH- 开头"
+            alert.accessoryView = field; alert.window.initialFirstResponder = field
+            guard alert.runModal() == .alertFirstButtonReturn else { return }
+            typed = field.stringValue
+            guard let found = MeshIdentity(code: typed), let servers = RelayServer.list(code: typed) else { note = "配对码不完整或有误，请在另一台电脑上重新复制。"; continue }
+            guard found == mesh else { note = "这个配对码属于另一个公网组网。两台电脑要在同一个组网里：请先在「公网组网设置」里退出现在的组网，再用它加入，中继会一起添加。"; continue }
+            guard !servers.isEmpty else { note = "这个配对码里没有中继服务器。请先在另一台电脑上添加，再重新复制。"; continue }
+            return try useRelays(RelayServer.merged(ownRelays, with: servers))
+        }
+    }
+
+    private func addRelay() throws {
+        var values = ["", "", "22", "root", ""], note = ""
+        while true {
+            let alert = NSAlert(), box = NSView(frame: NSRect(x: 0, y: 0, width: 400, height: 196))
+            alert.messageText = "添加中继服务器"
+            alert.informativeText = "填写登录这台服务器用的 SSH 信息。软件会登录一次，在服务器上创建一个只能转发的专用账号「lanmac-relay」，不改动其他设置。密码不会保存。\n\n如果是公司的服务器，请先得到同意。"
+            alert.addButton(withTitle: "添加"); alert.addButton(withTitle: "取消")
+            var fields: [NSTextField] = []
+            for (i, (label, hint)) in [("名称", "例如 阿里云"), ("服务器地址", "IP 地址，例如 203.0.113.10"), ("SSH 端口", "22"), ("用户名", "root"), ("密码", "只用这一次")].enumerated() {
+                let y = 168 - i * 31, text = NSTextField(labelWithString: label)
+                text.alignment = .right; text.frame = NSRect(x: 0, y: y + 3, width: 84, height: 18); box.addSubview(text)
+                let field: NSTextField = i == 4 ? SecretField(string: values[i]) : PasteField(string: values[i])
+                field.placeholderString = hint; field.frame = NSRect(x: 92, y: y, width: 300, height: 24); box.addSubview(field); fields.append(field)
+            }
+            let warning = NSTextField(wrappingLabelWithString: note); warning.textColor = .systemRed; warning.font = .systemFont(ofSize: 11)
+            warning.frame = NSRect(x: 0, y: 0, width: 400, height: 40); box.addSubview(warning)
+            alert.accessoryView = box; alert.window.initialFirstResponder = fields[values[0].isEmpty ? 0 : 4]
+            guard alert.runModal() == .alertFirstButtonReturn else { return }
+            alert.window.orderOut(nil)
+            values = fields.enumerated().map { $0 == 4 ? $1.stringValue : $1.stringValue.trimmingCharacters(in: .whitespacesAndNewlines) }
+            var server = RelayServer(name: oneLine(values[0].isEmpty ? values[1] : values[0], 40), host: values[1], port: UInt16(values[2]) ?? 0, user: values[3], hostKey: "ssh-ed25519 " + String(repeating: "A", count: 68), seed: RelayServer.newSeed())
+            guard server.isValid else { note = "请检查服务器地址、端口和用户名。"; continue }
+            guard !values[4].isEmpty else { note = "请填写登录密码。"; continue }
+            let ssh = RelaySSH(helper: easyTierBinaryDir() + "/lanmac-relay-socket"), password = values[4]
+            guard let shown = busy("正在连接服务器…", { [server] in ssh.hostKey(host: server.host, port: server.port) }) else { return }
+            guard let key = shown.key else { note = relayReason(shown.words); continue }
+            server.hostKey = key
+            guard server.isValid else { note = "服务器给出的身份无法识别。"; continue }
+            // Before the password goes there.
+            if ownRelays.first(where: { $0.id == server.id })?.hostKey != key {
+                let sure = NSAlert(), kind = key.hasPrefix("ssh-ed25519") ? "ed25519" : key.hasPrefix("ecdsa") ? "ecdsa" : "rsa"
+                sure.messageText = "确认这是你的服务器"
+                sure.informativeText = "第一次连接，请核对服务器的指纹：\n\n\(RelayServer.fingerprint(key))\n\n在已经登录这台服务器的窗口（例如 FinalShell）里运行下面的命令，结果应该包含同样的一串：\nssh-keygen -lf /etc/ssh/ssh_host_\(kind)_key.pub"
+                sure.accessoryView = NSView(frame: NSRect(x: 0, y: 0, width: 420, height: 1)) // makes room for the lines
+                sure.addButton(withTitle: "一致，继续"); sure.addButton(withTitle: "取消")
+                guard sure.runModal() == .alertFirstButtonReturn else { return }
+                sure.window.orderOut(nil)
+            }
+            guard let installed = busy("正在设置专用账号…", { [server] in ssh.install(server, password: password) }) else { return }
+            switch installed {
+            case .failed(let reason): note = reason; continue
+            case .user(let user): server.user = user
+            }
+            try useRelays(RelayServer.merged(ownRelays, with: [server]))
+            return try tryRelay(server, isNew: true)
+        }
+    }
+
+    // How far the server is and how much it carries. For a new one also what to do next.
+    private func tryRelay(_ server: RelayServer, isNew: Bool = false) throws {
+        let relays = self.relays!
+        guard let tried = busy("正在检测「\(server.name)」的延时和带宽…", { relays.trial(of: server.id) }) else { return }
+        let alert = NSAlert()
+        switch tried {
+        case .works(let trial):
+            alert.accessoryView = NSView(frame: NSRect(x: 0, y: 0, width: 340, height: 1))
+            alert.messageText = isNew ? "中继「\(server.name)」可以用了" : "中继「\(server.name)」正常"
+            alert.informativeText = "这台电脑到服务器的延时 \(max(1, Int(trial.ms.rounded())))ms。\(relayVerdict(mbps: trial.mbps))" + (isNew ? "\n\n接下来，在另一台电脑上打开「中继服务器」，点「粘贴配对码」。如果它还没有加入组网，就粘贴到「公网组网设置」里。两台都要更新到这个版本。" : "")
+            if isNew { alert.addButton(withTitle: "复制配对码") }
+            alert.addButton(withTitle: isNew ? "以后再说" : "好")
+            if alert.runModal() == .alertFirstButtonReturn, isNew { copyPairingCode() }
+        case .failed(let reason):
+            alert.messageText = "中继「\(server.name)」没有通过检测"
+            alert.informativeText = reason + "。"
+            alert.addButton(withTitle: "保留"); alert.addButton(withTitle: "删除这台中继")
+            if alert.runModal() == .alertSecondButtonReturn { try useRelays(ownRelays.filter { $0.id != server.id }) }
+        }
+        alert.window.orderOut(nil)
     }
 
     func startManagedEasyTierAsync() {
@@ -5805,7 +6100,9 @@ final class UnifiedAppController: NSObject, NSApplicationDelegate, NSWindowDeleg
         } catch {}
     }
 
+    // As the app quits.
     func stopManagedEasyTier() {
+        relays?.stop()
         etLock.lock()
         let p = etProcess
         etProcess = nil
@@ -5854,6 +6151,11 @@ final class UnifiedAppController: NSObject, NSApplicationDelegate, NSWindowDeleg
                 self.wanGatewayOnline = true
                 self.meshPeerCount = peers.count
                 if !localWanIp.isEmpty { self.myWanIp = localWanIp }
+                self.relays.update(address: self.myWanIp, direct: Set(peers.filter { !$0.relayed }.map(\.ip)))
+                self.relays.look(missing: peers.contains { $0.relayed && self.relays.way(to: $0.ip) == nil })
+                // Those that the public servers have lost sight of.
+                var peers = peers
+                for way in self.relays.found where !peers.contains(where: { $0.ip == way.address }) { peers.append(MeshPeer(ip: way.address, name: way.name, relayed: true, latencyMs: way.ms)) }
                 if self.isMinimized { return }
                 self.followMesh(peers)
                 // One that is also on the local network is better reached there.
@@ -5865,7 +6167,7 @@ final class UnifiedAppController: NSObject, NSApplicationDelegate, NSWindowDeleg
                     if twins.contains(peer.ip) && !self.tiles.contains(where: { $0.key == peer.ip }) { continue }
                     if !self.tiles.contains(where: { $0.key == peer.ip }) { self.makeRoomForFound() }
                     // STANDBY ONLY (autoConnect: false): zero auto-connect, zero multi-machine storm!
-                    self.addOrGetTile(ip: peer.ip, name: peer.name, pin: "", wanMode: true, routeInfo: peer.routeText, startZoomed: false, autoConnect: false)
+                    self.addOrGetTile(ip: peer.ip, name: peer.name, pin: "", wanMode: true, routeInfo: self.routeText(peer), startZoomed: false, autoConnect: false)
                 }
                 let onlineIps = Set(peers.map(\.ip))
                 for tile in self.tiles where tile.useSocks5 { tile.missed = onlineIps.contains(tile.key) ? 0 : 3 }
@@ -5902,6 +6204,7 @@ final class UnifiedAppController: NSObject, NSApplicationDelegate, NSWindowDeleg
         let routeLbl = NSTextField(labelWithString: "连接线路："); routeLbl.frame = NSRect(x: 0, y: 13, width: 70, height: 18); box.addSubview(routeLbl)
         let routePop = NSPopUpButton(frame: NSRect(x: 70, y: 9, width: 310, height: 26), pullsDown: false)
         routePop.addItems(withTitles: ConnectionRoute.allCases.map(\.title))
+        for server in ownRelays { routePop.menu?.addItem(withTitle: "中继「\(server.name)」（只走这一台）", action: nil, keyEquivalent: "") }
         routePop.target = self; routePop.action = #selector(actionRouteChanged(_:)); box.addSubview(routePop)
         box.frame.size.height += 28
         for view in box.subviews { view.frame.origin.y += 28 }
@@ -5919,18 +6222,20 @@ final class UnifiedAppController: NSObject, NSApplicationDelegate, NSWindowDeleg
             if ip.isEmpty, lanPop.indexOfSelectedItem >= 0, lanPop.indexOfSelectedItem < lanDialogIps.count { ip = lanDialogIps[lanPop.indexOfSelectedItem] }
             let typed = pinField.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
             let pin = typed.isEmpty ? loadTrustedPin(key: ip, name: tiles.first { $0.key == ip }?.knownName ?? "") : typed
-            let route = ConnectionRoute(rawValue: routePop.indexOfSelectedItem) ?? .lan
+            let route = ConnectionRoute(rawValue: routePop.indexOfSelectedItem) ?? .mesh
+            let own = routePop.indexOfSelectedItem - ConnectionRoute.allCases.count
+            let via = ownRelays.indices.contains(own) ? ownRelays[own].id : nil
             guard !ip.isEmpty else { return }
-            if route == .relay && !isMeshAddress(ip) {
+            if route == .relay || via != nil, !isMeshAddress(ip) {
                 let info = NSAlert()
-                info.messageText = "公网中继需要选择组网中的设备"
+                info.messageText = "中继需要选择组网中的设备"
                 info.informativeText = "「\(ip)」不是组网地址（10.126.126.x）。请确认两台电脑都打开了 LanMac Pro，并且在「公网组网设置」里加入了同一个组网，然后从设备列表中选择。"
                 info.runModal()
                 return
             }
             let wan = route != .lan || isMeshAddress(ip)
             let tile = addOrGetTile(ip: ip, name: ip, pin: pin, wanMode: wan, routeInfo: route == .relay ? "公网中继" : (wan ? "公网" : "局域网"),
-                         startZoomed: false, autoConnect: true, relayOnly: route == .relay)
+                         startZoomed: false, autoConnect: true, relayOnly: route == .relay, via: via)
             if let tile, !typed.isEmpty, tile.pin == typed || tile.connecting { tile.pinToRemember = saveChk.state == .on ? typed : nil }
         }
     }
@@ -5943,7 +6248,7 @@ final class UnifiedAppController: NSObject, NSApplicationDelegate, NSWindowDeleg
     @objc func actionRouteChanged(_ sender: NSPopUpButton) {
         // Keep an address typed by hand, drop one filled in from the old list.
         if let field = lanDialogIpField, lanDialogIps.contains(field.stringValue) { field.stringValue = "" }
-        loadDialogDevices(ConnectionRoute(rawValue: sender.indexOfSelectedItem) ?? .lan)
+        loadDialogDevices(ConnectionRoute(rawValue: sender.indexOfSelectedItem) ?? .mesh) // after them come the own relays
     }
 
     private func loadDialogDevices(_ route: ConnectionRoute) {
@@ -6240,9 +6545,9 @@ final class UnifiedAppController: NSObject, NSApplicationDelegate, NSWindowDeleg
     }
     @objc func actionShowRemoteOpsMenu(_ sender: NSButton) { showRemoteOpsMenu(for: selectedTile, from: sender) }
     @objc func ctxZoom() { if let sel = selectedTile { activateTile(sel) } }
-    @objc func ctxToggleRelay() {
-        guard let sel = selectedTile, !sel.connected, !sel.connecting else { return }
-        setRelay(!sel.relayOnly, for: sel)
+    @objc func ctxPickRoute(_ item: NSMenuItem) {
+        guard let sel = selectedTile, !sel.connected, !sel.connecting, let route = item.representedObject as? String else { return }
+        setRelay(route == "public", via: route.hasPrefix("own ") ? String(route.dropFirst(4)) : nil, for: sel)
         activateTile(sel)
     }
     @objc func ctxDock() { if let sel = selectedTile { dockTileBackToWall(sel) } }

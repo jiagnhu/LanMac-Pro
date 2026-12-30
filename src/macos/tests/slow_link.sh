@@ -18,7 +18,7 @@ sed -e '/^final class MacHostServer/,$d' \
     -e '/case PKT_MOUSE_MOVE:/,/case PKT_KEY_EVENT:/d' \
     -e '/injector\.handleKey/d' \
     -e '/injector\.trigger/d' \
-    -e '/case PKT_CLIP_TEXT:/,/case PKT_PING:/d' \
+    -e '/case PKT_CLIP_TEXT:/,/case PKT_PING:/{/case PKT_PING:/!d;}' \
     -e '/let cc = NSPasteboard.general.changeCount/,/^            }$/d' \
     -e 's/cfg.showsCursor = true/cfg.showsCursor = false/' \
     -e 's/guard let \([a-zA-Z]*\) = CMSampleBufferGetImageBuffer(sampleBuffer) else { return }/&; guard acceptTestFrame(\1) else { return }/' \
@@ -42,6 +42,8 @@ grep -Fq 'SCContentFilter(display: display, including: [window])' "$dir/main.swi
 clang -fobjc-arc -fmodules -fmodules-cache-path="$modules" -c VirtualDisplay.m -o "$dir/bridge.o"
 flags=(-module-cache-path "$modules" -import-objc-header VirtualDisplay.h)
 if [[ $# == 1 ]] && ! grep -q '^struct HostVideoMetrics' CapturePolicy.swift; then flags+=(-D LEGACY_HOST); fi
+if grep -q '^func automaticStart(fast: Bool, wan' CapturePolicy.swift; then flags+=(-D LANMAC_WAN_START); fi
+if grep -q 'own: Bool = false, channel' LanDeskMac.swift; then flags+=(-D LANMAC_OWN_RELAY); fi
 sources=(CapturePolicy.swift)
 for file in FileExchange.swift RemoteAudio.swift SecureLink.swift TrackpadGestures.swift; do if [ -f "$file" ]; then sources+=("$file"); fi; done
 swiftc "${flags[@]}" "$dir/main.swift" "${sources[@]}" "$dir/bridge.o" -framework AppKit -framework CoreGraphics -o "$dir/slow-link"

@@ -28,7 +28,7 @@ if [ "$build_only" = 1 ] && [ -d "$HOME/Desktop" ]; then
     case "$parent/" in "$desktop/"*) fail "Use a staging directory outside the Desktop." ;; esac
 fi
 identifier=com.lanmac.desk
-version=5.2.7
+version=5.2.8
 [ ! -L "$target" ] || fail "Refusing to replace a symlink."
 if [ -e "$target" ]; then
     [ -x "$target/Contents/MacOS/LanDeskMac" ] &&
@@ -42,7 +42,7 @@ if [ "$build_only" = 0 ]; then
         case "$running" in ""|"$target/"*) ;; *) fail "Quit the other copy first: ${running%/Contents/*}" ;; esac
     done
 fi
-sources=(LanDeskMac.swift AppInstall.swift CapturePolicy.swift DirectLink.swift FileExchange.swift KnownDevices.swift MeshRoute.swift MeshSocket.c Reconnect.swift
+sources=(LanDeskMac.swift AppInstall.swift CapturePolicy.swift DirectLink.swift FileExchange.swift KnownDevices.swift MeshRoute.swift MeshSocket.c OwnRelay.swift RealCard.h Reconnect.swift RelaySocket.c
          RemoteAudio.swift SecureLink.swift SystemShortcuts.swift TrackpadGestures.swift VirtualDisplay.h VirtualDisplay.m)
 for file in "${sources[@]}"; do
     [ -r "$src/$file" ] || fail "Missing source: $file"
@@ -162,11 +162,12 @@ clang -target "$triple" -isysroot "$sdk" -O2 -fobjc-arc -fmodules \
     -fmodules-cache-path="$stage/clang-modules" -c "$src/VirtualDisplay.m" -o "$stage/VirtualDisplay.o"
 swiftc -target "$triple" -sdk "$sdk" -O -module-cache-path "$stage/swift-modules" \
     -import-objc-header "$src/VirtualDisplay.h" "$stage/main.swift" "$src/CapturePolicy.swift" "$src/KnownDevices.swift" "$src/MeshRoute.swift" "$src/DirectLink.swift" "$src/SystemShortcuts.swift" "$src/TrackpadGestures.swift" "$src/AppInstall.swift" \
-    "$src/SecureLink.swift" "$src/Reconnect.swift" "$src/FileExchange.swift" "$src/RemoteAudio.swift" \
+    "$src/SecureLink.swift" "$src/Reconnect.swift" "$src/FileExchange.swift" "$src/RemoteAudio.swift" "$src/OwnRelay.swift" \
     "$stage/VirtualDisplay.o" -framework AppKit -framework CoreGraphics -framework IOKit -o "$bin/LanDeskMac"
 
 clang -target "$triple" -isysroot "$sdk" -O2 -Wall -Werror -dynamiclib -install_name @rpath/libmeshsocket.dylib \
     "$src/MeshSocket.c" -o "$bin/libmeshsocket.dylib"
+clang -target "$triple" -isysroot "$sdk" -O2 -Wall -Werror "$src/RelaySocket.c" -o "$bin/lanmac-relay-socket"
 
 echo "[2/3] Packaging resources"
 if [[ "$icon" == *.icns ]]; then
@@ -207,6 +208,7 @@ echo "[3/3] Signing and verifying"
 sign_as="${LANMAC_SIGN_IDENTITY:--}"
 chmod -R go+rX "$bundle" # Other accounts on this Mac may open it too.
 /usr/bin/codesign --force --sign "$sign_as" --identifier "$identifier.meshsocket" "$bin/libmeshsocket.dylib"
+/usr/bin/codesign --force --sign "$sign_as" --identifier "$identifier.relaysocket" "$bin/lanmac-relay-socket"
 /usr/bin/codesign --force --sign "$sign_as" --identifier "$identifier" "$bundle"
 if [ "$sign_as" = - ]; then
     echo "Ad-hoc signature: macOS asks for screen recording and accessibility again after every update."

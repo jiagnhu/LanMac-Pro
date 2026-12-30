@@ -8,10 +8,13 @@ var testGestures: [TrackpadGesture] = [] // instead of moving anything on this M
 private var shown: (display: CGDirectDisplayID, window: NSWindow, timer: Timer)?
 private let began = ProcessInfo.processInfo.systemUptime
 
-func fail(_ s: String, line: Int = #line) -> Never { print("FAIL \(s) (line \(line))"); fflush(stdout); tidy(); exit(1) }
+func fail(_ s: String, line: Int = #line) -> Never { print("FAIL \(s) (line \(line)) \(testDetails())"); fflush(stdout); tidy(); exit(1) }
 func check(_ ok: Bool, _ s: String, line: Int = #line) { if !ok { fail(s, line: line) } }
 func pass(_ s: String) { print(String(format: "PASS %@ (%.1f s)", s, ProcessInfo.processInfo.systemUptime - began)); fflush(stdout) }
+var testServer: Process? // an SSH server
+var testDetails: () -> String = { "" } // for a failure
 func tidy() {
+    if let testServer, testServer.isRunning { testServer.terminate() }
     testStore.removePersistentDomain(forName: "lanmac.test.\(getpid())")
     UserDefaults.standard.removePersistentDomain(forName: ProcessInfo.processInfo.processName)
     hostBoard.releaseGlobally(); viewerBoard.releaseGlobally()
@@ -26,6 +29,7 @@ func wait(_ what: String, _ limit: Double = 8, line: Int = #line, _ ok: () -> Bo
     return ProcessInfo.processInfo.systemUptime - start
 }
 
+let testMeshPort = DEFAULT_PORT + 3
 private func testFilter(_ display: SCDisplay) async throws -> SCContentFilter {
     guard display.displayID != CGMainDisplayID(), CGDisplayVendorNumber(display.displayID) != 0 else { fail("unexpected screen") }
     try await Task.sleep(nanoseconds: 200_000_000)
@@ -56,6 +60,7 @@ final class TileContainerView { let videoView = VideoViewStub() }
 final class PopoutBigScreenController { func showTransfer(_ state: FileExchange.Status, lane: UInt8) { transfers.append((lane, state)) }; func updateTelemetry() {} }
 final class UnifiedAppController {
     var hostServer = MacHostServer() // never started
+    var relays: RelayCenter? // only for the part about them
     weak var focusedPopoutTile: RemoteTileSession?
     var isMinimized = false
     var soundMode: UInt8 { testSound }
@@ -84,7 +89,8 @@ final class Proxy {
     var mode: Mode { get { lock.lock(); defer { lock.unlock() }; return state } set { lock.lock(); state = newValue; lock.unlock(); if newValue == .down { cut() } } }
     var heard: Data { lock.lock(); defer { lock.unlock() }; return bytes }
     var connections: Int { lock.lock(); defer { lock.unlock() }; return count }
-    init(port: UInt16) {
+    // socks: takes the place of the tunnel of the mesh, where the way leads to the same host
+    init(port: UInt16, socks: Bool = false) {
         self.port = port
         listener = openHostListener(port: port)
         check(listener >= 0, "proxy port")
@@ -94,6 +100,9 @@ final class Proxy {
                 guard viewer >= 0 else { return }
                 lock.lock(); count += 1; lock.unlock()
                 if mode == .down { close(viewer); continue }
+                if socks {
+                    guard recvExact(viewer, 3) != nil, sendAll(viewer, Data([5, 0])), recvExact(viewer, 10) != nil, sendAll(viewer, Data([5, 0, 0, 1, 0, 0, 0, 0, 0, 0])) else { close(viewer); continue }
+                }
                 for fd in [viewer] { var on: Int32 = 1; setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &on, 4); setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &on, 4) }
                 if mode == .refusing { // like a version before 5.0
                     var first: UInt8 = 0
@@ -125,9 +134,9 @@ private func run() throws {
     let pin = "k7m4p9x2", files = FileManager.default
     let controller = UnifiedAppController(), big = PopoutBigScreenController(), box = TileContainerView()
     let server = MacHostServer(), proxy = Proxy(port: DEFAULT_PORT + 2)
-    func viewer(_ name: String, port: UInt16? = nil) -> RemoteTileSession {
+    func viewer(_ name: String, port: UInt16? = nil, mesh: Bool = false) -> RemoteTileSession {
         DispatchQueue.main.sync {
-            let v = RemoteTileSession(key: name, host: "127.0.0.1", port: port ?? proxy.port, pin: "", name: name, routeInfo: "", wanMode: false, useSocks5: false, startZoomed: true, discovered: false, controller: controller)
+            let v = RemoteTileSession(key: name, host: mesh ? name : "127.0.0.1", port: port ?? proxy.port, pin: "", name: name, routeInfo: "", wanMode: mesh, useSocks5: mesh, startZoomed: true, discovered: false, controller: controller)
             v.containerView = box; v.popoutController = big; v.isPoppedOut = true; v.isZoomed = true
             viewers.append(v)
             return v
@@ -183,6 +192,77 @@ private func run() throws {
         sleep(1)
         check(one.statusText.contains(loopReason) && !one.connecting && main { controller.alerts == [loopReason] }, "says why and stays away: \(one.statusText)")
         pass("the app does not control itself")
+        return
+    }
+    if part == "relay" { // through a server of the user's own
+        let folder = testFolder.path, tool = Process()
+        tool.executableURL = URL(fileURLWithPath: "/usr/bin/ssh-keygen"); tool.arguments = ["-q", "-t", "ed25519", "-N", "", "-C", "", "-f", folder + "/host"]
+        try tool.run(); tool.waitUntilExit()
+        let hostKey = try String(contentsOfFile: folder + "/host.pub", encoding: .utf8).trimmingCharacters(in: .whitespacesAndNewlines)
+        let relay = RelayServer(name: "云", host: "127.0.0.1", port: DEFAULT_PORT + 4, user: NSUserName(), hostKey: hostKey, seed: RelayServer.newSeed())
+        check(relay.isValid, "the server")
+        try (relay.authorizedLine! + "\n").write(toFile: folder + "/keys", atomically: true, encoding: .utf8)
+        try "ListenAddress 127.0.0.1\nPort \(relay.port)\nHostKey \(folder)/host\nAuthorizedKeysFile \(folder)/keys\nPidFile \(folder)/pid\nPasswordAuthentication no\nKbdInteractiveAuthentication no\nUsePAM no\nStrictModes no\n".write(toFile: folder + "/conf", atomically: true, encoding: .utf8)
+        var sshd = Process()
+        func startServer() {
+            sshd = Process(); sshd.executableURL = URL(fileURLWithPath: "/usr/sbin/sshd"); sshd.arguments = ["-D", "-f", folder + "/conf", "-E", folder + "/sshd.log"]
+            try! sshd.run()
+            testServer = sshd
+        }
+        func stopServer() { // with the processes that it has started for connections
+            let ps = Process(), out = Pipe()
+            ps.executableURL = URL(fileURLWithPath: "/bin/ps"); ps.arguments = ["-axo", "pid=,ppid="]; ps.standardOutput = out
+            try! ps.run()
+            let all = String(decoding: out.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self).split(separator: "\n").map { $0.split(separator: " ").compactMap { pid_t($0) } }.filter { $0.count == 2 }
+            var mine = [sshd.processIdentifier]
+            for _ in 0..<4 { mine += all.filter { mine.contains($0[1]) && !mine.contains($0[0]) }.map { $0[0] } }
+            mine.forEach { kill($0, SIGTERM) }
+            sshd.waitUntilExit()
+        }
+        let helper = ProcessInfo.processInfo.environment["LANMAC_TEST_HELPER"]!
+        let there = RelayCenter(helper: helper, about: discoveryReply(name: "[Mac] mini", port: DEFAULT_PORT, id: "a1")) { server.welcomeFromRelay($0) }
+        let here = RelayCenter(helper: helper, about: discoveryReply(name: "[Mac] book", port: DEFAULT_PORT, id: "b2")) { Darwin.close($0) }
+        there.update(address: "10.126.126.2", direct: []); here.update(address: "10.126.126.1", direct: [])
+        there.use([relay], mesh: "test"); here.use([relay], mesh: "test")
+        controller.relays = here
+        testDetails = { "viewer \(here.state(of: relay.id) as Any) \(here.found), host \(there.state(of: relay.id) as Any) \(there.found), server \(sshd.isRunning), \(viewers.map { "\($0.statusText) \($0.connected) \($0.reconnecting) \($0.ownRelay ?? "-")" })" }
+        defer { there.stop(); here.stop(); if sshd.isRunning { stopServer() } }
+        let mesh = Proxy(port: testMeshPort, socks: true), far = viewer("10.126.126.2", port: DEFAULT_PORT, mesh: true)
+        Thread.detachNewThread { while true { sleep(1); main { far.takeFpsAndPing() } } } // as the app does
+        func over(_ name: String?) -> Bool { main { far.connected && far.ownRelay == name } }
+        main { far.connectWithPin(pin) }
+        wait("the mesh is there when the relay is not", 12) { over(nil) }
+        check(mesh.connections == 1, "through the tunnel")
+        picture(far)
+        startServer()
+        wait("both find each other there", 30) { here.way(to: far.host) != nil }
+        let moved = wait("it does not move to the relay", 40) { over("云") }
+        check(main { far.routeInfo } == "中继「云」" && far.isEncrypted && server.isEncrypted, "says so: \(far.routeInfo)")
+        picture(far)
+        check(far.streamW == 1920, "1920 wide")
+        wait("more than a public relay carries", 45) { main { (far.recentMetrics?.targetKbps ?? 0) > 2600 } }
+        pass(String(format: "moves from the mesh to an own relay after %.1f s, %d kbps", moved, far.recentMetrics?.targetKbps ?? 0))
+        stopServer()
+        wait("the loss is not noticed", 10) { !over("云") }
+        let fallback = wait("the mesh again", 15) { over(nil) }
+        picture(far)
+        startServer()
+        wait("and back once more", 45) { over("云") }
+        pass(String(format: "falls back to the mesh after %.1f s, and returns", fallback))
+        main { far.disconnectToStandby(); far.via = relay.id; far.connectWithPin(pin) }
+        wait("the relay that was chosen", 12) { over("云") }
+        picture(far) // Only a connection that has worked is repaired.
+        let before = mesh.connections
+        stopServer()
+        wait("gone", 10) { !far.connected }
+        sleep(4)
+        check(!far.connected && far.reconnecting && mesh.connections == before, "stays with the relay that was chosen, \(mesh.connections - before)")
+        startServer()
+        let again = wait("back on it", 45) { over("云") }
+        picture(far)
+        main { far.disconnectToStandby(); far.via = "elsewhere:22"; far.connectWithPin(pin) }
+        wait("says that it is not there", 12) { !far.connecting && far.statusText.contains("所选的中继") }
+        pass(String(format: "a chosen relay is the only way, back %.1f s after the server", again))
         return
     }
     let source = testFolder.appendingPathComponent("源 files", isDirectory: true), note = source.appendingPathComponent("note.txt")
@@ -497,5 +577,5 @@ Thread.detachNewThread {
     tidy()
     exit(0)
 }
-DispatchQueue.global().asyncAfter(deadline: .now() + 100) { fail("timeout") }
+DispatchQueue.global().asyncAfter(deadline: .now() + (ProcessInfo.processInfo.environment["LANMAC_TEST_PART"] == "relay" ? 160 : 100)) { fail("timeout") }
 app.run()

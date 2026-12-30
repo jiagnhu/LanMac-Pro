@@ -289,7 +289,7 @@ for size in [0, 12_000] {
 }
 
 // A public relay: 150 kbit/s, 100 ms there and back. Pictures of 18 kB take a second each.
-func relay(kbps: Double, bytes: Int, seconds: Int = 20) -> (flow: VideoFlowControl, sent: Int, worst: Double) {
+func relay(kbps: Double, bytes: Int, seconds: Int = 20, bunch: Double = 0) -> (flow: VideoFlowControl, sent: Int, worst: Double) {
     var f = VideoFlowControl(), due: [(Double, UInt32, Double)] = [], seq: UInt32 = 0, free = 0.0, worst = 0.0
     f.enableFeedback()
     for tick in 0..<(seconds * 60) {
@@ -298,7 +298,7 @@ func relay(kbps: Double, bytes: Int, seconds: Int = 20) -> (flow: VideoFlowContr
         if f.canEncode(encoding: 0, sending: 0, now: now) {
             f.queued(at: now, bytes: bytes); seq &+= 1
             free = max(free, now) + Double(bytes * 8) / kbps / 1000
-            due.append((free + 0.1, seq, now))
+            due.append(((bunch > 0 ? (free / bunch).rounded(.up) * bunch : free) + 0.1, seq, now))
         }
     }
     return (f, Int(seq), worst)
@@ -309,6 +309,54 @@ for kbps in [150.0, 300, 800] {
     check(Double(big.sent) > 20 / (each + 0.15) * 0.8, "the link is used at \(kbps) kbps, \(big.sent) pictures")
     check(abs((big.flow.throughput ?? 0) / kbps / 1000 - 1) < 0.35, "throughput at \(kbps) kbps, \(big.flow.throughput ?? 0)")
 }
+// Relays pass data on in bunches. That must not look like a wide link: 5.2.7 took 150 kbit/s for 450.
+for bytes in [3_500, 6_000, 18_000] {
+    let found = (relay(kbps: 150, bytes: bytes, bunch: 0.3).flow.throughput ?? 0) / 150_000
+    check(found > 0.5 && found < 1.35, "throughput of a link with bunches, \(found) of the real one with \(bytes) bytes")
+}
+// Steady motion, such as a video. The bitrate follows the same rules as in the host.
+func motion(kbps: Double, fps: Double) -> (kbps: Int, worst: Double) {
+    var f = VideoFlowControl(), control = VideoRateController(), rate: Int32 = 2_000_000, due: [(Double, UInt32)] = [], seq: UInt32 = 0
+    var free = 0.0, worst = 0.0, frame = 0.0, sent = 0, replaced = 0, delays = VideoMean(), rates: [Int] = []
+    f.enableFeedback()
+    for ms in 0..<30_000 {
+        let now = Double(ms) / 1000
+        while let first = due.first, first.0 <= now { f.acknowledge(first.1, at: first.0); delays.add(f.lastAckMs); due.removeFirst() }
+        if now >= frame {
+            frame += 1 / fps
+            if f.canEncode(encoding: 0, sending: 0, now: now) {
+                let bytes = Int(Double(rate) / 8 / fps)
+                f.queued(at: now, bytes: bytes); seq &+= 1; sent += 1
+                free = max(free, now) + Double(bytes * 8) / kbps / 1000
+                due.append((free + 0.04, seq))
+                if now > 5 { worst = max(worst, free - now) }
+            } else { replaced += 1 }
+        }
+        if ms % 500 == 499 {
+            let limits = bitrateLimits(f, floor: 300_000, top: 9_000_000, at: now)
+            rate = min(limits.ceiling, control.adapt(current: rate, ceiling: limits.ceiling, floor: limits.floor, latencyMs: max(0, max(delays.value ?? 0, f.oldestAgeMs(at: now)) - max(0, f.idleMs - 30)), blockedMs: 0, replaced: replaced, sent: sent))
+            sent = 0; replaced = 0; delays = VideoMean()
+            if now > 20 { rates.append(Int(rate / 1000)) }
+        }
+    }
+    return (rates.reduce(0, +) / rates.count, worst)
+}
+for fps in [25.0, 60] {
+    let wide = motion(kbps: 20_000, fps: fps), narrow = motion(kbps: 3_000, fps: fps)
+    check(wide.kbps > 8_500 && wide.worst < 0.1, "a video uses a wide link, \(wide) at \(fps) fps") // It once stayed at 1.2 Mbps.
+    check(narrow.kbps > 2_200 && narrow.kbps < 3_900 && narrow.worst < 0.25, "and no more than a narrow one carries, \(narrow) at \(fps) fps")
+}
+var large = VideoFlowControl()
+large.enableFeedback()
+large.queued(at: 0, bytes: 200_000)
+check(!large.lostFeedback(at: 20), "a large picture on its way is not a lost connection")
+check(large.lostFeedback(at: 43), "but a dead one still ends")
+check(automaticStart(fast: false, wan: true) == 3 && startBitrate(2_600_000, wan: true, throughput: nil) == 300_000
+    && startBitrate(2_600_000, wan: true, throughput: 150_000) == 127_500 && startBitrate(9_000_000, wan: false, throughput: nil) == 9_000_000, "begin small through the internet only")
+check([1, 5, 6].map { hostTierBitrate(tier: $0, isWan: true, own: true) } == [1, 5, 6].map { hostTierBitrate(tier: $0, isWan: false) } && automaticStart(fast: false, wan: true, own: true) == 1
+    && startBitrate(9_000_000, wan: true, throughput: nil, own: true) == 2_000_000, "an own relay carries what the local network does, and shows 1920 from the start")
+check(automaticStep(from: 1, down: true, fast: false, own: true) == nil && automaticStep(from: 1, down: false, fast: false, own: true) == nil && automaticStep(from: 3, down: true, fast: false, own: true) == nil, "and never less")
+check(!automaticMayClimb(to: 2, throughput: nil) && !automaticMayClimb(to: 2, throughput: 800_000) && automaticMayClimb(to: 1, throughput: 5_000_000), "larger pictures only through a wide link")
 check(relay(kbps: 150, bytes: 400).sent > 200, "small changes go through at once on a narrow link")
 for bytes in [4_000, 18_000] {
     let wide = relay(kbps: 20_000, bytes: bytes)
@@ -454,7 +502,7 @@ check(policy.wait(after: .final, at: 10) == nil, "but a wrong PIN is")
 
 // What this app was connected to before the update
 let note = NSPasteboard.Name("LanMac test \(UUID().uuidString)")
-let screens = [ResumedScreen(key: "10.126.126.3", name: "书房 Mac", knownName: "mac", pin: "k7m4p9x2", route: "公网中继", wan: true, relay: true, big: true, quality: 3),
+let screens = [ResumedScreen(key: "10.126.126.3", name: "书房 Mac", knownName: "mac", pin: "k7m4p9x2", route: "公网中继", wan: true, relay: true, big: true, quality: 3, via: "203.0.113.5:22"),
                ResumedScreen(key: "192.168.1.5:38901", name: "PC", knownName: "PC", pin: "", route: "局域网", wan: false, relay: false, big: false, quality: 0)]
 check(ResumedScreen.take(from: note).isEmpty, "nothing after an ordinary start")
 ResumedScreen.leave(screens, at: 100, on: note)

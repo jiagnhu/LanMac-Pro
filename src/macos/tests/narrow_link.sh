@@ -1,5 +1,7 @@
 #!/bin/bash
-# How long a change on the host's screen takes to arrive through links as narrow as a public relay:
-# 0.15, 0.3 and 0.8 Mbps with a round trip of 100 ms. Text on a virtual display, typed and scrolled,
-# seen by three viewers at once. Optional argument: another checkout's src/macos, to compare.
+# How long a change on the host's screen takes to arrive, what delay the viewer shows and whether it stays
+# connected: 0.15 and 0.4 Mbps in bunches as public relays pass data on, and 12 Mbps, with a round trip of
+# 100 ms. Text beside a photo on a virtual display, seen by three viewers at once.
+# With LANMAC_OWN_RELAY=1 as through a server of the user's own: 3, 5 and 20 Mbps and 40 ms.
+# Optional argument: another checkout's src/macos, to compare.
 LANMAC_PROBE=NarrowLink exec /bin/bash "$(dirname "$0")/slow_link.sh" "$@"

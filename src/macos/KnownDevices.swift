@@ -34,6 +34,7 @@ func meshName(_ name: String) -> String {
 // A computer that this one has been connected to. The PIN is kept elsewhere, if at all.
 struct KnownDevice: Codable, Equatable {
     var key: String, id: String?, name: String, windows: Bool, wan: Bool, relay: Bool
+    var via: String? = nil // the own relay that the user has chosen for it, see RelayServer.id
 
     // Before 5.2.4, Windows makes up a new ID at every start.
     func isSame(as host: LanHost) -> Bool {

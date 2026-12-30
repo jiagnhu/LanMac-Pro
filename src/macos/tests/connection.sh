@@ -17,6 +17,7 @@ sed -e '/^final class TechPillButton/,$d' \
     -e '/^        injector.wakeDisplayNudge()/d' \
     -e 's/proxyPort: 10880/proxyPort: testMeshPort/' \
     -e 's/injector.handleGesture(step)/testGestures.append(step)/' \
+    -e 's/injector.handleGameMouse(step)/testMouse.append(step)/' \
     -e 's/LinkMemory()/LinkMemory(store: testStore)/' \
     -e 's/sound?\.play(payload)/soundPackets += 1; &/' \
     -e 's/ClipboardFiles.moveToDownloads(urls)/ClipboardFiles.moveToDownloads(urls, folder: testFolder.appendingPathComponent("Downloads"))/' \
@@ -30,6 +31,7 @@ sed 's/excludesCurrentProcessAudio = false/excludesCurrentProcessAudio = true/' 
 if grep -Eq 'excludingWindows:|NSPasteboard\.general|CGRequest|wakeDisplayNudge\(\)$|= 3890|10880' "$dir/main.swift"; then echo "Refusing to run an unrestricted test" >&2; exit 1; fi
 grep -q 'try await testFilter(display)' "$dir/main.swift"
 grep -q 'testGestures.append(step)' "$dir/main.swift"
+grep -q 'testMouse.append(step)' "$dir/main.swift"
 if grep -q '\.general' "$dir/FileExchange.swift"; then echo "Refusing to use the real clipboard" >&2; exit 1; fi
 grep -q 'static let store = \[testFolder\]\[0\]' "$dir/FileExchange.swift"
 clang -O2 RelaySocket.c -o "$dir/lanmac-relay-socket"

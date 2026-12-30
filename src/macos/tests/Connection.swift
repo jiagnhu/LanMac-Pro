@@ -3,7 +3,7 @@
 let hostBoard = NSPasteboard(name: .init("lanmac.test.host.\(getpid())")), viewerBoard = NSPasteboard(name: .init("lanmac.test.viewer.\(getpid())"))
 let testFolder = URL(fileURLWithPath: ProcessInfo.processInfo.environment["LANMAC_TEST_DIR"]!)
 let testStore = UserDefaults(suiteName: "lanmac.test.\(getpid())")!
-var testSound: UInt8 = 0, soundPackets = 0
+var testSound: UInt8 = 0, soundPackets = 0, testFullColor = false, testMouse: [GameMouse] = []
 var testGestures: [TrackpadGesture] = [] // instead of moving anything on this Mac
 private var shown: (display: CGDirectDisplayID, window: NSWindow, timer: Timer)?
 private let began = ProcessInfo.processInfo.systemUptime
@@ -68,11 +68,12 @@ final class UnifiedAppController {
     weak var focusedPopoutTile: RemoteTileSession?
     var isMinimized = false
     var soundMode: UInt8 { testSound }
+    var fullColor: Bool { testFullColor }
     var plainQuestions: [Bool] = [], pinQuestions = 0, savedPins: [String] = [], alerts: [String] = [], texts: [String] = [], files: [(FileOffer.Purpose, [URL])] = []
     let lock = NSLock(); var active = Set<String>()
     func setOutboundActive(key: String, active on: Bool) { lock.lock(); if on { active.insert(key) } else { active.remove(key) }; lock.unlock() }
     func onTileStateChanged() { refreshTileUI() }
-    func refreshTileUI() { for v in viewers { v.updateAudio() } }
+    func refreshTileUI() { for v in viewers { v.updateAudio(); v.updateColors() } }
     func showMutualBlockedAlert(target: String, reason: String) { alerts.append(reason) }
     var remembered: [String] = []
     func rememberDevice(_ tile: RemoteTileSession) { remembered.append(tile.name) }
@@ -244,8 +245,8 @@ private func run() throws {
         check(main { far.routeInfo } == "中继「云」" && far.isEncrypted && server.isEncrypted, "says so: \(far.routeInfo)")
         picture(far)
         check(far.streamW == 1920, "1920 wide")
-        wait("more than a public relay carries", 45) { main { (far.recentMetrics?.targetKbps ?? 0) > 2600 } }
-        pass(String(format: "moves from the mesh to an own relay after %.1f s, %d kbps", moved, far.recentMetrics?.targetKbps ?? 0))
+        wait("every pixel of the screen, as only through an own relay", 10) { main { far.activeTier == 6 } }
+        pass(String(format: "moves from the mesh to an own relay after %.1f s and shows every pixel", moved))
         stopServer()
         wait("the loss is not noticed", 10) { !over("云") }
         let fallback = wait("the mesh again", 15) { over(nil) }
@@ -286,7 +287,27 @@ private func run() throws {
     wait("a pinch does not arrive") { testGestures.last?.phase == .ended }
     check(testGestures == pinch, "a pinch arrives whole and in order")
     pass("a trackpad gesture reaches the host")
+    check(main { one.hostControl?.gameMouse == true }, "the host offers the game mouse")
+    main { // as fast as a gaming mouse, with a shot in the middle
+        for _ in 0..<500 { one.sendGameMove(dx: 1.5, dy: -0.5) }
+        one.sendGameButton(0, down: true); one.sendGameButton(0, down: false)
+        for _ in 0..<300 { one.sendGameMove(dx: -1, dy: 2) }
+    }
+    func moved(_ steps: ArraySlice<GameMouse>) -> [Int] { steps.reduce([0, 0]) { if case .move(let x, let y) = $1 { return [$0[0] + Int(x), $0[1] + Int(y)] }; return $0 } }
+    wait("not all of the movement arrives") { main { moved(testMouse[...]) } == [450, 350] }
+    let shots = testMouse.indices.filter { if case .button = testMouse[$0] { return true }; return false }
+    check(shots.count == 2 && testMouse[shots[0]] == .button(0, down: true) && shots[1] == shots[0] + 1 && moved(testMouse[..<shots[0]]) == [750, -250], "the shot comes where it was aimed, \(testMouse)")
+    pass("the game mouse loses nothing, 801 movements and clicks in \(testMouse.count) packets")
 
+    if part == "1", MacHostH264Encoder.offersFullColor {
+        check(main { !one.renderer.showsFullColor }, "usual colours at first")
+        testFullColor = true
+        let on = wait("no full colours") { main { one.updateColors(); return one.renderer.showsFullColor } }
+        testFullColor = false
+        let off = wait("full colours stay") { main { one.updateColors(); return !one.renderer.showsFullColor } }
+        picture(one)
+        pass(String(format: "full colours after %.1f s, and back after %.1f s", on, off))
+    }
     if part == "sound" || part == "1" { // sound and files
     if ProcessInfo.processInfo.environment["LANMAC_TEST_TONE"] == "1" {
         testSound = 2

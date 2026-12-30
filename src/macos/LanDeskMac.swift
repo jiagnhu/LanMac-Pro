@@ -41,6 +41,7 @@ let PKT_REQ_KEYFRAME: UInt8 = 0x24
 let PKT_SET_CONFIG: UInt8   = 0x25
 let PKT_GESTURE: UInt8      = 0x26 // a TrackpadGesture, only to hosts that offer it
 let PKT_CONTROL_CHAIN: UInt8 = 0x27 // from the viewer, see ControlChain
+let PKT_GAME_MOUSE: UInt8   = 0x28 // a GameMouse, only to hosts that offer it
 let PKT_CLIP_TEXT: UInt8    = 0x30
 let PKT_BYE: UInt8          = 0x42 // The host ends the connection: 1 for good, 2 it will be back.
 let PKT_PING: UInt8         = 0x40
@@ -263,6 +264,7 @@ final class MacInputInjector {
     private var modFlags: CGEventFlags = []
     private var gestures = GesturePlayer()
     private var wheelRest = (x: Int32(0), y: Int32(0))
+    private var gameButtons: Set<UInt8> = [], gamePoint: CGPoint?, lastGameMove: TimeInterval = 0
 
     init(bounds: CGRect) { boundsStorage = bounds }
     func updateBounds(_ bounds: CGRect) {
@@ -277,19 +279,45 @@ final class MacInputInjector {
         )
     }
 
-    func handleMouseMove(_ normX: UInt16, _ normY: UInt16) {
-        let pt = mapPoint(normX, normY)
+    func handleMouseMove(_ normX: UInt16, _ normY: UInt16) { move(to: mapPoint(normX, normY)) }
+
+    private func move(to pt: CGPoint, by step: (x: Int64, y: Int64)? = nil) {
         let type: CGEventType = leftDown ? .leftMouseDragged : (rightDown ? .rightMouseDragged : (midDown ? .otherMouseDragged : .mouseMoved))
         let btn: CGMouseButton = rightDown ? .right : (midDown ? .center : .left)
         if let ev = CGEvent(mouseEventSource: nil, mouseType: type, mouseCursorPosition: pt, mouseButton: btn) {
             ev.flags = modFlags
             ev.setIntegerValueField(.eventSourceUserData, value: LANMAC_INJECTED_TAG)
+            if let step = step {
+                ev.setIntegerValueField(.mouseEventDeltaX, value: step.x)
+                ev.setIntegerValueField(.mouseEventDeltaY, value: step.y)
+            }
             ev.post(tap: .cghidEventTap)
         }
     }
 
-    func handleMouseBtn(_ button: UInt8, _ down: Bool, _ normX: UInt16, _ normY: UInt16) {
-        let pt = mapPoint(normX, normY)
+    // Games that hold the pointer read how far the mouse has moved. In their menus it moves the pointer.
+    func handleGameMouse(_ step: GameMouse) {
+        let bounds = displayBounds
+        // Several movements may arrive at once. The system does not know the pointer's new place that soon.
+        var here = ProcessInfo.processInfo.systemUptime - lastGameMove < 0.004 ? gamePoint : nil
+        here = here ?? CGEvent(source: nil)?.location ?? CGPoint(x: bounds.midX, y: bounds.midY)
+        func inside(_ x: CGFloat, _ y: CGFloat) -> CGPoint {
+            CGPoint(x: max(bounds.minX, min(bounds.maxX - 1, x)), y: max(bounds.minY, min(bounds.maxY - 1, y)))
+        }
+        switch step {
+        case .move(let dx, let dy):
+            let pt = inside(here!.x + CGFloat(dx), here!.y + CGFloat(dy))
+            move(to: pt, by: (Int64(dx), Int64(dy)))
+            gamePoint = pt; lastGameMove = ProcessInfo.processInfo.systemUptime
+        case .button(let button, let down):
+            if down { gameButtons.insert(button) } else { gameButtons.remove(button) }
+            press(button, down, at: inside(here!.x, here!.y))
+        }
+    }
+
+    func handleMouseBtn(_ button: UInt8, _ down: Bool, _ normX: UInt16, _ normY: UInt16) { press(button, down, at: mapPoint(normX, normY)) }
+
+    private func press(_ button: UInt8, _ down: Bool, at pt: CGPoint) {
         let type: CGEventType; let btn: CGMouseButton
         switch button {
         case 0:
@@ -307,6 +335,7 @@ final class MacInputInjector {
             ev.flags = modFlags
             ev.setIntegerValueField(.eventSourceUserData, value: LANMAC_INJECTED_TAG)
             if button == 0 { ev.setIntegerValueField(.mouseEventClickState, value: clickCount) }
+            if button > 2 { ev.setIntegerValueField(.mouseEventButtonNumber, value: Int64(button)) }
             ev.post(tap: .cghidEventTap)
         }
     }
@@ -427,6 +456,8 @@ final class MacInputInjector {
 
     func releaseAllInputs() {
         let curPt = CGEvent(source: nil)?.location ?? CGPoint(x: displayBounds.midX, y: displayBounds.midY)
+        for button in gameButtons where button > 2 { press(button, false, at: curPt) }
+        gameButtons = []
         if leftDown {
             leftDown = false
             if let ev = CGEvent(mouseEventSource: nil, mouseType: .leftMouseUp, mouseCursorPosition: curPt, mouseButton: .left) {
@@ -604,23 +635,27 @@ final class MacHostH264Encoder {
     private var session: VTCompressionSession?
     private let onAnnexB: (Data, Bool) -> Void
     private var forceKeyNext = true
-    private var bitrate: Int32, lastTime = CMTime.negativeInfinity
+    private var bitrate: Int32, quality: Double?, lastTime = CMTime.negativeInfinity
     // Display P3 or sRGB pixels. Viewers read this from the stream. Without it they
     // assume video colours, which look washed out.
     private let primaries: CFString
     private let transfer = kCVImageBufferTransferFunction_sRGB
     private let matrix = kCVImageBufferYCbCrMatrix_ITU_R_709_2
+    let isFullColor: Bool
 
-    init(width: Int32, height: Int32, fps: Int32, bitrate: Int32, lowLatency: Bool = false, wideColor: Bool = false, onAnnexB: @escaping (Data, Bool) -> Void = { _, _ in }) {
-        self.onAnnexB = onAnnexB; self.bitrate = bitrate
+    // quality: every picture is equally clear, however large it gets, see SteadyQuality. The bitrate then counts for nothing.
+    // fullColor: HEVC with colours as fine as the brightness, see offersFullColor. Everything else is H.264, which every viewer knows.
+    init(width: Int32, height: Int32, fps: Int32, bitrate: Int32, quality: Double? = nil, lowLatency: Bool = false, wideColor: Bool = false, fullColor: Bool = false, onAnnexB: @escaping (Data, Bool) -> Void = { _, _ in }) {
+        self.onAnnexB = onAnnexB; self.bitrate = bitrate; self.quality = quality; isFullColor = fullColor
         primaries = wideColor ? kCVImageBufferColorPrimaries_P3_D65 : kCVImageBufferColorPrimaries_ITU_R_709_2
         var sess: VTCompressionSession?
         var spec: [CFString: Any] = [kVTVideoEncoderSpecification_EnableHardwareAcceleratedVideoEncoder: true]
         // Avoids slow outliers, but drops frames when the bitrate is short.
         if lowLatency { spec[kVTVideoEncoderSpecification_EnableLowLatencyRateControl] = true }
+        if fullColor { spec[kVTVideoEncoderSpecification_RequireHardwareAcceleratedVideoEncoder] = true }
         func create() -> OSStatus {
             VTCompressionSessionCreate(
-                allocator: kCFAllocatorDefault, width: width, height: height, codecType: kCMVideoCodecType_H264,
+                allocator: kCFAllocatorDefault, width: width, height: height, codecType: fullColor ? kCMVideoCodecType_HEVC : kCMVideoCodecType_H264,
                 encoderSpecification: spec as CFDictionary, imageBufferAttributes: nil, compressedDataAllocator: nil,
                 outputCallback: nil, refcon: nil, compressionSessionOut: &sess
             )
@@ -638,12 +673,19 @@ final class MacHostH264Encoder {
         VTSessionSetProperty(s, key: kVTCompressionPropertyKey_TransferFunction, value: transfer)
         VTSessionSetProperty(s, key: kVTCompressionPropertyKey_YCbCrMatrix, value: matrix)
         VTSessionSetProperty(s, key: kVTCompressionPropertyKey_MaxFrameDelayCount, value: NSNumber(value: 1))
-        VTSessionSetProperty(s, key: kVTCompressionPropertyKey_ProfileLevel, value: kVTProfileLevel_H264_High_AutoLevel)
-        VTSessionSetProperty(s, key: kVTCompressionPropertyKey_AverageBitRate, value: NSNumber(value: bitrate))
-        let isWan = bitrate <= 4_500_000
-        let span = bitrate < 1_000_000 ? 0.4 : 1.0 // see updateBitrate
-        let rateLimits: [NSNumber] = [NSNumber(value: Double(bitrate) / 8.0 * (isWan ? 1.35 : 1.5) * span), NSNumber(value: span)]
-        VTSessionSetProperty(s, key: kVTCompressionPropertyKey_DataRateLimits, value: rateLimits as CFArray)
+        // There is no constant for this one, but encoders list it.
+        let profile = fullColor ? "HEVC_Main444_AutoLevel" as CFString : kVTProfileLevel_H264_High_AutoLevel
+        guard VTSessionSetProperty(s, key: kVTCompressionPropertyKey_ProfileLevel, value: profile) == noErr || !fullColor else { VTCompressionSessionInvalidate(s); return }
+        if let quality = quality {
+            // Either limit on the bitrate would override it.
+            VTSessionSetProperty(s, key: kVTCompressionPropertyKey_Quality, value: NSNumber(value: quality))
+        } else {
+            VTSessionSetProperty(s, key: kVTCompressionPropertyKey_AverageBitRate, value: NSNumber(value: bitrate))
+            let isWan = bitrate <= 4_500_000
+            let span = bitrate < 1_000_000 ? 0.4 : 1.0 // see updateBitrate
+            let rateLimits: [NSNumber] = [NSNumber(value: Double(bitrate) / 8.0 * (isWan ? 1.35 : 1.5) * span), NSNumber(value: span)]
+            VTSessionSetProperty(s, key: kVTCompressionPropertyKey_DataRateLimits, value: rateLimits as CFArray)
+        }
         VTSessionSetProperty(s, key: kVTCompressionPropertyKey_ExpectedFrameRate, value: NSNumber(value: fps))
         // Nothing gets lost on the way, and viewers ask for a whole picture when they need one. One that is
         // as fine as a picture that stands still, see StillPicture, would hold up everything else.
@@ -654,10 +696,38 @@ final class MacHostH264Encoder {
         self.session = s
     }
 
+    // Whether this Mac encodes and decodes colours in full resolution. Graphics programs need them: with H.264 a
+    // coloured line one pixel wide keeps a quarter of its colour. Chips differ, and an encoder may accept the
+    // setting without following it, so try it, once. Not on the main thread: it takes about 0.1 s.
+    static let offersFullColor: Bool = {
+        let encoder = MacHostH264Encoder(width: 640, height: 480, fps: 60, bitrate: 0, quality: 0.6, fullColor: true)
+        defer { encoder.stop() }
+        var picture: CVPixelBuffer?, sample: CMSampleBuffer?, decoder: VTDecompressionSession?, format: OSType = 0
+        guard let session = encoder.session,
+              CVPixelBufferCreate(nil, 640, 480, kCVPixelFormatType_32BGRA, [kCVPixelBufferIOSurfacePropertiesKey: [:] as CFDictionary] as CFDictionary, &picture) == kCVReturnSuccess,
+              let image = picture else { return false }
+        let done = DispatchSemaphore(value: 0)
+        guard VTCompressionSessionEncodeFrame(session, imageBuffer: image, presentationTimeStamp: .zero, duration: .invalid, frameProperties: nil, infoFlagsOut: nil, outputHandler: { _, _, made in
+            sample = made; done.signal()
+        }) == noErr, done.wait(timeout: .now() + 3) == .success, let sample = sample, let kind = CMSampleBufferGetFormatDescription(sample),
+              VTDecompressionSessionCreate(allocator: nil, formatDescription: kind, decoderSpecification: [kVTVideoDecoderSpecification_RequireHardwareAcceleratedVideoDecoder: true] as CFDictionary,
+                                           imageBufferAttributes: nil, outputCallback: nil, decompressionSessionOut: &decoder) == noErr, let decoder = decoder else { return false }
+        defer { VTDecompressionSessionInvalidate(decoder) }
+        VTDecompressionSessionDecodeFrame(decoder, sampleBuffer: sample, flags: [], infoFlagsOut: nil) { _, _, image, _, _ in
+            if let image = image { format = CVPixelBufferGetPixelFormatType(image) }
+        }
+        return [kCVPixelFormatType_444YpCbCr8BiPlanarVideoRange, kCVPixelFormatType_444YpCbCr8BiPlanarFullRange].contains(format)
+    }()
+
     func requestKeyframe() { forceKeyNext = true }
     var isKeyframeDue: Bool { forceKeyNext }
+    func updateQuality(_ value: Double) {
+        guard let s = session, quality != nil, value != quality else { return }
+        quality = value
+        VTSessionSetProperty(s, key: kVTCompressionPropertyKey_Quality, value: NSNumber(value: value))
+    }
     func updateBitrate(_ bps: Int32) {
-        guard let s = session, bps != bitrate else { return }
+        guard let s = session, quality == nil, bps != bitrate else { return }
         bitrate = bps
         VTSessionSetProperty(s, key: kVTCompressionPropertyKey_AverageBitRate, value: NSNumber(value: bps))
         // On a narrow link a picture of a second's worth of data takes that second. Rather a coarse one soon.
@@ -717,9 +787,12 @@ final class MacHostH264Encoder {
         let sc: [UInt8] = [0, 0, 0, 1]
         var annexB = Data()
         if isKey, let fmt = CMSampleBufferGetFormatDescription(sb) {
-            for idx in 0..<2 {
+            for idx in 0..<(isFullColor ? 3 : 2) {
                 var ptr: UnsafePointer<UInt8>?; var size = 0
-                if CMVideoFormatDescriptionGetH264ParameterSetAtIndex(fmt, parameterSetIndex: idx, parameterSetPointerOut: &ptr, parameterSetSizeOut: &size, parameterSetCountOut: nil, nalUnitHeaderLengthOut: nil) == noErr, let p = ptr, size > 0 {
+                let found = isFullColor
+                    ? CMVideoFormatDescriptionGetHEVCParameterSetAtIndex(fmt, parameterSetIndex: idx, parameterSetPointerOut: &ptr, parameterSetSizeOut: &size, parameterSetCountOut: nil, nalUnitHeaderLengthOut: nil)
+                    : CMVideoFormatDescriptionGetH264ParameterSetAtIndex(fmt, parameterSetIndex: idx, parameterSetPointerOut: &ptr, parameterSetSizeOut: &size, parameterSetCountOut: nil, nalUnitHeaderLengthOut: nil)
+                if found == noErr, let p = ptr, size > 0 {
                     annexB.append(contentsOf: sc); annexB.append(p, count: size)
                 }
             }
@@ -1046,7 +1119,11 @@ private final class MacHostSession: NSObject, SCStreamOutput, SCStreamDelegate {
     private var clipTimer: DispatchSourceTimer?
     private var sleepActivity: NSObjectProtocol?
     private var lastWakeCheck: TimeInterval = 0
+    private var steady: SteadyQuality? // nil where the bitrate decides, then still
     private var still = StillPicture(), stillCheck = false
+    private var sentBytes = 0 // since the last statistics
+    // Colours in full resolution: whether the viewer wants them, this Mac can, and they are sent now.
+    private var wantsFullColor = false, canFullColor = false, sendsFullColor = false
     private var shown: RawFrame? // what the encoder has seen last
     private var smallBox = (w: 0, h: 0) // see computeHostStreamSize
     private let channel: PacketChannel
@@ -1065,6 +1142,10 @@ private final class MacHostSession: NSObject, SCStreamOutput, SCStreamDelegate {
         return try body()
     }
 
+    private static func steadyQuality(tier: UInt8, width: Int, isWan: Bool, fast: Bool, own: Bool, fullColor: Bool = false) -> SteadyQuality? {
+        (isWan && !own) || (fast && tier != 4 && !fullColor) ? nil : SteadyQuality(width: width, small: tier == 4, fullColor: fullColor, direct: !isWan)
+    }
+
     init(fd: Int32, screens: HostDisplays, streamW: Int, streamH: Int, fps: Int, isWan: Bool, initialTier: UInt8, bounds: CGRect, fast: Bool = false, own: Bool = false, channel: PacketChannel? = nil) {
         self.channel = channel ?? PacketChannel(fd: fd)
         self.fd = fd; self.isFastLink = fast; self.isOwnRelay = own; self.screens = screens; self.streamW = streamW; self.streamH = streamH
@@ -1073,6 +1154,7 @@ private final class MacHostSession: NSObject, SCStreamOutput, SCStreamDelegate {
         self.captureBounds = bounds
         self.qualityMode = (initialTier == 4) ? 4 : 0
         let bps = hostTierBitrate(tier: initialTier, isWan: isWan, fast: fast, own: own)
+        self.steady = Self.steadyQuality(tier: initialTier, width: streamW, isWan: isWan, fast: fast, own: own)
         self.maxBitrate = bps; self.curBitrate = startBitrate(bps, wan: isWan, throughput: nil, own: own)
         self.injector = MacInputInjector(bounds: bounds)
         super.init()
@@ -1090,6 +1172,13 @@ private final class MacHostSession: NSObject, SCStreamOutput, SCStreamDelegate {
         injector.wakeDisplayNudge()
         reconfigureStream(SwitchRequest())
         sendPrivacyState()
+        // A public relay carries too little for them. The viewer learns of it with the next status.
+        if !isWanMode || isOwnRelay {
+            DispatchQueue.global(qos: .utility).async { [weak self] in
+                guard MacHostH264Encoder.offersFullColor else { return }
+                self?.locked { self?.canFullColor = true }
+            }
+        }
     }
 
     private func sendPrivacyState() {
@@ -1260,7 +1349,7 @@ private final class MacHostSession: NSObject, SCStreamOutput, SCStreamDelegate {
     }
 
     private func configure(_ request: SwitchRequest) async throws {
-        let (old, oldIdx, oldTier, small) = locked { (screens, curDisplayIdx, activeTier, smallBox) }
+        let (old, oldIdx, oldTier, small, wantsFull, sentFull) = locked { (screens, curDisplayIdx, activeTier, smallBox, wantsFullColor && canFullColor, sendsFullColor) }
         let oldID = old.list[oldIdx].displayID
         let sources = request.refresh
             ? try await HostDisplays.resolve(mode: old.mode, keeping: old.owner) : old
@@ -1268,14 +1357,14 @@ private final class MacHostSession: NSObject, SCStreamOutput, SCStreamDelegate {
                                    oldVirtual: old.owner?.displayID, virtual: sources.owner?.displayID,
                                    requested: request.index)
         let display = sources.list[idx]
-        let tier = max(1, min(6, request.tier ?? oldTier))
+        let tier = max(1, min(6, request.tier ?? oldTier)), full = wantsFull && tier != 4
         let bounds = CGDisplayBounds(display.displayID)
         guard !bounds.isEmpty, !bounds.isInfinite else { throw HostDisplayError.unavailable }
         let (w, h) = computeHostStreamSize(bounds: bounds, nativeWidth: nativePixelWidth(display.displayID), tier: tier, small: small)
         let bps = hostTierBitrate(tier: tier, isWan: isWanMode, fast: isFastLink, own: isOwnRelay, width: w)
         // On a small display several levels have the same size. The thumbnail has fewer pictures a second.
         if !request.recovery && display.displayID == oldID &&
-            (tier == 4) == (oldTier == 4) && locked({ running && scStream != nil && streamW == w && streamH == h }) {
+            (tier == 4) == (oldTier == 4) && full == sentFull && locked({ running && scStream != nil && streamW == w && streamH == h }) {
             locked {
                 screens = sources; curDisplayIdx = idx
                 if tier != oldTier {
@@ -1296,7 +1385,7 @@ private final class MacHostSession: NSObject, SCStreamOutput, SCStreamDelegate {
             let refresh = CGDisplayCopyDisplayMode(display.displayID)?.refreshRate ?? 0
             cfg.minimumFrameInterval = CMTime(seconds: eagerCaptureInterval(refresh: refresh, rate: rate), preferredTimescale: 1_000_000)
         }
-        cfg.pixelFormat = kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange
+        cfg.pixelFormat = full ? kCVPixelFormatType_32BGRA : kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange
         // The default is the colour space of the display, which H.264 cannot describe.
         // Windows expects sRGB. It never uses a cable.
         cfg.colorSpaceName = isFastLink ? CGColorSpace.displayP3 : CGColorSpace.sRGB
@@ -1304,10 +1393,10 @@ private final class MacHostSession: NSObject, SCStreamOutput, SCStreamDelegate {
         cfg.showsCursor = true; cfg.queueDepth = 5
         // The content filter and input mapping belong to the bounds that capture
         // started with. Without any picture to resend, only a restart is sure to
-        // deliver a first frame.
-        if !request.recovery && display.displayID == oldID,
+        // deliver a first frame. Nor would the last picture have the colours that are wanted now.
+        if !request.recovery && display.displayID == oldID, full == sentFull,
            let live = locked({ captureBounds == bounds && (latest ?? cached) != nil ? scStream : nil }),
-           try await resize(live, to: cfg, tier: tier, rate: rate, bitrate: bps, sources: sources, index: idx) {
+           try await resize(live, to: cfg, tier: tier, rate: rate, bitrate: bps, full: full, sources: sources, index: idx) {
             NSLog("LanMac: resized stream to %dx%d at up to %d fps", w, h, rate)
             return
         }
@@ -1332,9 +1421,13 @@ private final class MacHostSession: NSObject, SCStreamOutput, SCStreamDelegate {
             let startRate = locked {
                 (oldTier == 4 || tier == 4) ? startBitrate(bps, wan: isWanMode, throughput: flow.throughput, own: isOwnRelay) : min(bps, curBitrate)
             }
-            let next = MacHostH264Encoder(width: Int32(w), height: Int32(h), fps: Int32(rate), bitrate: startRate,
-                                          lowLatency: isFastLink && tier != 4, wideColor: isFastLink)
-            guard next.isReady else { throw HostDisplayError.encoder }
+            let clear = Self.steadyQuality(tier: tier, width: w, isWan: isWanMode, fast: isFastLink, own: isOwnRelay, fullColor: full)
+            let next = MacHostH264Encoder(width: Int32(w), height: Int32(h), fps: Int32(rate), bitrate: startRate, quality: clear?.value,
+                                          lowLatency: isFastLink && tier != 4 && !full, wideColor: isFastLink, fullColor: full)
+            guard next.isReady else {
+                if full { locked { canFullColor = false } } // The next attempt goes without.
+                throw HostDisplayError.encoder
+            }
             encoder = next
             injector.updateBounds(bounds)
             try locked {
@@ -1348,7 +1441,7 @@ private final class MacHostSession: NSObject, SCStreamOutput, SCStreamDelegate {
                 intervalSent = 0; intervalReplaced = 0; longestWriteMs = 0
                 ackInterval = VideoMean()
                 encoding = 0; latest = nil; cached = nil; consecutiveFailures = 0
-                still = StillPicture(); shown = nil
+                still = StillPicture(); shown = nil; steady = clear; sendsFullColor = full
                 lastSwitchTime = ProcessInfo.processInfo.systemUptime
                 lastSampleTime = 0
                 watchdog.arm(lastSwitchTime)
@@ -1371,11 +1464,12 @@ private final class MacHostSession: NSObject, SCStreamOutput, SCStreamDelegate {
     // Change quality on the same display without a gap. The old encoder keeps
     // sending until the new one is ready. Returns false if a restart is needed.
     private func resize(_ live: SCStream, to cfg: SCStreamConfiguration, tier: UInt8, rate: Int,
-                        bitrate: Int32, sources: HostDisplays, index: Int) async throws -> Bool {
+                        bitrate: Int32, full: Bool, sources: HostDisplays, index: Int) async throws -> Bool {
         let (oldTier, current, through) = locked { (activeTier, curBitrate, flow.throughput) }
         let startRate = (oldTier == 4 || tier == 4) ? startBitrate(bitrate, wan: isWanMode, throughput: through, own: isOwnRelay) : min(bitrate, current)
-        let next = MacHostH264Encoder(width: Int32(cfg.width), height: Int32(cfg.height), fps: Int32(rate), bitrate: startRate,
-                                      lowLatency: isFastLink && tier != 4, wideColor: isFastLink)
+        let clear = Self.steadyQuality(tier: tier, width: cfg.width, isWan: isWanMode, fast: isFastLink, own: isOwnRelay, fullColor: full)
+        let next = MacHostH264Encoder(width: Int32(cfg.width), height: Int32(cfg.height), fps: Int32(rate), bitrate: startRate, quality: clear?.value,
+                                      lowLatency: isFastLink && tier != 4 && !full, wideColor: isFastLink, fullColor: full)
         guard next.isReady else { throw HostDisplayError.encoder }
         do { try await live.updateConfiguration(cfg) }
         catch {
@@ -1396,7 +1490,7 @@ private final class MacHostSession: NSObject, SCStreamOutput, SCStreamDelegate {
                 rateController = VideoRateController()
                 autoCongestSecs = 0; autoClearSecs = 0
                 lastSwitchTime = ProcessInfo.processInfo.systemUptime
-                still = StillPicture(); shown = nil; still.arrived(at: lastSwitchTime)
+                still = StillPicture(); shown = nil; still.arrived(at: lastSwitchTime); steady = clear
             }
             sendStreamInfo()
             // A static desktop may not produce another sample at the new size.
@@ -1449,9 +1543,9 @@ private final class MacHostSession: NSObject, SCStreamOutput, SCStreamDelegate {
     // Called under frameLock whenever something has been encoded or has arrived at the viewer.
     private func continueStillPicture() {
         // Over a cable it is sharp at once, and that encoder leaves out frames instead.
-        guard running, !videoPaused, !isSwitching, !(isFastLink && activeTier != 4), latest == nil, cached != nil, encoding == 0 else { return }
+        guard running, !videoPaused, !isSwitching, !(isFastLink && activeTier != 4 && steady == nil), latest == nil, cached != nil, encoding == 0 else { return }
         let now = ProcessInfo.processInfo.systemUptime
-        guard let delay = still.delay(at: now) else { return }
+        guard let delay = steady.map({ $0.delay(at: now) }) ?? still.delay(at: now) else { return }
         if delay == 0 {
             // One at a time, so that a change never waits behind several.
             if pendingVideoFrames == 0 && flow.outstanding == 0 { resendStaticImage(at: now, isRepeat: true) }
@@ -1470,12 +1564,12 @@ private final class MacHostSession: NSObject, SCStreamOutput, SCStreamDelegate {
     // event-posting grant of the actual host process, not the controller.
     @discardableResult
     private func reportControlStatus(showProbe: Bool = false) -> Bool {
-        let (id, virtual, clicks) = locked { () -> (CGDirectDisplayID, Bool, UInt16) in
+        let (id, virtual, clicks, full) = locked { () -> (CGDirectDisplayID, Bool, UInt16, Bool) in
             let current = screens.list[curDisplayIdx].displayID
-            return (current, current == screens.owner?.displayID, receivedClicks)
+            return (current, current == screens.owner?.displayID, receivedClicks, canFullColor)
         }
         let status = HostControlStatus(canPost: CGPreflightPostEventAccess(), accessibility: AXIsProcessTrusted(),
-                                       virtual: virtual, main: id == CGMainDisplayID(), clicks: clicks, sharp: true, gestures: true)
+                                       virtual: virtual, main: id == CGMainDisplayID(), clicks: clicks, sharp: true, gestures: true, gameMouse: true, fullColor: full)
         if previousControlStatus != status || showProbe {
             previousControlStatus = status
             sendPacketAsync(PKT_CONTROL_STATUS, status.payload)
@@ -1542,7 +1636,7 @@ private final class MacHostSession: NSObject, SCStreamOutput, SCStreamDelegate {
         if displayed > 0 && displayed <= ticks {
             captureTimes.add(CMTimeGetSeconds(CMClockMakeHostTimeFromSystemUnits(ticks - displayed)) * 1000)
         }
-        lastSampleTime = now; still.arrived(at: now)
+        lastSampleTime = now; still.arrived(at: now); steady?.arrived(at: now)
         var area = changedArea(info?[.dirtyRects], of: image)
         if let waiting = latest, !waiting.isRepeat { droppedInSec += 1; intervalReplaced += 1; area = min(1, area + waiting.area) }
         cached = nil
@@ -1568,6 +1662,16 @@ private final class MacHostSession: NSObject, SCStreamOutput, SCStreamDelegate {
         encoding += 1
         let whole = encoder.isKeyframeDue, isRepeat = frame.isRepeat && !whole
         if !isRepeat { waitTimes.add((now - frame.arrived) * 1000) }
+        if let clear = steady {
+            steady?.sent(again: isRepeat)
+            frameLock.unlock()
+            encoder.updateQuality(isRepeat ? clear.clear : clear.value)
+            let full = encoder.isFullColor
+            encoder.encode(frame.image, pts: frame.pts) { [weak self, weak stream] bytes, key in
+                self?.encoded(bytes, key: key, from: stream, started: now, kind: isRepeat ? .finer : .change, full: full)
+            }
+            return
+        }
         let rate = isRepeat ? StillPicture.bitrate(throughput: flow.throughput, current: curBitrate, direct: !isWanMode) : curBitrate
         let old = shown, pixels = streamW * streamH
         // Some apps draw their whole window again for every letter, so look what is really different.
@@ -1625,7 +1729,7 @@ private final class MacHostSession: NSObject, SCStreamOutput, SCStreamDelegate {
         }
     }
 
-    private func encoded(_ bytes: Data?, key: Bool, from stream: SCStream?, started: TimeInterval, kind: FrameKind, part: Double = 0) {
+    private func encoded(_ bytes: Data?, key: Bool, from stream: SCStream?, started: TimeInterval, kind: FrameKind, part: Double = 0, full: Bool = false) {
         let now = ProcessInfo.processInfo.systemUptime
         frameLock.lock()
         encoding = max(0, encoding - 1)
@@ -1637,7 +1741,10 @@ private final class MacHostSession: NSObject, SCStreamOutput, SCStreamDelegate {
             consecutiveFailures += 1
             requestKeyframe()
             if consecutiveFailures == 1 && encoding == 0 { resendStaticImage(at: now) }
-            if consecutiveFailures >= 2 { watchdog.failed() }
+            if consecutiveFailures >= 2 {
+                if sendsFullColor { canFullColor = false }
+                watchdog.failed()
+            }
             wakeSenderIfNeeded()
             frameLock.unlock()
             return
@@ -1667,16 +1774,17 @@ private final class MacHostSession: NSObject, SCStreamOutput, SCStreamDelegate {
         sentInSec += 1
         flow.queued(at: now, bytes: data.count, repeated: kind != .change, tiny: kind == .back)
         if kind == .change {
-            still.sent(data.count, pixels: streamW * streamH, part: part, slow: isWanMode && flow.throughput ?? 0 < 1_000_000)
+            if steady == nil { still.sent(data.count, pixels: streamW * streamH, part: part, slow: isWanMode && flow.throughput ?? 0 < 1_000_000) }
             intervalSent += 1
         } else if kind == .finer { still.repeated(data.count) }
+        sentBytes += data.count
         if kind == .change { watchdog.frame(now) }
         frameLock.unlock()
 
         sendQueue.async { [weak self] in
             guard let self = self, self.alive else { return }
             var payload = Data(capacity: data.count + 1)
-            payload.append(key ? 1 : 0)
+            payload.append((key ? 1 : 0) | (full ? 2 : 0)) // 2: HEVC, only if the viewer has asked for full colours
             payload.append(data)
             let ok = self.channel.send(PKT_H264_AU, payload)
             let elapsed = (ProcessInfo.processInfo.systemUptime - now) * 1000
@@ -1695,6 +1803,13 @@ private final class MacHostSession: NSObject, SCStreamOutput, SCStreamDelegate {
         frameLock.lock()
         defer { frameLock.unlock() }
         guard running, !videoPaused, !isSwitching else { return }
+        if steady != nil {
+            steady!.adapt(sent: intervalSent, replaced: intervalReplaced)
+            intervalSent = 0; intervalReplaced = 0; longestWriteMs = 0
+            wakeSenderIfNeeded()
+            continueStillPicture()
+            return
+        }
         let oldest = flow.oldestAgeMs(at: now, telling: true)
         let latency = max(ackInterval.value ?? 0, oldest)
         let minimum: Int32
@@ -1768,21 +1883,26 @@ private final class MacHostSession: NSObject, SCStreamOutput, SCStreamDelegate {
         let metrics = reportMetrics && !videoPaused
             ? HostVideoMetrics(captureMs: captureTimes.value, waitMs: waitTimes.value,
                                encodeMs: encodeTimes.value, writeMs: writeTimes.value, ackMs: ackTimes.value,
-                               targetKbps: Int(curBitrate / 1000), inFlight: flow.outstanding,
+                               // Without a target it is what has been sent.
+                               targetKbps: steady == nil ? Int(curBitrate / 1000) : sentBytes * 8 / 1000, inFlight: flow.outstanding,
                                replaced: dropped)
             : nil
-        droppedInSec = 0; sentInSec = 0; highLatencyInSec = false
+        droppedInSec = 0; sentInSec = 0; highLatencyInSec = false; sentBytes = 0
         captureTimes = VideoMean(); waitTimes = VideoMean(); encodeTimes = VideoMean()
         writeTimes = VideoMean(); ackTimes = VideoMean()
         if qualityMode == 0 && !isSwitching && !videoPaused {
-            if isCongested(dropped: dropped, sent: sent, delayed: delayed, own: isOwnRelay) {
+            if isOwnRelay {
+                let step = ownRelayStep(from: activeTier, throughput: flow.throughput, isLimit: flow.isThroughputLimit)
+                autoCongestSecs = step == nil ? 0 : autoCongestSecs + 1
+                if autoCongestSecs >= 5, now - lastSwitchTime >= 8 { autoCongestSecs = 0; nextTier = step }
+            } else if isCongested(dropped: dropped, sent: sent, delayed: delayed, steady: steady != nil) {
                 autoCongestSecs += 1; autoClearSecs = 0
-                if autoCongestSecs >= 5, (now - lastSwitchTime) >= 8.0, let t = automaticStep(from: activeTier, down: true, fast: isFastLink, own: isOwnRelay) { autoCongestSecs = 0; autoClimbSecs = min(160, autoClimbSecs * 2); nextTier = t }
+                if autoCongestSecs >= 5, (now - lastSwitchTime) >= 8.0, let t = automaticStep(from: activeTier, down: true, fast: isFastLink) { autoCongestSecs = 0; autoClimbSecs = min(160, autoClimbSecs * 2); nextTier = t }
             } else if dropped == 0 && flow.outstanding <= 2 && sent >= 2 {
                 autoClearSecs += 1; autoCongestSecs = 0
                 // A link that has shown to be wide need not wait, except after a level proved too heavy.
                 let wait = isWanMode && autoClimbSecs == 10 ? 2 : autoClimbSecs
-                if autoClearSecs >= wait, (now - lastSwitchTime) >= Double(min(10, wait)), let t = automaticStep(from: activeTier, down: false, fast: isFastLink, own: isOwnRelay),
+                if autoClearSecs >= wait, (now - lastSwitchTime) >= Double(min(10, wait)), let t = automaticStep(from: activeTier, down: false, fast: isFastLink),
                    !isWanMode || automaticMayClimb(to: t, throughput: flow.throughput) { autoClearSecs = 0; nextTier = t }
             } else if dropped == 0 { autoCongestSecs = max(0, autoCongestSecs - 1) }
         }
@@ -1830,6 +1950,8 @@ private final class MacHostSession: NSObject, SCStreamOutput, SCStreamDelegate {
                 if p.count >= 4 { expectChange(); noteInput(); injector.handleWheel(Int16(bitPattern: (UInt16(p[0]) << 8) | UInt16(p[1])), Int16(bitPattern: (UInt16(p[2]) << 8) | UInt16(p[3]))) }
             case PKT_GESTURE:
                 if let step = TrackpadGesture(payload: p) { expectChange(); noteInput(); injector.handleGesture(step) }
+            case PKT_GAME_MOUSE:
+                if let step = GameMouse(payload: p) { noteInput(); injector.handleGameMouse(step) }
             case PKT_KEY_EVENT:
                 if p.count >= 6 {
                     let key = (UInt16(p[0]) << 8) | UInt16(p[1])
@@ -1856,7 +1978,7 @@ private final class MacHostSession: NSObject, SCStreamOutput, SCStreamDelegate {
                             autoClimbSecs = 10
                             return (activeTier, changed)
                         }
-                        let dt: UInt8 = (1...6).contains(val) ? val : isWanMode && (isOwnRelay ? [1, 5] : [1, 2, 3]).contains(ct) ? ct : automaticStart(fast: isFastLink, wan: isWanMode, own: isOwnRelay)
+                        let dt: UInt8 = (1...6).contains(val) ? val : isWanMode && (isOwnRelay ? [1, 6] : [1, 2, 3]).contains(ct) ? ct : automaticStart(fast: isFastLink, wan: isWanMode, own: isOwnRelay)
                         // During a switch the active level is about to change.
                         if dt != ct || switching { reconfigureStream(SwitchRequest(tier: dt)) }
                         else { sendStreamInfo(); requestKeyframe() }
@@ -1874,6 +1996,9 @@ private final class MacHostSession: NSObject, SCStreamOutput, SCStreamDelegate {
                     case 0x07: injector.triggerRemoteSystemAction(val)
                     case 0x0A: setAudio(val)
                     case 0x0B: setPrivacyShield(val != 0)
+                    case 0x0C:
+                        locked { wantsFullColor = val != 0 }
+                        reconfigureStream(SwitchRequest())
                     case 0x09 where val == 1:
                         // Opt in to timing data and ACK gating before the first video burst.
                         locked { reportMetrics = true; flow.enableFeedback() }
@@ -2354,7 +2479,8 @@ final class H264HardwareRenderer {
     private let decodeLock = NSRecursiveLock()
     private var decoder: VTDecompressionSession?
     private var format: CMVideoFormatDescription?
-    private var sps = Data(), pps = Data()
+    private var vps = Data(), sps = Data(), pps = Data(), isHEVC = false
+    private(set) var showsFullColor = false
     private var nextKeyRequest = 0.0
 
     // The UI keeps at most one decoded image and one scheduled presentation.
@@ -2382,7 +2508,7 @@ final class H264HardwareRenderer {
     func resetFormat() {
         decodeLock.lock()
         invalidate()
-        sps = Data(); pps = Data(); nextKeyRequest = 0
+        vps = Data(); sps = Data(); pps = Data(); nextKeyRequest = 0; showsFullColor = false
         flush()
         decodeLock.unlock()
     }
@@ -2403,10 +2529,12 @@ final class H264HardwareRenderer {
         decodeAndDisplay(annexB: annexB, onNeedKeyframe: onNeedKeyframe, onProcessed: {})
     }
 
-    func decodeAndDisplay(annexB: Data, onNeedKeyframe: @escaping () -> Void, onProcessed: @escaping () -> Void) {
+    // hevc: H.264 otherwise. The host sends it for colours in full resolution.
+    func decodeAndDisplay(annexB: Data, hevc: Bool = false, onNeedKeyframe: @escaping () -> Void, onProcessed: @escaping () -> Void) {
         decodeLock.lock()
         defer { onProcessed(); decodeLock.unlock() }
         let start = CACurrentMediaTime()
+        if hevc != isHEVC { invalidate(); vps = Data(); sps = Data(); pps = Data(); isHEVC = hevc }
         guard let image = decode(annexB) else {
             invalidate()
             frameLock.lock(); skipped += 1; frameLock.unlock()
@@ -2417,6 +2545,7 @@ final class H264HardwareRenderer {
             return
         }
         let now = CACurrentMediaTime()
+        showsFullColor = hevc
         frameLock.lock()
         decoded += 1
         decodeTotal += now - start
@@ -2482,9 +2611,17 @@ final class H264HardwareRenderer {
     }
 
     private func openDecoder() -> Bool {
-        guard !sps.isEmpty, !pps.isEmpty else { return false }
+        guard !sps.isEmpty, !pps.isEmpty, !isHEVC || !vps.isEmpty else { return false }
         let status = sps.withUnsafeBytes { a in
             pps.withUnsafeBytes { b in
+                if isHEVC {
+                    return vps.withUnsafeBytes { v in
+                        let sets = [v, a, b].map { $0.bindMemory(to: UInt8.self).baseAddress! }
+                        return CMVideoFormatDescriptionCreateFromHEVCParameterSets(allocator: nil, parameterSetCount: 3,
+                            parameterSetPointers: sets, parameterSetSizes: [v.count, a.count, b.count],
+                            nalUnitHeaderLength: 4, extensions: nil, formatDescriptionOut: &format)
+                    }
+                }
                 let sets = [a.bindMemory(to: UInt8.self).baseAddress!, b.bindMemory(to: UInt8.self).baseAddress!]
                 return CMVideoFormatDescriptionCreateFromH264ParameterSets(allocator: nil, parameterSetCount: 2,
                     parameterSetPointers: sets, parameterSetSizes: [a.count, b.count],
@@ -2512,14 +2649,20 @@ final class H264HardwareRenderer {
             func consume(_ start: Int, _ end: Int) {
                 guard start >= 0, start < end else { return }
                 let length = end - start
-                switch bytes[start] & 31 {
-                case 7, 8:
+                // HEVC has other numbers for the same things, and one more set.
+                let kind = isHEVC ? Int(bytes[start] >> 1) & 63 : Int(bytes[start]) & 31
+                switch (isHEVC, kind) {
+                case (true, 32):
                     let unit = Data(bytes: base + start, count: length)
-                    if bytes[start] & 31 == 7 {
-                        if unit != sps { invalidate(); sps = unit }
-                    } else if unit != pps { invalidate(); pps = unit }
-                case 1, 5:
-                    if bytes[start] & 31 == 5 { idr = true }
+                    if unit != vps { invalidate(); vps = unit }
+                case (false, 7), (true, 33):
+                    let unit = Data(bytes: base + start, count: length)
+                    if unit != sps { invalidate(); sps = unit }
+                case (false, 8), (true, 34):
+                    let unit = Data(bytes: base + start, count: length)
+                    if unit != pps { invalidate(); pps = unit }
+                case (false, 1), (false, 5), (true, 0...21):
+                    if isHEVC ? kind >= 16 : kind == 5 { idr = true }
                     var len = UInt32(length).bigEndian
                     withUnsafeBytes(of: &len) { avcc.append(contentsOf: $0) }
                     avcc.append(base + start, count: length)
@@ -2583,7 +2726,7 @@ private final class VideoPerformancePanel {
         panel.backgroundColor = TechTheme.cardBg
         let labels = ["接收 / 提交显示", "采集", "等待编码", "编码", "发送排队及写入",
                       "连接往返", "视频确认往返", "本机解码", "等待提交显示",
-                      "目标码率", "待确认帧数", "源端替换 / 本机跳过"]
+                      "视频码率", "待确认帧数", "源端替换 / 本机跳过"]
         for (i, name) in labels.enumerated() {
             let y = height - 34 - 26 * CGFloat(i)
             let label = NSTextField(labelWithString: name)
@@ -2655,6 +2798,9 @@ final class RemoteTileSession {
     var coarseForRelay = false // The level was chosen for the public relay, not by the user.
     var popoutController: PopoutBigScreenController? = nil
     private var leftBtnDown = false, rightBtnDown = false, midBtnDown = false
+    private var heldKeys: [UInt16: Bool] = [:], gameButtons: Set<UInt8> = [] // for the main thread
+    private var gameRest = (x: 0.0, y: 0.0), gameMoveDue = false, lastGameMove: TimeInterval = 0
+    private var colorMode: UInt8 = 0
     private var lastBtnNx: UInt16 = 0, lastBtnNy: UInt16 = 0
     private var smallBox: (w: Int, h: Int)?, smallSizeCheck: Timer? // on the main thread
     var preferredQuality: UInt8 = 0, qualityMode: UInt8 = 4, activeTier: UInt8 = 4
@@ -2858,6 +3004,14 @@ final class RemoteTileSession {
         if new == nil { old?.stop() }
     }
 
+    // Follows them as well. Only the big window: small pictures hide the difference.
+    func updateColors() {
+        let wanted: UInt8 = connected && isPoppedOut && hostControl?.fullColor == true && controller?.fullColor == true ? 1 : 0
+        guard wanted != colorMode else { return }
+        colorMode = wanted
+        if connected { sendSetConfig(0x0C, wanted) }
+    }
+
     // Holds back Cmd+V while the copied files are still on their way. Returns false if
     // there is nothing to wait for.
     func pasteWhenDelivered() -> Bool {
@@ -2929,6 +3083,11 @@ final class RemoteTileSession {
             tail.payload = sum.payload
             return
         }
+        if type == PKT_GAME_MOUSE, let tail = sendTail, tail.type == type,
+           let sum = GameMouse(payload: tail.payload).flatMap({ last in GameMouse(payload: payload).flatMap(last.adding) }) {
+            tail.payload = sum.payload
+            return
+        }
         if type == PKT_MOUSE_MOVE && pendingSendCount >= 8 { return }
         guard pendingSendCount < 128 else { return }
         let next = Outgoing(type, payload)
@@ -2962,6 +3121,7 @@ final class RemoteTileSession {
     // Hosts before 4.8 would answer an unknown level with the thumbnail.
     func sendQuality() {
         qualityPending = false
+        if Thread.isMainThread { updateColors() } // first, so that the picture starts only once
         let sharp = hostControl?.sharp == true
         if preferredQuality == 0 {
             if !sharp { sendSetConfig(0x01, 1) }
@@ -3011,6 +3171,33 @@ final class RemoteTileSession {
         if btn == 0 { leftBtnDown = down } else if btn == 1 { rightBtnDown = down } else { midBtnDown = down }
         sendPacket(PKT_MOUSE_BTN, Data([btn, down ? 1 : 0, UInt8(nx >> 8), UInt8(nx & 0xFF), UInt8(ny >> 8), UInt8(ny & 0xFF)]))
     }
+    // On the main thread. A gaming mouse reports a thousand times a second, a quarter of that is plenty.
+    func sendGameMove(dx: Double, dy: Double) {
+        gameRest.x += dx; gameRest.y += dy
+        guard !gameMoveDue else { return }
+        let wait = lastGameMove + 0.004 - ProcessInfo.processInfo.systemUptime
+        guard wait > 0 else { finishGameMove(); return }
+        gameMoveDue = true
+        DispatchQueue.main.asyncAfter(deadline: .now() + wait) { [weak self] in self?.gameMoveDue = false; self?.finishGameMove() }
+    }
+    private func finishGameMove() {
+        let x = Int16(clamping: Int(gameRest.x)), y = Int16(clamping: Int(gameRest.y))
+        guard connected && isZoomed else { gameRest = (0, 0); return }
+        guard x != 0 || y != 0 else { return }
+        gameRest.x -= Double(x); gameRest.y -= Double(y)
+        lastGameMove = ProcessInfo.processInfo.systemUptime
+        sendPacket(PKT_GAME_MOUSE, GameMouse.move(dx: x, dy: y).payload)
+    }
+    func sendGameButton(_ button: UInt8, down: Bool) {
+        guard connected && isZoomed else { return }
+        finishGameMove() // It aims before it shoots.
+        if down { sentClicks &+= 1; forgetPaste(); gameButtons.insert(button) } else { gameButtons.remove(button) }
+        sendPacket(PKT_GAME_MOUSE, GameMouse.button(button, down: down).payload)
+    }
+    func releaseGameButtons() {
+        gameRest = (0, 0)
+        for button in gameButtons { sendGameButton(button, down: false) }
+    }
     func sendWheel(dy: Int16, dx: Int16) {
         guard connected && isZoomed else { return }
         let udy = UInt16(bitPattern: dy), udx = UInt16(bitPattern: dx)
@@ -3031,6 +3218,7 @@ final class RemoteTileSession {
     }
     func sendKeyRaw(vk: UInt16, down: Bool, ext: Bool = false) {
         guard connected else { return }
+        if down { heldKeys[vk] = ext } else { heldKeys[vk] = nil }
         sendPacket(PKT_KEY_EVENT, Data([UInt8(vk >> 8), UInt8(vk & 0xFF), 0, 0, down ? 1 : 0, (ext ? 1 : 0) | 2]))
     }
     // Main thread only, so that the latest one is the last to arrive.
@@ -3040,6 +3228,8 @@ final class RemoteTileSession {
     }
     func releaseModifiers() {
         guard connected else { return }
+        // Whoever leaves the window while running in a game must not run on.
+        for (vk, ext) in heldKeys { sendKeyRaw(vk: vk, down: false, ext: ext) }
         sendKeyRaw(vk: 0x10, down: false); sendKeyRaw(vk: 0x11, down: false); sendKeyRaw(vk: 0x12, down: false); sendKeyRaw(vk: 0x5B, down: false, ext: true)
         if leftBtnDown { leftBtnDown = false; sendPacket(PKT_MOUSE_BTN, Data([0, 0, UInt8(lastBtnNx >> 8), UInt8(lastBtnNx & 0xFF), UInt8(lastBtnNy >> 8), UInt8(lastBtnNy & 0xFF)])) }
         if rightBtnDown { rightBtnDown = false; sendPacket(PKT_MOUSE_BTN, Data([1, 0, UInt8(lastBtnNx >> 8), UInt8(lastBtnNx & 0xFF), UInt8(lastBtnNy >> 8), UInt8(lastBtnNy & 0xFF)])) }
@@ -3267,6 +3457,7 @@ final class RemoteTileSession {
             self.copies = lanes?.copies; self.drops = lanes?.drops
             if self.clipLost { self.clipLost = false; self.clipCount = -1; self.clipText = "" }
             self.leftBtnDown = false; self.rightBtnDown = false; self.midBtnDown = false
+            self.heldKeys = [:]; self.gameButtons = []; self.gameRest = (0, 0); self.colorMode = 0
             self.containerView?.videoView.forgetModifiers()
             if let p = self.pinToRemember, p == self.pin { self.controller?.saveTrustedPin(key: self.key, name: self.knownName, pin: p) }
             self.pinToRemember = nil; self.refusedPins = []
@@ -3334,7 +3525,7 @@ final class RemoteTileSession {
                     statLock.lock(); frameCounter += 1; statLock.unlock()
                     decodedSeq &+= 1
                     let seq = decodedSeq
-                    renderer.decodeAndDisplay(annexB: payload.subdata(in: 1..<payload.count), onNeedKeyframe: { [weak self] in
+                    renderer.decodeAndDisplay(annexB: payload.subdata(in: 1..<payload.count), hevc: payload[payload.startIndex] & 2 != 0, onNeedKeyframe: { [weak self] in
                         self?.sendPacket(PKT_REQ_KEYFRAME, expected: gen)
                     }, onProcessed: { [weak self] in
                         var be = seq.bigEndian
@@ -3364,6 +3555,7 @@ final class RemoteTileSession {
                     let learned = status.sharp && self.hostControl?.sharp != true
                     self.hostControl = status
                     if !status.sharp && self.preferredQuality > 4 { self.preferredQuality = 1 }
+                    self.updateColors()
                     if learned && self.preferredQuality > 4 && self.isPoppedOut {
                         if self.isPaused { self.qualityPending = true } else { self.sendQuality() }
                     }
@@ -3609,6 +3801,7 @@ final class TileVideoView: NSView {
 
     func updateStatusOverlay() {
         guard let s = session else { return }
+        if !s.connected { holdMouse(false) }
         standbyCard.isHidden = s.connected
         if !s.connected {
             let sel = (controller?.selectedTile === s)
@@ -3663,21 +3856,57 @@ final class TileVideoView: NSView {
     override func mouseDown(with event: NSEvent) {
         guard let s = session, let c = controller else { return }
         if !s.isPoppedOut { c.selectTile(s); if event.clickCount >= 2 { c.activateTile(s) }; return }
-        window?.makeFirstResponder(self)
-        let (nx, ny) = mapPointToNormalized(event); s.sendMouseBtn(0, down: true, nx: nx, ny: ny)
+        sendButton(0, down: true, event)
     }
-    override func mouseUp(with event: NSEvent) { guard let s = session, s.isPoppedOut else { return }; let (nx, ny) = mapPointToNormalized(event); s.sendMouseBtn(0, down: false, nx: nx, ny: ny) }
-    override func mouseDragged(with event: NSEvent) { guard let s = session, s.isPoppedOut else { return }; let (nx, ny) = mapPointToNormalized(event); s.sendMouseMove(nx: nx, ny: ny) }
-    override func mouseMoved(with event: NSEvent) { guard let s = session, s.isPoppedOut, window?.isKeyWindow == true else { return }; let (nx, ny) = mapPointToNormalized(event); s.sendMouseMove(nx: nx, ny: ny) }
+    override func mouseUp(with event: NSEvent) { sendButton(0, down: false, event) }
+    override func mouseDragged(with event: NSEvent) { sendMove(event) }
+    override func mouseMoved(with event: NSEvent) { if window?.isKeyWindow == true { sendMove(event) } }
+
+    private func sendMove(_ event: NSEvent) {
+        guard let s = session, s.isPoppedOut else { return }
+        if holdsMouse { s.sendGameMove(dx: event.deltaX, dy: event.deltaY); return }
+        let (nx, ny) = mapPointToNormalized(event)
+        s.sendMouseMove(nx: nx, ny: ny)
+    }
+    private func sendButton(_ button: UInt8, down: Bool, _ event: NSEvent) {
+        guard let s = session, s.isPoppedOut else { return }
+        if down { window?.makeFirstResponder(self) }
+        if holdsMouse { s.sendGameButton(button == 2 ? UInt8(clamping: event.buttonNumber) : button, down: down); return }
+        let (nx, ny) = mapPointToNormalized(event)
+        s.sendMouseBtn(button, down: down, nx: nx, ny: ny)
+    }
+
+    // Games turn the view by the movement of the mouse. For them the pointer of this Mac stands still and is
+    // hidden, so that it never reaches an edge, until Ctrl+Option+L or until the window is no longer in front.
+    private(set) var holdsMouse = false
+    func holdMouse(_ on: Bool) {
+        guard on != holdsMouse else { return }
+        if on {
+            guard let s = session, s.isPoppedOut, s.connected, s.hostControl?.gameMouse == true, let window = window, window.isKeyWindow, NSApp.isActive else { return }
+            // Movements only come to the view that the pointer is over.
+            let middle = window.convertPoint(toScreen: convert(NSPoint(x: bounds.midX, y: bounds.midY), to: nil))
+            CGWarpMouseCursorPosition(CGPoint(x: middle.x, y: (NSScreen.screens.first?.frame.maxY ?? 0) - middle.y))
+            guard CGAssociateMouseAndMouseCursorPosition(0) == .success else { return }
+            NSCursor.hide()
+            window.makeFirstResponder(self)
+        } else {
+            CGAssociateMouseAndMouseCursorPosition(1)
+            NSCursor.unhide()
+            session?.releaseGameButtons()
+        }
+        holdsMouse = on
+        session?.popoutController?.showNote(on ? "游戏鼠标已打开，指针交给远端。按 ⌃⌥L 取回" : "游戏鼠标已关闭", seconds: on ? 5 : 2)
+    }
     override func rightMouseDown(with event: NSEvent) {
         guard let s = session, let c = controller else { return }
         if !s.isPoppedOut { c.selectTile(s); c.showTileContextMenu(for: s, event: event, in: self); return }
-        window?.makeFirstResponder(self); let (nx, ny) = mapPointToNormalized(event); s.sendMouseBtn(1, down: true, nx: nx, ny: ny)
+        sendButton(1, down: true, event)
     }
-    override func rightMouseUp(with event: NSEvent) { guard let s = session, s.isPoppedOut else { return }; let (nx, ny) = mapPointToNormalized(event); s.sendMouseBtn(1, down: false, nx: nx, ny: ny) }
-    override func rightMouseDragged(with event: NSEvent) { guard let s = session, s.isPoppedOut else { return }; let (nx, ny) = mapPointToNormalized(event); s.sendMouseMove(nx: nx, ny: ny) }
-    override func otherMouseDown(with event: NSEvent) { guard let s = session, s.isPoppedOut else { return }; window?.makeFirstResponder(self); let (nx, ny) = mapPointToNormalized(event); s.sendMouseBtn(2, down: true, nx: nx, ny: ny) }
-    override func otherMouseUp(with event: NSEvent) { guard let s = session, s.isPoppedOut else { return }; let (nx, ny) = mapPointToNormalized(event); s.sendMouseBtn(2, down: false, nx: nx, ny: ny) }
+    override func rightMouseUp(with event: NSEvent) { sendButton(1, down: false, event) }
+    override func rightMouseDragged(with event: NSEvent) { sendMove(event) }
+    override func otherMouseDown(with event: NSEvent) { sendButton(2, down: true, event) }
+    override func otherMouseUp(with event: NSEvent) { sendButton(2, down: false, event) }
+    override func otherMouseDragged(with event: NSEvent) { sendMove(event) }
     override func scrollWheel(with event: NSEvent) {
         guard let s = session, s.isPoppedOut else { return }
         if s.hostControl?.gestures == true, var step = TrackpadGesture(event) {
@@ -3754,6 +3983,12 @@ final class TileVideoView: NSView {
             case 0x15: s.releaseModifiers(); c.setQuality(5, for: s); return true
             case 0x17: s.releaseModifiers(); c.setQuality(6, for: s); return true
             case 0x2E: s.releaseModifiers(); s.sendSetConfig(0x03, 0); return true
+            case 0x25 where mods.contains(.control): // Cmd+Option+L and C belong to the remote app.
+                if !event.isARepeat { s.releaseModifiers(); c.toggleGameMouse(s) }
+                return true
+            case 0x08 where mods.contains(.control):
+                if !event.isARepeat { s.releaseModifiers(); c.toggleFullColor() }
+                return true
             case 0x21: s.releaseModifiers(); s.sendSetConfig(0x04, 0); return true
             case 0x1E: s.releaseModifiers(); s.sendSetConfig(0x04, 1); return true
             case 0x7E where mods.contains(.control): // Cmd+Option+Up belongs to the remote app.
@@ -3775,7 +4010,9 @@ final class TileVideoView: NSView {
         if handleControllerHotkey(event) { return true }
         // Guarantee Tab / Shift+Tab reaches remote OS instead of macOS AppKit focus loop!
         if event.keyCode == 0x30 {
-            s.sendKeyRaw(vk: 0x09, down: true); s.sendKeyRaw(vk: 0x09, down: false); return true
+            s.sendKeyRaw(vk: 0x09, down: true)
+            if !holdsMouse { s.sendKeyRaw(vk: 0x09, down: false) } // In a game it may be held, keyUp follows.
+            return true
         }
         if paste, s.pasteWhenDelivered() { return true }
         if event.modifierFlags.contains(.command), let vk = macKeyCodeToWinVK[event.keyCode] {
@@ -4172,6 +4409,7 @@ final class PopoutBigScreenController: NSObject, NSWindowDelegate {
         layoutTransfer()
         if let seconds { transferTimer = Timer.scheduledTimer(withTimeInterval: seconds, repeats: false) { [weak self] _ in self?.hideTransfer() } }
     }
+    func showNote(_ text: String, seconds: TimeInterval) { present(text, .idle, 0, seconds: seconds) }
     private func hideTransfer() {
         transferTimer?.invalidate(); transferTimer = nil
         transferBtn.isHidden = true
@@ -4325,7 +4563,7 @@ final class PopoutBigScreenController: NSObject, NSWindowDelegate {
         nameLabel.textColor = viewOnly ? TechTheme.amberText : TechTheme.textPrimary
         statusDot.backgroundColor = (viewOnly || !s.connected ? TechTheme.amberBorder : TechTheme.emeraldBorder).cgColor
         let dispTag = screenName.hasPrefix("LanMac 虚拟屏") ? " · 虚拟屏" : s.displayCount > 1 ? " · 屏\(s.curDisplayIdx + 1)/\(s.displayCount)" : ""
-        telePill.stringValue = "\(s.streamW)×\(s.streamH) · \(s.lastFps)fps · \(Int(round(s.lastRttMs)))ms\(dispTag)"
+        telePill.stringValue = "\(s.streamW)×\(s.streamH) · \(s.lastFps)fps · \(Int(round(s.lastRttMs)))ms\(s.renderer.showsFullColor ? " · 4:4:4" : "")\(dispTag)"
         if s.hostControl?.extended == true {
             telePill.stringValue = "\(s.lastFps)fps · 虚拟扩展屏 · 切屏可看主屏"
         }
@@ -4366,6 +4604,7 @@ final class PopoutBigScreenController: NSObject, NSWindowDelegate {
     func windowDidResignKey(_ notification: Notification) {
         guard let s = session else { return }
         s.popoutFocused = false
+        s.containerView.videoView.holdMouse(false)
         s.releaseModifiers()
         if controller?.focusedPopoutTile === s { controller?.focusedPopoutTile = nil }
         controller?.updateSystemShortcuts()
@@ -4604,6 +4843,8 @@ final class UnifiedAppController: NSObject, NSApplicationDelegate, NSWindowDeleg
     private var playSound = UserDefaults.standard.object(forKey: "playRemoteSound") as? Bool ?? true
     private var muteRemote = UserDefaults.standard.object(forKey: "muteRemoteSpeaker") as? Bool ?? true
     var soundMode: UInt8 { playSound ? (muteRemote ? 1 : 2) : 0 } // as sent to the host
+    private var wantsFullColor = UserDefaults.standard.bool(forKey: "fullColor"), showsFullColor: Bool? // nil until this Mac has been tried
+    var fullColor: Bool { wantsFullColor && showsFullColor == true }
     var gridLayoutMode = 0
     var hostAllowed = true
     var isMinimized = false
@@ -4682,6 +4923,7 @@ final class UnifiedAppController: NSObject, NSApplicationDelegate, NSWindowDeleg
         NSApp.setActivationPolicy(.regular)
         buildMainMenu()
         buildMainWindow()
+        tryFullColor()
         // Nobody asked for the window after a restart. Stay out of the way.
         if atLogin { window.miniaturize(nil) } else { NSApp.activate(ignoringOtherApps: true) }
         if AppInstaller.isInstalled(Bundle.main.bundleURL), let wanted = UserDefaults.standard.object(forKey: LoginItem.requestKey) as? Bool {
@@ -4852,6 +5094,12 @@ final class UnifiedAppController: NSObject, NSApplicationDelegate, NSWindowDeleg
     }
 
     func validateMenuItem(_ item: NSMenuItem) -> Bool {
+        if item.action == #selector(menuToggleFullColor(_:)) { item.state = wantsFullColor ? .on : .off; return true }
+        if item.action == #selector(menuToggleGameMouse(_:)) {
+            let t = item.representedObject as? RemoteTileSession ?? focusedPopoutTile
+            item.state = t?.containerView.videoView.holdsMouse == true ? .on : .off
+            return t?.connected == true && t?.hostControl?.gameMouse == true
+        }
         guard item.action == #selector(menuToggleLogin) else { return true }
         item.state = LoginItem.isOn ? .on : .off
         return AppInstaller.isInstalled(Bundle.main.bundleURL)
@@ -5079,6 +5327,8 @@ final class UnifiedAppController: NSObject, NSApplicationDelegate, NSWindowDeleg
         ctlMenu.addItem(withTitle: "1920 超清 (Ctrl+Option+1)", action: #selector(menuQual1920), keyEquivalent: "")
         ctlMenu.addItem(withTitle: "1600 高清 (Ctrl+Option+2)", action: #selector(menuQual1600), keyEquivalent: "")
         ctlMenu.addItem(withTitle: "1280 流畅 (Ctrl+Option+3)", action: #selector(menuQual1280), keyEquivalent: "")
+        ctlMenu.addItem(withTitle: "🎨 专业色彩 4:4:4 (Ctrl+Option+C)", action: #selector(menuToggleFullColor(_:)), keyEquivalent: "")
+        ctlMenu.addItem(withTitle: "🎮 游戏鼠标 (Ctrl+Option+L)", action: #selector(menuToggleGameMouse(_:)), keyEquivalent: "")
         ctlMenu.addItem(.separator())
         let hostDisplayMenu = NSMenu(title: "本机被控显示器")
         let choices = ["自动（无屏时创建虚拟屏）", "始终创建虚拟屏（1920×1080）", "仅使用系统已有屏幕"]
@@ -5539,6 +5789,7 @@ final class UnifiedAppController: NSObject, NSApplicationDelegate, NSWindowDeleg
     // Shrink ONLY this Big-Screen window back into the Surveillance Wall (NEVER disconnects!)
     func dockTileBackToWall(_ tile: RemoteTileSession) {
         guard tile.isPoppedOut else { return }
+        tile.containerView.videoView.holdMouse(false)
         tile.releaseModifiers()
         if focusedPopoutTile === tile { focusedPopoutTile = nil }
 
@@ -5671,7 +5922,7 @@ final class UnifiedAppController: NSObject, NSApplicationDelegate, NSWindowDeleg
 
     func refreshTileUI() {
         for t in tiles {
-            t.updateAudio()
+            t.updateAudio(); t.updateColors()
             let isSel = (t === selectedTile)
             let hdr = t.containerView.headerView
             hdr.layer?.backgroundColor = (isSel ? TechTheme.hdrSelected : TechTheme.hdrNormal).cgColor
@@ -6579,6 +6830,39 @@ final class UnifiedAppController: NSObject, NSApplicationDelegate, NSWindowDeleg
         UserDefaults.standard.set(playSound, forKey: "playRemoteSound")
         refreshTileUI()
     }
+    @objc func menuToggleGameMouse(_ sender: NSMenuItem) { if let t = sender.representedObject as? RemoteTileSession ?? focusedPopoutTile { toggleGameMouse(t) } }
+    @objc func menuToggleFullColor(_ sender: NSMenuItem) { toggleFullColor() }
+    func toggleGameMouse(_ t: RemoteTileSession) {
+        let view = t.containerView.videoView
+        guard !view.holdsMouse, let pop = t.popoutController else { view.holdMouse(false); return }
+        guard t.connected, t.hostControl?.gameMouse == true else {
+            pop.showNote("游戏鼠标需要对方的 Mac 更新到 5.3", seconds: 5)
+            return
+        }
+        pop.window.makeKeyAndOrderFront(nil)
+        view.holdMouse(true)
+    }
+    func toggleFullColor() {
+        wantsFullColor.toggle()
+        UserDefaults.standard.set(wantsFullColor, forKey: "fullColor")
+        tryFullColor { [weak self] in
+            guard let self = self, let t = self.focusedPopoutTile ?? self.selectedTile, let pop = t.popoutController else { return }
+            let text = !self.wantsFullColor ? "专业色彩已关闭" : self.showsFullColor != true ? "本机的芯片不支持专业色彩"
+                : t.hostControl?.fullColor != true ? "专业色彩已打开。当前连接用不了：对方的 Mac 要更新到 5.3，并且不能走公网中继" : "专业色彩已打开"
+            pop.showNote(text, seconds: self.wantsFullColor ? 5 : 2)
+        }
+    }
+    // Takes a moment the first time.
+    private func tryFullColor(_ then: @escaping () -> Void = {}) {
+        guard wantsFullColor, showsFullColor == nil else { refreshTileUI(); then(); return }
+        DispatchQueue.global(qos: .userInitiated).async {
+            let works = MacHostH264Encoder.offersFullColor
+            DispatchQueue.main.async { [weak self] in
+                self?.showsFullColor = works
+                self?.refreshTileUI(); then()
+            }
+        }
+    }
     @objc func menuToggleMuteRemote(_ sender: NSMenuItem) {
         muteRemote.toggle()
         UserDefaults.standard.set(muteRemote, forKey: "muteRemoteSpeaker")
@@ -6658,6 +6942,13 @@ final class UnifiedAppController: NSObject, NSApplicationDelegate, NSWindowDeleg
         let i7 = NSMenuItem(title: "⊞ 将所有大屏缩回宫格", action: #selector(menuDockAllPopouts), keyEquivalent: ""); i7.target = self
         let i8 = NSMenuItem(title: "⏏ 断开所有远程连接", action: #selector(menuDisconnectAll), keyEquivalent: ""); i8.target = self
         if let t = tile, t.connected {
+            if t.isPoppedOut {
+                let canHold = t.hostControl?.gameMouse == true, canColor = t.hostControl?.fullColor == true
+                let hold = menu.addItem(withTitle: "🎮 游戏鼠标：转动视角、锁定指针 (⌃⌥L)" + (canHold ? "" : "（对方需更新）"), action: canHold ? #selector(menuToggleGameMouse(_:)) : nil, keyEquivalent: "")
+                hold.target = self; hold.representedObject = t; hold.state = t.containerView.videoView.holdsMouse ? .on : .off
+                let color = menu.addItem(withTitle: "🎨 专业色彩 4:4:4：彩色细线和小字更清楚 (⌃⌥C)" + (canColor ? "" : "（当前连接不支持）"), action: #selector(menuToggleFullColor(_:)), keyEquivalent: "")
+                color.target = self; color.state = wantsFullColor ? .on : .off
+            }
             let item = menu.addItem(withTitle: "实时性能…", action: #selector(menuVideoPerformance(_:)), keyEquivalent: "")
             item.target = self; item.representedObject = t
             menu.addItem(.separator())

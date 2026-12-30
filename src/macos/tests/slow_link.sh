@@ -45,5 +45,5 @@ if grep -q '^func automaticStart(fast: Bool, wan' CapturePolicy.swift; then flag
 if grep -q 'own: Bool = false, channel' LanDeskMac.swift; then flags+=(-D LANMAC_OWN_RELAY); fi
 sources=(CapturePolicy.swift)
 for file in FileExchange.swift RemoteAudio.swift SecureLink.swift TrackpadGestures.swift; do if [ -f "$file" ]; then sources+=("$file"); fi; done
-swiftc "${flags[@]}" "$dir/main.swift" "${sources[@]}" "$dir/bridge.o" -framework AppKit -framework CoreGraphics -o "$dir/slow-link"
+swiftc -O "${flags[@]}" "$dir/main.swift" "${sources[@]}" "$dir/bridge.o" -framework AppKit -framework CoreGraphics -o "$dir/slow-link"
 if [[ "${BUILD_ONLY:-0}" != 1 ]]; then "$dir/slow-link"; fi

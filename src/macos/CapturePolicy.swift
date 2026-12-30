@@ -137,10 +137,12 @@ struct HostControlStatus: Equatable {
     let clicks: UInt16
     var sharp = false // offers the quality levels above 1920
     var gestures = false // understands PKT_GESTURE and every DesktopAction
+    var gameMouse = false // understands PKT_GAME_MOUSE
+    var fullColor = false // can send colours in full resolution through this connection
     var inputAllowed: Bool { canPost }
     var extended: Bool { virtual && !main }
 
-    init(canPost: Bool, accessibility: Bool, virtual: Bool, main: Bool, clicks: UInt16, sharp: Bool = false, gestures: Bool = false) {
+    init(canPost: Bool, accessibility: Bool, virtual: Bool, main: Bool, clicks: UInt16, sharp: Bool = false, gestures: Bool = false, gameMouse: Bool = false, fullColor: Bool = false) {
         self.canPost = canPost
         self.accessibility = accessibility
         self.virtual = virtual
@@ -148,6 +150,8 @@ struct HostControlStatus: Equatable {
         self.clicks = clicks
         self.sharp = sharp
         self.gestures = gestures
+        self.gameMouse = gameMouse
+        self.fullColor = fullColor
     }
 
     var payload: Data {
@@ -158,6 +162,8 @@ struct HostControlStatus: Equatable {
         if main { flags |= 8 }
         if sharp { flags |= 16 }
         if gestures { flags |= 32 }
+        if gameMouse { flags |= 64 }
+        if fullColor { flags |= 128 }
         return Data([1, flags, UInt8(clicks >> 8), UInt8(truncatingIfNeeded: clicks)])
     }
 
@@ -167,7 +173,8 @@ struct HostControlStatus: Equatable {
         let flags = bytes[1]
         self.init(canPost: flags & 1 != 0, accessibility: flags & 2 != 0,
                   virtual: flags & 4 != 0, main: flags & 8 != 0,
-                  clicks: UInt16(bytes[2]) << 8 | UInt16(bytes[3]), sharp: flags & 16 != 0, gestures: flags & 32 != 0)
+                  clicks: UInt16(bytes[2]) << 8 | UInt16(bytes[3]), sharp: flags & 16 != 0, gestures: flags & 32 != 0,
+                  gameMouse: flags & 64 != 0, fullColor: flags & 128 != 0)
     }
 }
 
@@ -354,7 +361,45 @@ func bitrateLimits(_ flow: VideoFlowControl, floor: Int32, top: Int32, at now: T
 // Windows key codes that often change much of the screen: Return, Page Up and Down, and Control or Command, which begin a shortcut.
 func changesMuch(_ key: UInt16) -> Bool { [0x0D, 0x21, 0x22, 0x11, 0xA2, 0xA3, 0x5B, 0x5C].contains(key) }
 
-// What moves is sent coarse so that it arrives soon. Once it stands still the same picture goes out again,
+// Every picture is equally clear, also while something moves. What the link does not carry costs pictures a
+// second instead. Only what moves without a break and would get below 14 a second, such as a video that fills
+// the screen, gets coarser step by step, and is sent once more as clear as usual when it stops.
+// Not over a cable, which carries more than enough, unless in full colours, and not through public relays,
+// which carry too little.
+struct SteadyQuality {
+    static let least = 0.35
+    private(set) var clear: Double, value: Double
+    private var heavy = 0, light = 0
+    private var changed: TimeInterval = 0
+    private var isCoarse = false // the last picture
+
+    // Larger pictures are shown smaller than they are, which hides more. For VideoToolbox, 0 to 1.
+    // Whoever asks for full colours looks closely. direct: in the same network, where there is plenty of room.
+    init(width: Int, small: Bool = false, fullColor: Bool = false, direct: Bool = false) {
+        clear = small ? 0.5 : fullColor ? (direct ? 0.8 : 0.62) : width >= 2400 ? 0.55 : 0.6; value = clear
+    }
+
+    mutating func arrived(at now: TimeInterval) { changed = now }
+    mutating func sent(again: Bool) {
+        isCoarse = !again && value < clear
+        if again { value = clear; heavy = 0; light = 0 }
+    }
+    // Twice a second. replaced: changes that had to make way for the next one.
+    mutating func adapt(sent: Int, replaced: Int) {
+        if sent < 7 && replaced >= 6 {
+            heavy += 1; light = 0
+            if heavy >= 3 { value = max(Self.least, value - 0.05) }
+        } else if sent > 0 {
+            heavy = 0
+            light = sent >= 10 && replaced <= 2 ? light + 1 : 0
+            if light >= 4 { light = 0; value = min(clear, value + 0.05) }
+        }
+    }
+    // How long until the last picture is due once more, nil if it is as clear as the others.
+    func delay(at now: TimeInterval) -> TimeInterval? { isCoarse ? max(0, 0.3 - (now - changed)) : nil }
+}
+
+// Where that is not possible: what moves is sent coarse so that it arrives soon. Once it stands still the same picture goes out again,
 // each time a bit finer, until nothing is left to add. The encoder then stays that fine, so a letter that is
 // typed is sharp at once. Another page would take four times as long, though. A few repeats at a tiny bitrate
 // lead the encoder back first. They cost about 10 ms each and next to no data.
@@ -483,12 +528,13 @@ func hostTierBitrate(tier: UInt8, isWan: Bool, fast: Bool = false, own: Bool = f
     return Int32(mbps * 1_000_000)
 }
 
-// Automatic quality moves along this list. Over a cable it begins at 2560. Through an own relay it begins at
-// 1920 and never goes below, where text can be read. A narrow link only makes it coarser for a moment.
-private func automaticTiers(fast: Bool, own: Bool = false) -> [UInt8] { own ? [5, 1] : fast ? [5, 1, 2, 3] : [1, 2, 3] }
+// Automatic quality moves along this list. Over a cable it begins at 2560. Through an own relay it takes every
+// pixel of the screen: only then text that scrolls fits the last picture exactly, which takes a fifth of the
+// data of a 1920 picture and stays clearer. It never goes below 1920.
+private func automaticTiers(fast: Bool, own: Bool = false) -> [UInt8] { own ? [6, 1] : fast ? [5, 1, 2, 3] : [1, 2, 3] }
 
 // Through the internet it begins at the smallest one. What a relay carries only shows with the first pictures.
-func automaticStart(fast: Bool, wan: Bool = false, own: Bool = false) -> UInt8 { own ? 1 : wan ? 3 : automaticTiers(fast: fast)[0] }
+func automaticStart(fast: Bool, wan: Bool = false, own: Bool = false) -> UInt8 { wan && !own ? 3 : automaticTiers(fast: fast, own: own)[0] }
 
 // Bits per second for the first picture, and after a level that says nothing about this one.
 func startBitrate(_ ceiling: Int32, wan: Bool, throughput: Double?, own: Bool = false) -> Int32 {
@@ -501,11 +547,19 @@ func automaticMayClimb(to tier: UInt8, throughput: Double?) -> Bool {
     (throughput ?? 0) >= Double(hostTierBitrate(tier: tier, isWan: true)) * 1.5
 }
 
-// An own relay rarely carries 60 large pictures a second. That alone is no reason for a smaller one.
-func isCongested(dropped: Int, sent: Int, delayed: Bool, own: Bool) -> Bool { delayed || dropped >= 12 && !(own && sent >= 20) }
+// Few links carry 60 large and clear pictures a second. That alone is no reason for smaller ones.
+func isCongested(dropped: Int, sent: Int, delayed: Bool, steady: Bool) -> Bool { delayed || dropped >= 12 && !(steady && sent >= 14) }
 
-func automaticStep(from tier: UInt8, down: Bool, fast: Bool, own: Bool = false) -> UInt8? {
-    let tiers = automaticTiers(fast: fast, own: own)
+// Through an own relay only its width counts. To change the size because of a busy moment would itself be
+// seen. Whole pictures of the screen need 3 Mbps, else one takes well over a second.
+func ownRelayStep(from tier: UInt8, throughput: Double?, isLimit: Bool) -> UInt8? {
+    guard let through = throughput else { return nil }
+    if isLimit && through < 3_000_000 { return tier == 1 ? nil : 1 }
+    return tier != 6 && through >= 4_500_000 ? 6 : nil
+}
+
+func automaticStep(from tier: UInt8, down: Bool, fast: Bool) -> UInt8? {
+    let tiers = automaticTiers(fast: fast)
     guard let i = tiers.firstIndex(of: tier) else { return nil }
     let next = down ? i + 1 : i - 1
     return tiers.indices.contains(next) ? tiers[next] : nil

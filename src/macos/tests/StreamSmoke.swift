@@ -65,7 +65,7 @@ func checkStream(_ fd: Int32, width: Int, count: Int) {
             }
             announced = true
         } else if kind == PKT_H264_AU && announced {
-            guard payload.count > 5, n > 0 || payload[0] == 1 else { fail("invalid initial keyframe") }
+            guard payload.count > 5, payload[0] & 2 == 0, n > 0 || payload[0] == 1 else { fail("invalid initial keyframe") }
             n += 1
         }
     }
@@ -97,16 +97,16 @@ private func checkSharp(_ fd: Int32, within limit: Double) {
     }
     fail("large view of a static desktop stays blurred, contrast \(seen)")
 }
-// A picture that stands still is sent again until it is sharp, and then no more.
+// A picture that stands still is sharp at once, so it is not sent over and over.
 private func checkEnds(_ fd: Int32, within limit: Double) {
-    let start = ProcessInfo.processInfo.systemUptime
     DispatchQueue.global().asyncAfter(deadline: .now() + limit) { _ = sendAll(fd, buildPacket(PKT_PING, Data([7]))) }
-    var last = 0.0, count = 0
-    while let (kind, _) = readPacket(fd), kind != PKT_PONG {
-        if kind == PKT_H264_AU { count += 1; last = ProcessInfo.processInfo.systemUptime - start }
+    // The system still reports tiny changes, such as the clock. They take about 100 bytes each.
+    var count = 0, bytes = 0
+    while let (kind, data) = readPacket(fd), kind != PKT_PONG {
+        if kind == PKT_H264_AU { count += 1; bytes += data.count }
     }
-    guard count > 3, last < limit - 1.5 || count < 40 else { fail("static picture sent \(count) times, last after \(last) s") }
-    print("PASS static picture sharpened with \(count) pictures in \(Int(last * 1000)) ms, then only what changes")
+    guard count < 40, bytes < 10_000 else { fail("static picture sent \(count) times, \(bytes) bytes") }
+    print("PASS a static picture is not sent over and over, \(count) pictures of \(bytes) bytes in \(Int(limit)) s")
 }
 // Levels chosen in quick succession, as with the shortcuts. The last one must win.
 private func checkLastLevelWins(_ fd: Int32, _ levels: [UInt8], width: Int) {
@@ -119,6 +119,24 @@ private func checkLastLevelWins(_ fd: Int32, _ levels: [UInt8], width: Int) {
         if kind == PKT_STREAM_INFO { last = Int(data[2]) * 256 + Int(data[3]) }
     }
     guard last == width else { fail("levels \(levels) ended at \(last), expected \(width)") }
+}
+private func checkColors(_ fd: Int32, _ on: UInt8, width: Int) {
+    guard sendAll(fd, buildPacket(PKT_SET_CONFIG, Data([12, on]))) else { fail("set colours") }
+    guard on == 0 || MacHostH264Encoder.offersFullColor else { return }
+    checkKinds(fd, width: width, hevc: on == 1)
+}
+// The first picture after the switch is a key picture of the right kind, also on a static desktop.
+private func checkKinds(_ fd: Int32, width: Int, hevc: Bool) {
+    let start = ProcessInfo.processInfo.systemUptime
+    var size = 0
+    while ProcessInfo.processInfo.systemUptime - start < 4, let (kind, data) = readPacket(fd) {
+        if kind == PKT_STREAM_INFO { size = Int(data[2]) * 256 + Int(data[3]) }
+        guard kind == PKT_H264_AU, size == width, (data[0] & 2 != 0) == hevc else { continue }
+        guard data[0] & 1 == 1 else { fail("no key picture first") }
+        print("PASS \(width) \(hevc ? "HEVC" : "H.264") after \(Int((ProcessInfo.processInfo.systemUptime - start) * 1000)) ms, \(data.count) bytes")
+        return
+    }
+    fail("no \(width) picture, HEVC \(hevc)")
 }
 private func exercise() async throws -> UInt32 {
     guard CGPreflightScreenCaptureAccess() else { fail("no pre-existing capture permission") }
@@ -198,6 +216,15 @@ private func exercise() async throws -> UInt32 {
         checkStream(client, width: 1920, count: 1)
     }
     print("PASS 2560, 3840 and automatic quality keep the capture running")
+    checkColors(client, 1, width: 1920)
+    guard sendAll(client, buildPacket(PKT_SET_CONFIG, Data([1,5]))) else { fail("2560 in full colours") }
+    checkKinds(client, width: 2560, hevc: MacHostH264Encoder.offersFullColor)
+    guard sendAll(client, buildPacket(PKT_SET_CONFIG, Data([1,4]))) else { fail("small in full colours") }
+    checkKinds(client, width: 480, hevc: false) // The wall stays as it is.
+    guard sendAll(client, buildPacket(PKT_SET_CONFIG, Data([1,1]))) else { fail("1920 in full colours") }
+    checkKinds(client, width: 1920, hevc: MacHostH264Encoder.offersFullColor)
+    checkColors(client, 0, width: 1920)
+    print("PASS full colours on and off, \(MacHostH264Encoder.offersFullColor ? "HEVC" : "not offered by this Mac")")
     await MainActor.run { startTicker() }
     try await session.simulateLoss()
     checkStream(client, width: 1920, count: 16)

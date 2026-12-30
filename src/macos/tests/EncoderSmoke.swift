@@ -1,6 +1,7 @@
 import Foundation
 import CoreMedia
 import CoreVideo
+import VideoToolbox
 
 func fail(_ reason: String) -> Never {
     fputs("Encoder smoke test failed: \(reason)\n", stderr)
@@ -81,6 +82,101 @@ private func checkColor(wide: Bool) {
     print("PASS \(wide ? "Display P3" : "sRGB") frame keeps its brightness and colour labels")
 }
 
+// Blue lines of one pixel on black, as in drawing programs. Without full colours they are pale or smeared. The renderer decodes the same way.
+private func checkFineColor() {
+    guard MacHostH264Encoder.offersFullColor else { print("SKIP this Mac has no full colours"); return }
+    let w = 1920, h = 1080
+    var buffer: CVPixelBuffer?
+    CVPixelBufferCreate(nil, w, h, kCVPixelFormatType_32BGRA, [kCVPixelBufferIOSurfacePropertiesKey: [:] as CFDictionary] as CFDictionary, &buffer)
+    guard let pb = buffer, CVPixelBufferLockBaseAddress(pb, []) == kCVReturnSuccess else { fail("line buffer") }
+    for y in 0..<h {
+        let row = CVPixelBufferGetBaseAddress(pb)!.advanced(by: y * CVPixelBufferGetBytesPerRow(pb)).assumingMemoryBound(to: UInt32.self)
+        for x in 0..<w { row[x] = x % 7 == 0 ? 0xFF00_00FF : 0xFF00_0000 }
+    }
+    CVPixelBufferUnlockBaseAddress(pb, [])
+    CVBufferSetAttachment(pb, kCVImageBufferCGColorSpaceKey, CGColorSpace(name: CGColorSpace.sRGB)!, .shouldPropagate)
+    func error(full: Bool) -> Int { // of 255, at the lines and beside them
+        var sample: CMSampleBuffer?, result = 0
+        var frames: [(Data, Bool)] = []
+        let encoder = MacHostH264Encoder(width: Int32(w), height: Int32(h), fps: 60, bitrate: 9_000_000, quality: 0.62, fullColor: full) { frames.append(($0, $1)) }
+        guard encoder.isReady, encoder.isFullColor == full else { fail("no encoder, full \(full)") }
+        encoder.encode(pb, pts: .zero)
+        encoder.encode(pb, pts: CMTime(value: 1, timescale: 60))
+        encoder.stop()
+        guard frames.count == 2, frames[0].1, !frames[1].1 else { fail("line frames \(frames.map { $0.1 })") }
+        let nals = split(frames[0].0)
+        var format: CMVideoFormatDescription?
+        if full {
+            guard nals.map({ $0[0] >> 1 & 63 }).starts(with: [32, 33, 34]) else { fail("expected VPS, SPS, PPS") }
+            let sets = nals.prefix(3).map { NSData(data: $0) }
+            CMVideoFormatDescriptionCreateFromHEVCParameterSets(allocator: nil, parameterSetCount: 3, parameterSetPointers: sets.map { $0.bytes.assumingMemoryBound(to: UInt8.self) },
+                parameterSetSizes: sets.map(\.length), nalUnitHeaderLength: 4, extensions: nil, formatDescriptionOut: &format)
+        } else {
+            let sets = nals.prefix(2).map { NSData(data: $0) }
+            CMVideoFormatDescriptionCreateFromH264ParameterSets(allocator: nil, parameterSetCount: 2, parameterSetPointers: sets.map { $0.bytes.assumingMemoryBound(to: UInt8.self) },
+                parameterSetSizes: sets.map(\.length), nalUnitHeaderLength: 4, formatDescriptionOut: &format)
+        }
+        var body = Data()
+        for nal in nals.dropFirst(full ? 3 : 2) { withUnsafeBytes(of: UInt32(nal.count).bigEndian) { body.append(contentsOf: $0) }; body.append(nal) }
+        var block: CMBlockBuffer?, size = body.count, session: VTDecompressionSession?
+        CMBlockBufferCreateWithMemoryBlock(allocator: nil, memoryBlock: nil, blockLength: size, blockAllocator: kCFAllocatorDefault, customBlockSource: nil, offsetToData: 0, dataLength: size, flags: 0, blockBufferOut: &block)
+        body.withUnsafeBytes { _ = CMBlockBufferReplaceDataBytes(with: $0.baseAddress!, blockBuffer: block!, offsetIntoDestination: 0, dataLength: size) }
+        CMSampleBufferCreateReady(allocator: nil, dataBuffer: block, formatDescription: format, sampleCount: 1, sampleTimingEntryCount: 0, sampleTimingArray: nil, sampleSizeEntryCount: 1, sampleSizeArray: &size, sampleBufferOut: &sample)
+        guard let format, let sample, VTDecompressionSessionCreate(allocator: nil, formatDescription: format, decoderSpecification: nil,
+            imageBufferAttributes: [kCVPixelBufferPixelFormatTypeKey: kCVPixelFormatType_32BGRA] as CFDictionary, outputCallback: nil, decompressionSessionOut: &session) == noErr, let session else { fail("line decoder") }
+        VTDecompressionSessionDecodeFrame(session, sampleBuffer: sample, flags: [], infoFlagsOut: nil) { _, _, image, _, _ in
+            guard let image, CVPixelBufferLockBaseAddress(image, .readOnly) == kCVReturnSuccess else { return }
+            let row = CVPixelBufferGetBaseAddress(image)!.advanced(by: 540 * CVPixelBufferGetBytesPerRow(image)).assumingMemoryBound(to: UInt8.self)
+            result = (700..<1050).reduce(0) { $0 + ($1 % 7 < 2 || $1 % 7 == 6 ? abs(Int(row[$1 * 4]) - ($1 % 7 == 0 ? 255 : 0)) : 0) } / 150
+            CVPixelBufferUnlockBaseAddress(image, .readOnly)
+        }
+        VTDecompressionSessionInvalidate(session)
+        return result
+    }
+    let plain = error(full: false), full = error(full: true)
+    guard full < 15, plain > 3 * full else { fail("blue lines are off by \(full) of 255 in full colours, \(plain) without") }
+    print("PASS blue lines one pixel wide are off by \(full) of 255 in full colours, \(plain) without")
+}
+
+// Known colours through HEVC in full colours must come back the same, with the right labels.
+private func checkFullColors(wide: Bool) {
+    guard MacHostH264Encoder.offersFullColor else { return }
+    let w = 1280, h = 720, colors: [[Int]] = [[126, 126, 126], [255, 255, 255], [16, 18, 24], [200, 80, 40], [30, 160, 90], [60, 90, 220], [250, 210, 60], [180, 60, 170]]
+    var buffer: CVPixelBuffer?
+    CVPixelBufferCreate(nil, w, h, kCVPixelFormatType_32BGRA, [kCVPixelBufferIOSurfacePropertiesKey: [:] as CFDictionary] as CFDictionary, &buffer)
+    guard let pb = buffer, CVPixelBufferLockBaseAddress(pb, []) == kCVReturnSuccess else { fail("colour buffer") }
+    for y in 0..<h {
+        let row = CVPixelBufferGetBaseAddress(pb)!.advanced(by: y * CVPixelBufferGetBytesPerRow(pb)).assumingMemoryBound(to: UInt32.self)
+        for x in 0..<w { let c = colors[x / 160]; row[x] = 0xFF00_0000 | UInt32(c[0]) << 16 | UInt32(c[1]) << 8 | UInt32(c[2]) }
+    }
+    CVPixelBufferUnlockBaseAddress(pb, [])
+    CVBufferSetAttachment(pb, kCVImageBufferCGColorSpaceKey, CGColorSpace(name: wide ? CGColorSpace.displayP3 : CGColorSpace.sRGB)!, .shouldPropagate)
+    var stream: Data?
+    let encoder = MacHostH264Encoder(width: Int32(w), height: Int32(h), fps: 60, bitrate: 9_000_000, quality: 0.62, wideColor: wide, fullColor: true) { data, _ in stream = data }
+    encoder.encode(pb, pts: .zero)
+    encoder.stop()
+    guard let bytes = stream else { fail("no colours") }
+    let (seen, tags) = Decoder().decode(Data([3]) + bytes) { image, _ in
+        let row = CVPixelBufferGetBaseAddress(image)!.advanced(by: 360 * CVPixelBufferGetBytesPerRow(image)).assumingMemoryBound(to: UInt8.self)
+        return (colors.indices.map { i in [2, 1, 0].map { Int(row[(i * 160 + 80) * 4 + $0]) } },
+                [kCVImageBufferColorPrimariesKey, kCVImageBufferTransferFunctionKey].map { CVBufferCopyAttachment(image, $0, nil) as? String ?? "none" })
+    }
+    let worst = zip(colors, seen).flatMap { zip($0, $1).map { abs($0 - $1) } }.max()!
+    let expected = [wide ? kCVImageBufferColorPrimaries_P3_D65 : kCVImageBufferColorPrimaries_ITU_R_709_2, kCVImageBufferTransferFunction_sRGB].map { $0 as String }
+    guard worst <= 3, tags == expected else { fail("\(colors) became \(seen), labels \(tags)") }
+    print("PASS \(wide ? "Display P3" : "sRGB") colours survive in full colours, off by at most \(worst) of 255")
+}
+
+private func split(_ bytes: Data) -> [Data] {
+    let prefix = Data([0, 0, 0, 1])
+    var nals: [Data] = [], start = prefix.count
+    while start < bytes.count {
+        let end = bytes.range(of: prefix, in: start..<bytes.count)?.lowerBound ?? bytes.count
+        nals.append(bytes.subdata(in: start..<end)); start = end + prefix.count
+    }
+    return nals
+}
+
 @main
 struct EncoderSmoke {
     static func main() {
@@ -113,5 +209,8 @@ struct EncoderSmoke {
         }
         checkColor(wide: false)
         checkColor(wide: true)
+        checkFineColor()
+        checkFullColors(wide: false)
+        checkFullColors(wide: true)
     }
 }

@@ -95,10 +95,12 @@ private struct Samples {
                 return t.isFinite && t >= 0
             }) else { fail("missing valid video measurement \(timing)") }
         }
-        let initial = Int(hostTierBitrate(tier: 1, isWan: false)) / 1000
-        guard let minimum = metrics.map(\.targetKbps).min(), (1..<initial).contains(minimum),
-              metrics.contains(where: { $0.replaced > 0 }) else { fail("no bitrate adaptation to frame replacement") }
-        print("PASS host timings and adaptive target \(initial) → \(minimum) kbps")
+        // Pictures are left out, not made coarser: see SteadyQuality and narrow_link.sh, which measures how clear they are.
+        guard metrics.contains(where: { $0.replaced > 0 }) else { fail("no picture made way for a newer one") }
+        // The host reports what it has really sent in a second, not a target.
+        let sent = video.reduce(0) { $0 + $1.count }, most = metrics.map(\.targetKbps).max() ?? 0
+        guard most > 0, most <= sent * 8 / 1000 + 1 else { fail("reports \(most) kbps for \(sent) bytes") }
+        print("PASS host timings, pictures left out while the link is busy, and at most \(most) kbps sent")
         #endif
     }
 }

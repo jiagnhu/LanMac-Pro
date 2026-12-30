@@ -246,3 +246,33 @@ final class SystemGestures {
         }
     }
 }
+
+// The mouse for games. They turn the view by how far it has moved and hold the pointer in place, so there are
+// no positions here, and what waits to be sent is added up: nothing of a movement may be lost.
+enum GameMouse: Equatable {
+    case move(dx: Int16, dy: Int16) // points, down is positive
+    case button(UInt8, down: Bool) // 0 left, 1 right, 2 middle, and the others as macOS counts them
+
+    var payload: Data {
+        switch self {
+        case .move(let dx, let dy):
+            let x = UInt16(bitPattern: dx), y = UInt16(bitPattern: dy)
+            return Data([0, UInt8(x >> 8), UInt8(x & 255), UInt8(y >> 8), UInt8(y & 255)])
+        case .button(let button, let down): return Data([1, button, down ? 1 : 0])
+        }
+    }
+    init?(payload: Data) {
+        let p = [UInt8](payload)
+        if p.count == 5, p[0] == 0 {
+            self = .move(dx: Int16(bitPattern: UInt16(p[1]) << 8 | UInt16(p[2])), dy: Int16(bitPattern: UInt16(p[3]) << 8 | UInt16(p[4])))
+        } else if p.count == 3, p[0] == 1, p[1] < 32 { self = .button(p[1], down: p[2] != 0) } else { return nil }
+    }
+    private init(_ dx: Int16, _ dy: Int16) { self = .move(dx: dx, dy: dy) }
+
+    // Two movements in one, or nil if they must stay apart.
+    func adding(_ next: GameMouse) -> GameMouse? {
+        guard case .move(let ax, let ay) = self, case .move(let bx, let by) = next else { return nil }
+        let x = ax.addingReportingOverflow(bx), y = ay.addingReportingOverflow(by)
+        return x.overflow || y.overflow ? nil : GameMouse(x.partialValue, y.partialValue)
+    }
+}

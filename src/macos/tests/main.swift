@@ -357,13 +357,31 @@ check(!large.lostFeedback(at: 20), "a large picture on its way is not a lost con
 check(large.lostFeedback(at: 43), "but a dead one still ends")
 check(automaticStart(fast: false, wan: true) == 3 && startBitrate(2_600_000, wan: true, throughput: nil) == 300_000
     && startBitrate(2_600_000, wan: true, throughput: 150_000) == 127_500 && startBitrate(9_000_000, wan: false, throughput: nil) == 9_000_000, "begin small through the internet only")
-check([1, 5, 6].map { hostTierBitrate(tier: $0, isWan: true, own: true) } == [1, 5, 6].map { hostTierBitrate(tier: $0, isWan: false) } && automaticStart(fast: false, wan: true, own: true) == 1
-    && startBitrate(9_000_000, wan: true, throughput: nil, own: true) == 2_000_000, "an own relay carries what the local network does, and shows 1920 from the start")
-check(automaticStep(from: 1, down: true, fast: false, own: true) == nil && automaticStep(from: 3, down: true, fast: false, own: true) == nil, "and never less")
-check(automaticStep(from: 1, down: false, fast: false, own: true) == 5 && automaticStep(from: 5, down: true, fast: false, own: true) == 1
-    && automaticMayClimb(to: 5, throughput: 7_400_000) && !automaticMayClimb(to: 5, throughput: 4_000_000), "but 2560 if there is room for it")
-check(!isCongested(dropped: 24, sent: 36, delayed: false, own: true) && isCongested(dropped: 40, sent: 12, delayed: false, own: true)
-    && isCongested(dropped: 0, sent: 60, delayed: true, own: true) && isCongested(dropped: 12, sent: 48, delayed: false, own: false), "36 pictures a second are enough to stay there")
+check([1, 5, 6].map { hostTierBitrate(tier: $0, isWan: true, own: true) } == [1, 5, 6].map { hostTierBitrate(tier: $0, isWan: false) } && automaticStart(fast: false, wan: true, own: true) == 6
+    && startBitrate(9_000_000, wan: true, throughput: nil, own: true) == 2_000_000, "an own relay carries what the local network does, and shows every pixel from the start")
+let relaySteps = [(6, 7_400_000.0, true), (6, 2_000_000, true), (6, 2_000_000, false), (1, 7_400_000, true), (1, 3_500_000, true), (1, 1_000_000, true), (3, 9_000_000, false)].map { ownRelayStep(from: UInt8($0.0), throughput: $0.1, isLimit: $0.2) }
+check(relaySteps == [nil, 1, nil, 6, nil, nil, 6] && ownRelayStep(from: 6, throughput: nil, isLimit: false) == nil, "only a narrow relay gets less, and never below 1920")
+check(!isCongested(dropped: 24, sent: 36, delayed: false, steady: true) && isCongested(dropped: 40, sent: 12, delayed: false, steady: true)
+    && isCongested(dropped: 0, sent: 60, delayed: true, steady: true) && isCongested(dropped: 12, sent: 48, delayed: false, steady: false), "36 pictures a second are enough to stay there")
+
+// Every picture is equally clear
+var steady = SteadyQuality(width: 3024)
+check(steady.value == 0.55 && SteadyQuality(width: 1920).value == 0.6 && SteadyQuality(width: 1220, small: true).value == 0.5, "how clear")
+check(SteadyQuality(width: 3024, fullColor: true).value == 0.62 && SteadyQuality(width: 3024, fullColor: true, direct: true).value == 0.8, "clearer in full colours")
+func half(_ sent: Int, _ replaced: Int, _ times: Int = 1) { for _ in 0..<times { steady.adapt(sent: sent, replaced: replaced) } }
+half(18, 12, 20); half(1, 0, 20); half(0, 0, 20); half(4, 2, 20)
+check(steady.value == steady.clear, "scrolling at 36 a second and typing leave it as it is")
+half(3, 27, 2); half(1, 0); half(3, 27, 2)
+check(steady.value == steady.clear, "and so do other pages, however large")
+steady.arrived(at: 5); steady.sent(again: false)
+check(steady.delay(at: 9) == nil, "nothing is sent twice")
+half(1, 0); half(3, 27, 5)
+check(steady.value < 0.41 && steady.value > 0.39, "a video that hardly gets through is coarser")
+half(3, 27, 30); check(steady.value == SteadyQuality.least, "within limits")
+steady.arrived(at: 20); steady.sent(again: false)
+check(abs(steady.delay(at: 20.1)! - 0.2) < 0.001 && steady.delay(at: 21) == 0, "and clear again when it stops")
+steady.sent(again: true); check(steady.delay(at: 22) == nil && steady.value == steady.clear, "with a single picture")
+half(3, 27, 4); half(20, 1, 9); check(steady.value == steady.clear, "or when the link carries more again")
 
 // A picture that stands still. size: what a repeat costs, given how many there have been.
 func standStill(_ still: inout StillPicture, from start: TimeInterval, size: (Int) -> Int) -> (repeats: Int, bytes: Int, first: Double?) {
@@ -522,6 +540,20 @@ _ = midway.handle(motion: 1, phase: 1, progress: 0, velocity: 0, forwarding: tru
 check(midway.handle(motion: 1, phase: 2, progress: 0, velocity: 0, forwarding: false).0 == .hold && midway.handle(motion: 1, phase: 4, progress: 0, velocity: 0, forwarding: false).0 == .close, "a gesture stays where it began")
 let gestureHost = HostControlStatus(canPost: true, accessibility: true, virtual: false, main: true, clicks: 7, sharp: true, gestures: true)
 check(HostControlStatus(payload: gestureHost.payload) == gestureHost && HostControlStatus(payload: sharpHost.payload)?.gestures == false, "older hosts do not offer gestures")
+let gameHost = HostControlStatus(canPost: true, accessibility: true, virtual: false, main: true, clicks: 7, sharp: true, gestures: true, gameMouse: true, fullColor: true)
+check(HostControlStatus(payload: gameHost.payload) == gameHost && gameHost.payload.count == 4, "a host offers the game mouse and full colours")
+let olderHost = HostControlStatus(payload: gestureHost.payload)
+check(olderHost?.gameMouse == false && olderHost?.fullColor == false, "older hosts offer neither")
+
+// The mouse for games
+for step in [GameMouse.move(dx: 0, dy: 0), .move(dx: -1, dy: 300), .move(dx: .min, dy: .max), .button(0, down: true), .button(4, down: false)] {
+    check(GameMouse(payload: step.payload) == step, "\(step) survives the way")
+}
+for bad in [Data(), Data([0]), Data([0, 1, 2, 3]), Data([1, 0]), Data([1, 32, 1]), Data([2, 0, 0, 0, 0])] { check(GameMouse(payload: bad) == nil, "no movement \([UInt8](bad))") }
+check(GameMouse(payload: Data([9]) + GameMouse.move(dx: 5, dy: 6).payload.dropFirst()) == nil && GameMouse(payload: (Data([7]) + GameMouse.move(dx: 5, dy: 6).payload).dropFirst()) == .move(dx: 5, dy: 6), "also from the middle of a packet")
+check(GameMouse.move(dx: 5, dy: -6).adding(.move(dx: -7, dy: -1)) == .move(dx: -2, dy: -7), "waiting movements are added up")
+check(GameMouse.move(dx: 32000, dy: 0).adding(.move(dx: 1000, dy: 0)) == nil, "but none is cut off")
+check(GameMouse.move(dx: 1, dy: 1).adding(.button(0, down: true)) == nil && GameMouse.button(0, down: true).adding(.move(dx: 1, dy: 1)) == nil && GameMouse.button(0, down: true).adding(.button(0, down: false)) == nil, "and never past a click")
 
 // Connecting again
 var policy = ReconnectPolicy()

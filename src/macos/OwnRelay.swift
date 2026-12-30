@@ -113,8 +113,8 @@ struct RelayServer: Codable, Equatable {
 // Measured with a page of text and a photo, see narrow_link.sh.
 func relayVerdict(mbps: Double) -> String {
     let much = mbps >= 100 ? "100 Mbps 以上" : "约 \(mbps < 10 ? String(format: "%.1f", mbps) : "\(Int(mbps))") Mbps"
-    if mbps < 3 { return "带宽\(much)，偏低：1920 画质下切换窗口会明显停顿。" }
-    return "带宽\(much)，" + (mbps < 10 ? "够 1920 使用，切换整个窗口时可能停顿不到一秒。" : "1920 画质很充裕。")
+    if mbps < 3 { return "带宽\(much)，偏低：会用 1920 画质，切换整个窗口时要停顿一秒以上。" }
+    return "带宽\(much)，" + (mbps < 10 ? "够原生画质使用，切换整个窗口时可能停顿不到一秒。" : "原生画质很充裕。")
 }
 
 // What to tell the user about the words of ssh.

@@ -310,7 +310,7 @@ extension UnifiedAppController {
             check(alert.labels.first == "阿里云  ·  127.0.0.1:\(port)" && alert.views(NSButton.self).map(\.title) == ["检测", "删除"], "it is there: \(alert.labels)")
             return 1001 // 检测
         }, busy, { alert in
-            check(alert.messageText == "中继「阿里云」正常" && alert.informativeText.contains("1920 画质很充裕"), "works: \(alert.informativeText)")
+            check(alert.messageText == "中继「阿里云」正常" && alert.informativeText.contains("原生画质很充裕"), "works: \(alert.informativeText)")
             self.shot("relay-tried", of: alert)
             return 1
         }, { _ in 1 }]

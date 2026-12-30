@@ -11,8 +11,20 @@ private func fail(_ why: String) -> Never {
 }
 
 // A small, high-contrast alternating red/blue square on a fixed NV12 gray background.
-private func pattern(_ width: Int, _ height: Int, red: Bool) -> CVPixelBuffer {
+private func pattern(_ width: Int, _ height: Int, red: Bool, full: Bool = false) -> CVPixelBuffer {
     var result: CVPixelBuffer?
+    if full { // the same in BGRA
+        let attrs = [kCVPixelBufferIOSurfacePropertiesKey: [:] as CFDictionary] as CFDictionary
+        guard CVPixelBufferCreate(nil, width, height, kCVPixelFormatType_32BGRA, attrs, &result) == kCVReturnSuccess, let pb = result,
+              CVPixelBufferLockBaseAddress(pb, []) == kCVReturnSuccess else { fail("BGRA") }
+        defer { CVPixelBufferUnlockBaseAddress(pb, []) }
+        let d = height / 6
+        for y in 0..<height {
+            let row = CVPixelBufferGetBaseAddress(pb)!.advanced(by: y * CVPixelBufferGetBytesPerRow(pb)).assumingMemoryBound(to: UInt32.self)
+            for x in 0..<width { row[x] = abs(x - width / 2) < d && abs(y - height / 2) < d ? (red ? 0xFFFF_0000 : 0xFF00_00FF) : 0xFF56_5656 }
+        }
+        return pb
+    }
     let attrs = [kCVPixelBufferIOSurfacePropertiesKey: [:] as CFDictionary] as CFDictionary
     let status = CVPixelBufferCreate(nil, width, height, kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange, attrs, &result)
     guard status == kCVReturnSuccess, let pb = result, CVPixelBufferLockBaseAddress(pb, []) == kCVReturnSuccess else { fail("NV12 \(status)") }
@@ -100,6 +112,10 @@ private final class Loopback {
             let base = CVPixelBufferGetBaseAddressOfPlane(pb, 1)!.assumingMemoryBound(to: UInt8.self)
             let i = h / 4 * CVPixelBufferGetBytesPerRowOfPlane(pb, 1) + ((w / 2) & ~1)
             return Int(base[i+1]) - Int(base[i])
+        case kCVPixelFormatType_444YpCbCr8BiPlanarVideoRange, kCVPixelFormatType_444YpCbCr8BiPlanarFullRange:
+            let base = CVPixelBufferGetBaseAddressOfPlane(pb, 1)!.assumingMemoryBound(to: UInt8.self)
+            let i = h / 2 * CVPixelBufferGetBytesPerRowOfPlane(pb, 1) + w / 2 * 2
+            return Int(base[i+1]) - Int(base[i])
         default: fail("unexpected pixel format \(CVPixelBufferGetPixelFormatType(pb))")
         }
     }
@@ -127,13 +143,13 @@ private final class Loopback {
     // Block the main thread until every input has been consumed off-thread.
     // A renderer that queues a separate main task holding each frame will
     // display the entire burst instead of replacing its pending decoded frame.
-    private func blockWhileDecoding(_ packets: [Data]) -> Audit {
+    private func blockWhileDecoding(_ packets: [Data], hevc: Bool) -> Audit {
         let renderer = video.renderer
         _ = renderer.takePerformance()
         let audit = Audit(renderer), done = DispatchSemaphore(value: 0)
         DispatchQueue.global(qos: .userInitiated).async {
             for (index, packet) in packets.enumerated() {
-                audit.renderer.decodeAndDisplay(annexB: packet, onNeedKeyframe: {
+                audit.renderer.decodeAndDisplay(annexB: packet, hevc: hevc, onNeedKeyframe: {
                     fail("unexpected keyframe request")
                 }, onProcessed: {
                     audit.append(index)
@@ -145,8 +161,9 @@ private final class Loopback {
         return audit
     }
 
-    private func play(_ packets: [Data], in panel: NSPanel, red: Bool) async throws {
-        let audit = blockWhileDecoding(packets)
+    private func play(_ packets: [Data], hevc: Bool = false, in panel: NSPanel, red: Bool) async throws {
+        let audit = blockWhileDecoding(packets, hevc: hevc)
+        guard video.renderer.showsFullColor == hevc else { fail("wrong label") }
         // Allow the main queue to drain, then sample only our own video.
         try await Task.sleep(nanoseconds: 210_000_000)
         let metric = try await readCenter(panel) ?? 0
@@ -185,6 +202,14 @@ private final class Loopback {
         guard requests == 1, audit.indices == [0,1,2], video.renderer.takePerformance().skipped == 3
             else { fail("recovery requests or ACKs") }
         try await play([preview[0]], in: small, red: true)
+        guard MacHostH264Encoder.offersFullColor else { print("SKIP this Mac has no full colours"); return }
+        // The host goes over to full colours and back while the window is open.
+        let colors = packets(width: 1920, count: 12, full: true)
+        try await play(Array(colors.prefix(11)), hevc: true, in: small, red: true)
+        try await play([colors[11]], hevc: true, in: small, red: false)
+        try await play([preview[0]], in: small, red: true)
+        try await play([colors[0]], hevc: true, in: small, red: true)
+        print("PASS full colours and back")
     }
 }
 
@@ -197,18 +222,18 @@ private final class Audit: @unchecked Sendable {
     var indices: [Int] { lock.lock(); defer { lock.unlock() }; return values }
 }
 
-private func packets(width: Int, count: Int) -> [Data] {
+private func packets(width: Int, count: Int, full: Bool = false) -> [Data] {
     let height = width * 9 / 16
     let lock = NSLock()
     var encoded = [Data]()
-    let encoder = MacHostH264Encoder(width: Int32(width), height: Int32(height), fps: 60, bitrate: 9_000_000) { data, _ in
+    let encoder = MacHostH264Encoder(width: Int32(width), height: Int32(height), fps: 60, bitrate: 9_000_000, quality: full ? 0.6 : nil, fullColor: full) { data, _ in
         lock.lock()
         encoded.append(data)
         lock.unlock()
     }
     guard encoder.isReady else { fail("encoder unavailable") }
     for index in 0..<count {
-        encoder.encode(pattern(width, height, red: index % 2 == 0), pts: CMTime(value: Int64(index), timescale: 60))
+        encoder.encode(pattern(width, height, red: index % 2 == 0, full: full), pts: CMTime(value: Int64(index), timescale: 60))
     }
     encoder.stop()
     lock.lock()

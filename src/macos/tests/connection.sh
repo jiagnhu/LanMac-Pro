@@ -23,6 +23,7 @@ sed -e '/^final class TechPillButton/,$d' \
     -e 's/LinkMemory()/LinkMemory(store: testStore)/' \
     -e 's/ScreenLock\.lock()/testLock()/; s/injector\.triggerRemoteSystemAction(0)/_ = testLock()/; s/ScreenLock\.isLocked/testLocked/' \
     -e 's/^            self.installInputGuardOnMain()$//' -e 's/w.alphaValue = 1.0/w.alphaValue = 0.01/' \
+    -e 's/canEndShield: Bool { AXIsProcessTrusted() }/canEndShield: Bool { testCanEnd }/' \
     -e 's/sound?\.play(payload)/soundPackets += 1; &/' \
     -e 's/ClipboardFiles.moveToDownloads(urls)/ClipboardFiles.moveToDownloads(urls, folder: testFolder.appendingPathComponent("Downloads"))/' \
     -e 's/NSPasteboard\.general/hostBoard/g' LanDeskMac.swift > "$dir/main.swift"
@@ -39,6 +40,7 @@ if grep -Eq '^ +self.installInputGuardOnMain|alphaValue = 1' "$dir/main.swift"; 
 grep -q 'try await testFilter(display)' "$dir/main.swift"
 grep -q 'testGestures.append(step)' "$dir/main.swift"
 grep -q 'testMouse.append(step)' "$dir/main.swift"
+grep -q 'canEndShield: Bool { testCanEnd }' "$dir/main.swift"
 grep -q 'return (testPart != "screens"' "$dir/main.swift"
 if grep -Eq 'injector\.handleMouse(Move|Btn)' "$dir/main.swift"; then echo "Refusing to move the mouse of this Mac" >&2; exit 1; fi
 if grep -q '\.general' "$dir/FileExchange.swift"; then echo "Refusing to use the real clipboard" >&2; exit 1; fi
@@ -80,7 +82,7 @@ with wave.open(sys.argv[1], "wb") as f:
     f.writeframes(b"".join(struct.pack("<h", round(33 * math.sin(2 * math.pi * 1000 * n / 48000))) for n in range(48000 * 5)))
 PY
 port=47900
-for part in ${LANMAC_TEST_PARTS:-chain 1 2 3 4 screens relay}; do run "$part" "$port"; port=$((port + 10)); done
+for part in ${LANMAC_TEST_PARTS:-chain 1 2 3 4 privacy screens relay}; do run "$part" "$port"; port=$((port + 10)); done
 grep -hE 'PASS|FAIL|failed|stopped|Fatal' "$dir"/work-*/log || true
 if grep -q FAIL "$dir"/work-*/log; then
     if [ -n "${LANMAC_TEST_LOGS:-}" ]; then cat "$dir"/work-*/log "$dir"/work-*/sshd.log > "$LANMAC_TEST_LOGS" 2>/dev/null || true; fi

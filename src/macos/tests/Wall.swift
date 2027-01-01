@@ -126,14 +126,14 @@ extension UnifiedAppController {
 
         answers = [{ alert in
             let form = form(alert)
-            check(form.style == PrivacyStyle() && form.keys.title.contains("⌃⌥ esc") && form.locks.state == .on, "starts with the usual look")
+            check(form.style == PrivacyStyle() && form.keys.title.contains("⌃⌥ esc") && form.locks.state == .on && form.automatic.state == .on && form.mottos.state == .on, "starts with the usual look")
             self.shot("privacy", of: alert)
             type(form.title, "请勿触碰"); type(form.text, "")
             form.take(0x23, .maskCommand, "p")
             check(form.note.stringValue.contains("至少两个") && form.style.keyCode == 0x35, "one modifier is too little")
             form.take(0x23, [.maskShift, .maskCommand, .maskAlphaShift], "p")
             check(form.note.stringValue.isEmpty && form.keys.title.contains("⇧⌘ P") && form.style.title == "请勿触碰", "other keys")
-            form.locks.state = .off; form.background.selectItem(at: 1); form.changed()
+            form.locks.state = .off; form.automatic.state = .off; form.mottos.state = .off; form.background.selectItem(at: 1); form.changed()
             return 1
         }, { alert in
             let form = form(alert)
@@ -145,14 +145,14 @@ extension UnifiedAppController {
         }]
         menuPrivacySettings()
         var style = PrivacyStyle.load()
-        check(answers.isEmpty && style.title == "请勿触碰" && style.text.isEmpty && style.keys == ["⇧ shift", "⌘ command", "P"] && !style.locks && style.usesPicture, "saved, \(style)")
+        check(answers.isEmpty && style.title == "请勿触碰" && style.text.isEmpty && style.keys == ["⇧ shift", "⌘ command", "P"] && !style.locks && !style.isAutomatic && !style.showsMotto && style.usesPicture, "saved, \(style)")
         check(style.picture.map { $0.representations[0].pixelsWide } == 3840, "with a picture that is not larger than needed")
 
         answers = [{ alert in form(alert).locks.state = .on; form(alert).changed(); return 2 }]
         menuPrivacySettings(); check(PrivacyStyle.load() == style, "cancelled")
         answers = [{ _ in 3 }, { alert in check(form(alert).style == PrivacyStyle(), "the usual look again"); type(form(alert).title, "  "); return 1 }]
         menuPrivacySettings()
-        style = .load(); check(answers.isEmpty && style == PrivacyStyle() && style.locks, "never without a title")
+        style = .load(); check(answers.isEmpty && style == PrivacyStyle() && style.locks && style.isAutomatic && style.showsMotto, "never without a title")
     }
 
     // A computer with two screens, as if it were connected

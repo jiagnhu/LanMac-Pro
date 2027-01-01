@@ -6,6 +6,11 @@ let testStore = UserDefaults(suiteName: "lanmac.test.\(getpid())")!
 var testSound: UInt8 = 0, soundPackets = 0, testFullColor = false, testMouse: [GameMouse] = []
 var testGestures: [TrackpadGesture] = [] // instead of moving anything on this Mac
 var testPoints: [(what: String, at: CGPoint)] = []
+var testCanEnd = true // whether this Mac has the permission to control it
+private func opensByItself(_ on: Bool) { // only in this process
+    var style = PrivacyStyle(); style.isAutomatic = on
+    UserDefaults.standard.register(defaults: [PrivacyStyle.key: try! JSONEncoder().encode(style)])
+}
 let testPart = ProcessInfo.processInfo.environment["LANMAC_TEST_PART"] ?? ""
 extension MacInputInjector { fileprivate func testPlace(_ x: UInt16, _ y: UInt16) -> CGPoint { mapPoint(x, y) } }
 func testMove(_ i: MacInputInjector, _ x: UInt16, _ y: UInt16) { testPoints.append(("move", i.testPlace(x, y))) }
@@ -21,11 +26,17 @@ func testLock() -> Bool { DispatchQueue.main.async { testLocks += 1; DispatchQue
 extension MacHostSession {
     fileprivate func endPrivacy() { privacyShield.triggerLocalDismiss() }
     fileprivate var showsPrivacy: Bool { privacyShield.isActive && privacyShield.coversScreens }
+    fileprivate var motto: String { privacyShield.motto }
+    fileprivate func loseShield() { privacyShield.disable() }
+    fileprivate func unlocked() { checkShield() }
     fileprivate var others: [UInt32: MacHostSession] { locked { sides } }
     fileprivate var leavesOut: Bool { locked { !excludedShieldWindows.isEmpty } }
 }
 extension MacHostServer {
     func testEndPrivacy() { activeSession!.endPrivacy() }
+    func testMotto() -> String { activeSession!.motto }
+    func testLoseShield() { activeSession!.loseShield() }
+    func testUnlocked() { activeSession!.unlocked() }
     func testShows() -> Bool { activeSession!.showsPrivacy }
     func testSides() -> [UInt32] { activeSession.map { Array($0.others.keys) } ?? [] }
     func testLeavesOut() -> Bool { ([activeSession!] + activeSession!.others.values).allSatisfy(\.leavesOut) }
@@ -193,6 +204,7 @@ private func run() throws {
     let one = viewer("one")
 
     let part = ProcessInfo.processInfo.environment["LANMAC_TEST_PART"] ?? ""
+    opensByItself(part == "screens" || part == "privacy")
     if part == "chain" { // who may control whom. Needs no permission.
         func hello(_ chain: Data) -> (PacketChannel, UInt8, String) {
             let fd = connectTcp("127.0.0.1", port: DEFAULT_PORT)
@@ -300,6 +312,73 @@ private func run() throws {
         pass(String(format: "a chosen relay is the only way, back %.1f s after the server", again))
         return
     }
+    if part == "privacy" { // opens with every connection
+        func notes() -> [String] { main { one.popoutController!.notes } }
+        func stays(_ on: Bool, _ why: String) { usleep(1_500_000); check(main { one.remotePrivacyActive == on && server.testShows() == on }, why) }
+        let on = "隐私屏已打开：对方屏幕上的内容已隐藏"
+        main { one.connectWithPin(pin) }
+        wait("connect") { one.connected }
+        let first = wait("no privacy screen by itself") { main { one.remotePrivacyActive } }
+        check(main { server.testShows() } && notes() == [on], "told once, \(notes())")
+        picture(one)
+        let motto = main { server.testMotto() }
+        check(Motto.all.contains(motto), "no motto")
+        proxy.cut(); restored(one, 8)
+        wait("the privacy screen is gone after a lost connection") { main { one.remotePrivacyActive } }
+        picture(one)
+        check(main { server.testMotto() } != motto && Motto.all.contains(main { server.testMotto() }), "another motto")
+        pass(String(format: "the privacy screen opens by itself after %.1f s, also after a lost connection, with another motto", first))
+
+        main { server.testLoseShield() }
+        main { server.testUnlocked() }
+        wait("not after unlocking the Mac") { main { server.testShows() } }
+        main { one.togglePrivacyShield() }
+        wait("the privacy screen stays") { main { !one.remotePrivacyActive } }
+        main { server.testUnlocked() }
+        stays(false, "closed by the viewer, and back after unlocking")
+        proxy.cut(); restored(one, 8); picture(one)
+        stays(false, "closed by the viewer, and back after a lost connection")
+        main { one.disconnectToStandby() }
+        wait("still controlled") { !server.isBeingControlled }
+        main { one.connectWithPin(pin) }
+        wait("not with the next connection") { main { one.remotePrivacyActive } }
+        pass("closed by the viewer it stays closed, until the next connection")
+
+        main { server.testEndPrivacy() }
+        wait("nobody can end it") { main { !one.remotePrivacyActive } }
+        check(testLocks == 1 && testLocked, "locked first")
+        testLocked = false
+        main { server.testUnlocked() }
+        proxy.cut(); restored(one, 8)
+        stays(false, "ended at the controlled Mac, and back by itself")
+        main { one.togglePrivacyShield() }
+        wait("not when asked for") { main { one.remotePrivacyActive } }
+        proxy.cut(); restored(one, 8)
+        wait("not after a lost connection") { main { one.remotePrivacyActive } }
+        pass("ended at the controlled Mac it stays away, until the viewer asks for it")
+
+        main { one.disconnectToStandby() }; wait("still controlled") { !server.isBeingControlled }
+        testCanEnd = false
+        main { one.connectWithPin(pin) }; wait("connect") { one.connected }
+        wait("not told that it is missing") { notes().last?.hasPrefix("对方的隐私屏没能自动打开") == true }
+        stays(false, "on a Mac where nobody could end it")
+        testCanEnd = true
+        main { one.disconnectToStandby() }; wait("still controlled") { !server.isBeingControlled }
+        opensByItself(false)
+        let before = notes().count
+        main { one.connectWithPin(pin) }; wait("connect") { one.connected }; picture(one)
+        stays(false, "although it should not open by itself")
+        check(notes().count == before, "nothing to tell, \(notes())")
+        main { one.togglePrivacyShield() }
+        wait("not when asked for") { main { one.remotePrivacyActive } }
+        main { one.disconnectToStandby() }; wait("still controlled") { !server.isBeingControlled }
+        // macOS keeps the first window of a process, also when it is closed. There were eight more.
+        sleep(1)
+        let left = main { NSApp.windows.filter { $0 is PrivacyShieldWindow } }
+        check(main { !left.contains(where: \.isVisible) } && left.count <= 1, "\(left.count) windows left behind")
+        pass("not without the permission to end it, which the viewer is told, and not if it is turned off")
+        return
+    }
     if part == "screens" { // a computer with two, each in a window of its own
         var displays: [LMVirtualDisplay?] = []
         func plugIn() -> LMVirtualDisplay? { autoreleasepool { LMVirtualDisplay.create() } } // or it would outlive its owner
@@ -337,11 +416,10 @@ private func run() throws {
         check(testPoints.map(\.what) == ["down", "move", "move", "up", "move"] && testPoints.map(\.at) == ends, "dragged from one screen to the other: \(testPoints) instead of \(ends)")
         pass("dragging goes on from one screen to the other")
 
-        main { other.togglePrivacyShield() } // in the window of either screen
-        wait("no privacy screen") { main { one.remotePrivacyActive } }
+        wait("no privacy screen by itself") { main { one.remotePrivacyActive } }
         check(main { server.testShows() } && server.testLeavesOut(), "left out of both pictures")
         picture(one); picture(side()!)
-        main { other.togglePrivacyShield() }
+        main { other.togglePrivacyShield() } // in the window of either screen
         wait("the privacy screen stays") { main { !one.remotePrivacyActive } }
         pass("the privacy screen covers both, and both can still be seen from here")
 

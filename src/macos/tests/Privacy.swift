@@ -11,16 +11,29 @@ private let shield = MacPrivacyShield(lock: { second in
     asked.append(second)
     if locks == .atOnce || locks == .secondWay && second { DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) { isLocked = true } }
 }, isLocked: { isLocked })
+private var motto = "" // of the last time
 private var dismissed = 0, seen: [Weak] = [], rounds = 0
 private func pause(_ seconds: Double) async { try? await Task.sleep(nanoseconds: UInt64(seconds * 1e9)) }
 @MainActor private func views() -> [PrivacyShieldView] { app.windows.filter { $0 is PrivacyShieldWindow && $0.isVisible }.compactMap { $0.contentView as? PrivacyShieldView } }
 @MainActor private func on() {
     isLocked = false; asked = []; rounds += 1
+    let isNew = views().isEmpty, before = motto
     let ids = shield.prepareHiddenWindows { DispatchQueue.main.async { dismissed += 1 } }
     check(ids.count == NSScreen.screens.count && !ids.isEmpty, "windows for every screen")
     seen += app.windows.filter { ids.contains(CGWindowID($0.windowNumber)) }.map(Weak.init)
     shield.revealAndGuard()
     check(shield.isActive, "active")
+    motto = shield.motto
+    check(Motto.all.contains(motto) && (motto != before) == isNew && views().allSatisfy { $0.motto == motto }, "a new one each time, the same on every screen: \(motto) after \(before)")
+}
+
+// The mottos
+do {
+    check(Set(Motto.all).count == Motto.all.count && Motto.all.count >= 40, "many, and none twice")
+    check(Motto.all.allSatisfy { (4...24).contains($0.count) && $0.trimmingCharacters(in: .whitespacesAndNewlines) == $0 }, "short enough for one line")
+    var last: String?, drawn = Set<String>()
+    for _ in 0..<2000 { let next = Motto.next(after: last); check(next != last, "never the same twice in a row"); last = next; drawn.insert(next) }
+    check(drawn.count == Motto.all.count, "each has its turn")
 }
 
 // How it is ended and what it looks like
@@ -39,6 +52,10 @@ do {
     check(PrivacyStyle.load() == PrivacyStyle(), "never without keys that end it")
     UserDefaults.standard.set(Data("nonsense".utf8), forKey: PrivacyStyle.key)
     check(PrivacyStyle.load() == PrivacyStyle(), "damaged settings")
+    // as 5.4 and 5.5 have saved it
+    UserDefaults.standard.set(Data(#"{"title":"请勿触碰","text":"","color":1056816,"usesPicture":false,"keyCode":35,"keyName":"P","flags":1179648,"locks":false}"#.utf8), forKey: PrivacyStyle.key)
+    let old = PrivacyStyle.load()
+    check(old.title == "请勿触碰" && old.text.isEmpty && old.color == 0x102030 && old.keys == ["⇧ shift", "⌘ command", "P"] && !old.locks && old.isAutomatic && old.showsMotto, "settings of an older version, \(old)")
     PrivacyStyle().save()
     check(UserDefaults.standard.data(forKey: PrivacyStyle.key) == nil, "the usual look needs no settings")
 }
@@ -77,7 +94,7 @@ Task { @MainActor in
     await pause(0.8); check(!shield.isActive, "and gone after it")
 
     on()
-    var style = PrivacyStyle(); style.locks = false; style.color = 0x203040; style.save()
+    var style = PrivacyStyle(); style.locks = false; style.color = 0x203040; style.showsMotto = false; style.save()
     check(views().allSatisfy { $0.style == style } && shield.style == style, "changed while it is on")
     let before = dismissed
     shield.triggerLocalDismiss(); await pause(0.1)

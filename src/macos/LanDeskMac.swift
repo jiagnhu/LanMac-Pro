@@ -912,6 +912,18 @@ struct PrivacyStyle: Codable, Equatable {
     var color: UInt32 = 0x070B12, usesPicture = false
     var keyCode: UInt16 = 0x35, keyName = "esc", flags = CGEventFlags([.maskControl, .maskAlternate]).rawValue
     var locks = true
+    var isAutomatic = true, showsMotto = true // since 5.6: opens with every connection, and has a few good words
+
+    init() {}
+    // What older versions have saved lacks the newer settings. The rest of it is kept.
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        title = try c.decodeIfPresent(String.self, forKey: .title) ?? title; text = try c.decodeIfPresent(String.self, forKey: .text) ?? text
+        color = try c.decodeIfPresent(UInt32.self, forKey: .color) ?? color; usesPicture = try c.decodeIfPresent(Bool.self, forKey: .usesPicture) ?? usesPicture
+        keyCode = try c.decodeIfPresent(UInt16.self, forKey: .keyCode) ?? keyCode; keyName = try c.decodeIfPresent(String.self, forKey: .keyName) ?? keyName
+        flags = try c.decodeIfPresent(UInt64.self, forKey: .flags) ?? flags; locks = try c.decodeIfPresent(Bool.self, forKey: .locks) ?? locks
+        isAutomatic = try c.decodeIfPresent(Bool.self, forKey: .isAutomatic) ?? isAutomatic; showsMotto = try c.decodeIfPresent(Bool.self, forKey: .showsMotto) ?? showsMotto
+    }
 
     static func load(from store: UserDefaults = .standard) -> PrivacyStyle {
         guard let data = store.data(forKey: key), let style = try? JSONDecoder().decode(PrivacyStyle.self, from: data),
@@ -944,8 +956,27 @@ struct PrivacyStyle: Codable, Equatable {
     }
 }
 
+// Another one each time that the privacy screen opens, for whoever sits in front of it.
+enum Motto {
+    static let all = [
+        "千里之行，始于足下", "天行健，君子以自强不息", "路虽远，行则将至；事虽难，做则必成", "不积跬步，无以至千里",
+        "长风破浪会有时，直挂云帆济沧海", "山重水复疑无路，柳暗花明又一村", "会当凌绝顶，一览众山小", "欲穷千里目，更上一层楼",
+        "宝剑锋从磨砺出，梅花香自苦寒来", "有志者，事竟成", "海纳百川，有容乃大", "博观而约取，厚积而薄发",
+        "沉舟侧畔千帆过，病树前头万木春", "莫愁前路无知己，天下谁人不识君", "千淘万漉虽辛苦，吹尽狂沙始到金", "锲而不舍，金石可镂",
+        "苟日新，日日新，又日新", "知者行之始，行者知之成", "为者常成，行者常至", "天生我材必有用", "绳锯木断，水滴石穿",
+        "业精于勤，行成于思", "莫道桑榆晚，为霞尚满天", "精诚所至，金石为开",
+        "把今天做好，就是对明天最好的准备", "方向对了，就不怕路远", "心中有光，脚下有路", "今天的努力，是明天的底气",
+        "先完成，再完美", "越努力，越幸运", "做难而正确的事", "每一次重新开始，都算数", "专注当下，未来自来",
+        "办法总比困难多", "你走过的每一步，都算数", "星光不问赶路人，时光不负有心人", "保持热爱，奔赴山海", "慢慢来，也很快",
+        "认真做好每件小事，大事自然会来", "每天进步一点点，时间会给你答案", "相信自己，你比想象中更强大", "乐观的人，总能看到下一个机会",
+        "风雨之后，总有晴天", "最好的时机，就是现在", "好好休息，也是一种前进", "微笑面对今天，明天会更好", "坚持下去，答案就在路上", "愿你眼里有光，心中有爱",
+    ]
+    static func next(after last: String?) -> String { all.filter { $0 != last }.randomElement()! }
+}
+
 private final class PrivacyShieldView: NSView {
     var style = PrivacyStyle() { didSet { needsDisplay = true } }
+    var motto = "" { didSet { needsDisplay = true } }
     var picture: NSImage? { didSet { needsDisplay = true } }
     var lockFailed = false { didSet { needsDisplay = true } }
 
@@ -963,8 +994,9 @@ private final class PrivacyShieldView: NSView {
             NSGraphicsContext.restoreGraphicsState()
         }
 
-        let scale = min(1, bounds.width * 0.9 / 760)
-        let card = NSRect(x: bounds.midX - 380 * scale, y: bounds.midY - 195 * scale, width: 760 * scale, height: 390 * scale), room = 700 * scale
+        let hasMotto = style.showsMotto && !motto.isEmpty, high: CGFloat = hasMotto ? 470 : 390
+        let scale = min(1, bounds.width * 0.9 / 760, bounds.height * 0.94 / high)
+        let card = NSRect(x: bounds.midX - 380 * scale, y: bounds.midY - high / 2 * scale, width: 760 * scale, height: high * scale), room = 700 * scale
         let path = NSBezierPath(roundedRect: card, xRadius: 22 * scale, yRadius: 22 * scale)
         NSColor(srgbRed: 0.055, green: 0.078, blue: 0.118, alpha: 1.0).setFill()
         path.fill()
@@ -1009,6 +1041,10 @@ private final class PrivacyShieldView: NSView {
         if lockFailed { line("没能锁屏，内容仍然隐藏。请再按一次", 18, .semibold, NSColor(srgbRed: 1.0, green: 0.45, blue: 0.42, alpha: 1.0), top: 304) }
         else if style.locks { line("按下后，这台电脑会立刻锁屏", 18, .semibold, NSColor(srgbRed: 1.0, green: 0.8, blue: 0.4, alpha: 1.0), top: 304) }
         else { line("按下后，会直接显示桌面", 18, .semibold, NSColor(srgbRed: 1.0, green: 0.8, blue: 0.4, alpha: 1.0), top: 304) }
+        guard hasMotto else { return }
+        blue.withAlphaComponent(0.25).setFill()
+        NSRect(x: card.minX + 30 * scale, y: card.maxY - 362 * scale, width: room, height: max(1, scale)).fill()
+        line(motto, 26, .medium, NSColor(srgbRed: 0.55, green: 0.93, blue: 0.78, alpha: 1.0), top: 396)
     }
 }
 
@@ -1029,6 +1065,8 @@ private final class MacPrivacyShield {
     init(lock: @escaping (_ second: Bool) -> Void, isLocked: @escaping () -> Bool) { self.lock = lock; self.isLocked = isLocked }
 
     private var windows: [PrivacyShieldWindow] = []
+    private static var lastMotto: String? // main thread, like the next one
+    private(set) var motto = ""
     private(set) var windowIDs: Set<CGWindowID> = []
     private let stateLock = NSLock()
     private var activeFlag = false
@@ -1046,6 +1084,7 @@ private final class MacPrivacyShield {
             var ids = Set<CGWindowID>(), old = self.windows
             self.windows = []
             self.style = .load()
+            if old.isEmpty { self.motto = Motto.next(after: Self.lastMotto); Self.lastMotto = self.motto } // the same on every screen, until it closes
             let picture = self.style.picture
             for scr in NSScreen.screens {
                 if !old.isEmpty {
@@ -1067,7 +1106,7 @@ private final class MacPrivacyShield {
                 win.sharingType = .readOnly // Required so SCShareableContent lists this windowID for exact exclusion
                 win.backgroundColor = self.style.background
                 let view = PrivacyShieldView(frame: NSRect(origin: .zero, size: scr.frame.size))
-                view.style = self.style; view.picture = picture
+                view.style = self.style; view.picture = picture; view.motto = self.motto
                 win.contentView = view
                 win.alphaValue = 0.01 // Zero-flash: stay virtually invisible yet registered until SCContentFilter excludes it
                 win.orderFrontRegardless()
@@ -1317,6 +1356,10 @@ private final class MacHostSession: NSObject, SCStreamOutput, SCStreamDelegate {
         DispatchQueue.global(qos: .userInteractive).async { if second || !ScreenLock.lock() { injector.triggerRemoteSystemAction(0) } }
     }, isLocked: { ScreenLock.isLocked })
     private var excludedShieldWindows: [SCWindow] = []
+    private var wantsShield = false, unlockObserver: NSObjectProtocol?
+    // The privacy screen opens by itself, unless this viewer has closed it, or somebody here has ended it, before the
+    // connection was interrupted. The server remembers that.
+    var opensShield = false, onShield: ((_ on: Bool) -> Void)?
     // A viewer may open a connection for each further screen, see RemoteScreens. Those carry only pictures. Keys, the
     // mouse, sound, the clipboard and the privacy screen stay with the main one, so that everything keeps its order.
     private let ownScreen: UInt32? // nil for the main one
@@ -1359,6 +1402,7 @@ private final class MacHostSession: NSObject, SCStreamOutput, SCStreamDelegate {
     }
 
     func start() {
+        _ = privacyShield // Made here, before several threads use it.
         let lanes = channel.isEncrypted && ownScreen == nil ? (exchange(PKT_FILE), exchange(PKT_DROP)) : nil
         locked {
             guard running else { return }
@@ -1369,7 +1413,7 @@ private final class MacHostSession: NSObject, SCStreamOutput, SCStreamDelegate {
         guard alive else { return }
         if ownScreen == nil { startMain() }
         reconfigureStream(SwitchRequest())
-        if ownScreen == nil { sendPrivacyState() }
+        if ownScreen == nil { openShield() }
         sendModes()
         // A public relay carries too little for them. The viewer learns of it with the next status.
         if !isWanMode || isOwnRelay {
@@ -1387,7 +1431,11 @@ private final class MacHostSession: NSObject, SCStreamOutput, SCStreamDelegate {
         let observer = NotificationCenter.default.addObserver(forName: NSApplication.didChangeScreenParametersNotification, object: nil, queue: .main) { [weak self] _ in
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { self?.checkArrangement() }
         }
-        if !locked({ if running { screenObserver = observer }; return running }) { NotificationCenter.default.removeObserver(observer) }
+        // The privacy screen may not get up on a locked Mac. It matters as soon as the desktop shows.
+        let unlock = DistributedNotificationCenter.default().addObserver(forName: Notification.Name("com.apple.screenIsUnlocked"), object: nil, queue: .main) { [weak self] _ in self?.checkShield() }
+        if !locked({ if running { screenObserver = observer; unlockObserver = unlock }; return running }) {
+            NotificationCenter.default.removeObserver(observer); DistributedNotificationCenter.default().removeObserver(unlock)
+        }
     }
     private static func currentArrangement() -> [[Int]] {
         var ids = [CGDirectDisplayID](repeating: 0, count: 16), count: UInt32 = 0
@@ -1454,16 +1502,45 @@ private final class MacHostSession: NSObject, SCStreamOutput, SCStreamDelegate {
     }
 
     // 4: it is on, but not to be seen on every screen. 8: somebody at this Mac has ended it, and it is locked now.
-    private func sendPrivacyState(locked: Bool = false) {
+    // 16: it should have opened by itself, but is not up.
+    private func sendPrivacyState(locked: Bool = false, missing: Bool = false) {
         let active = privacyShield.isActive
-        sendPacketAsync(PKT_PRIVACY_STATE, Data([1, 1 | (active ? privacyShield.coversScreens ? 2 : 6 : 0) | (locked ? 8 : 0)]))
+        sendPacketAsync(PKT_PRIVACY_STATE, Data([1, 1 | (active ? privacyShield.coversScreens ? 2 : 6 : 0) | (locked ? 8 : 0) | (missing && !active ? 16 : 0)]))
     }
 
+    // As the viewer wants it
     private func setPrivacyShield(_ enable: Bool) {
+        locked { wantsShield = enable }
+        onShield?(enable)
         Task { [weak self] in
             guard let self = self, self.alive else { return }
             if enable { await self.raiseShield() } else { await self.lowerShield() }
             self.sendPrivacyState()
+        }
+    }
+    // By itself, right after connecting. The viewer hears of it once it is up, so that it does not ask for it as well.
+    private func openShield() {
+        guard opensShield else { sendPrivacyState(); return }
+        // Without this permission nobody could end it here, and the viewer can only look on.
+        guard Self.canEndShield else { sendPrivacyState(missing: true); return }
+        locked { wantsShield = true }
+        Task { [weak self] in
+            for attempt in 0..<3 {
+                if attempt > 0 { try? await Task.sleep(nanoseconds: 1_000_000_000) }
+                guard let self = self, self.alive, self.locked({ self.wantsShield }) else { return }
+                if !self.privacyShield.isActive { await self.raiseShield() }
+                if self.privacyShield.isActive { break }
+            }
+            self?.sendPrivacyState(missing: true)
+        }
+    }
+    private static var canEndShield: Bool { AXIsProcessTrusted() }
+    private func checkShield() {
+        guard alive, locked({ wantsShield }), !(privacyShield.isActive && privacyShield.coversScreens) else { return }
+        Task { [weak self] in
+            guard let self = self else { return }
+            await self.raiseShield()
+            self.sendPrivacyState(missing: true)
         }
     }
     private func lowerShield() async {
@@ -1479,6 +1556,8 @@ private final class MacHostSession: NSObject, SCStreamOutput, SCStreamDelegate {
                 self?.sendPrivacyState()
             }
         }, onLocalDismissed: { [weak self] in
+            self?.locked { self?.wantsShield = false }
+            self?.onShield?(false)
             Task { [weak self] in
                 guard let self = self, self.alive else { return }
                 await self.leaveOutOfCapture([])
@@ -1494,7 +1573,7 @@ private final class MacHostSession: NSObject, SCStreamOutput, SCStreamDelegate {
                 if matched.count >= ids.count { break }
             }
         }
-        if alive, !ids.isEmpty, matched.count >= ids.count, await leaveOutOfCapture(matched), alive {
+        if alive, !ids.isEmpty, matched.count >= ids.count, await leaveOutOfCapture(matched), alive, locked({ wantsShield }) {
             privacyShield.revealAndGuard()
             try? await Task.sleep(nanoseconds: 100_000_000)
         } else { await lowerShield() }
@@ -2413,11 +2492,12 @@ private final class MacHostSession: NSObject, SCStreamOutput, SCStreamDelegate {
         let owner = screens.owner
         screens = HostDisplays(mode: screens.mode, list: screens.list, owner: nil)
         excludedShieldWindows = []
-        let others = Array(sides.values), observer = screenObserver
-        sides = [:]; screenObserver = nil
+        let others = Array(sides.values), observer = screenObserver, unlock = unlockObserver
+        sides = [:]; screenObserver = nil; unlockObserver = nil
         Darwin.shutdown(fd, SHUT_RDWR)
         frameLock.unlock()
         if let observer { NotificationCenter.default.removeObserver(observer) }
+        if let unlock { DistributedNotificationCenter.default().removeObserver(unlock) }
         others.forEach { $0.stop() }
         quiet?()
         if ownScreen == nil { privacyShield.disable() }
@@ -2463,6 +2543,7 @@ final class MacHostServer {
     private var greeting = 0 // connections that have not shown the PIN yet
     private var failedAuth = 0, lockoutUntil: TimeInterval = 0
     private var activeViewer = Data(), activeAttempt: UInt32 = 0
+    private var shieldOffFor = Data() // the viewer whose connection goes on without the privacy screen
     private var chain = ControlChain()
     var chainPayload: Data { lock.lock(); defer { lock.unlock() }; return chain.payload }
     private var standbyActivity: NSObjectProtocol? = nil
@@ -2848,10 +2929,19 @@ final class MacHostServer {
         }
         self.activeSession = session
         self.activeViewer = viewer; self.activeAttempt = attempt
+        let hadOff = !viewer.isEmpty && shieldOffFor == viewer
+        if !hadOff { shieldOffFor = Data() }
         self.chain.above = above
         self.encrypted = channel.isEncrypted
         self.lock.unlock()
         session.onChain = { [weak self, weak session] ids in if let session = session { self?.update(session, above: ids) } }
+        session.opensShield = !hadOff && PrivacyStyle.load().isAutomatic
+        session.onShield = { [weak self, weak session] on in
+            guard let self = self else { return }
+            self.lock.lock()
+            if self.activeSession === session { self.shieldOffFor = on ? Data() : viewer }
+            self.lock.unlock()
+        }
         self.notifyControlled(true)
         session.start()
 
@@ -3617,7 +3707,7 @@ final class RemoteTileSession {
         sendSetConfig(0x0B, wantsPrivacy ? 1 : 0)
     }
     // The user cannot see the other screen, so says what has become of it.
-    private func showPrivacy(supported: Bool, active: Bool, covers: Bool, locked: Bool) {
+    private func showPrivacy(supported: Bool, active: Bool, covers: Bool, locked: Bool, missing: Bool) {
         let was = remotePrivacyActive, isFirst = !privacyKnown, asked = privacyAsked
         remotePrivacySupported = supported; remotePrivacyActive = active; privacyKnown = true
         if isFirst, wantsPrivacy, !active { // It ended with the connection that was lost.
@@ -3630,6 +3720,7 @@ final class RemoteTileSession {
             front.popoutController?.showNote(active ? covers ? "隐私屏已打开：对方屏幕上的内容已隐藏" : "隐私屏已打开，但没有盖住对方的全部屏幕"
                                        : locked ? "对方在本机解除了隐私屏，那台电脑已锁屏" : !asked ? "隐私屏已解除，对方屏幕上的内容现在可以看到" : wantsPrivacy ? "隐私屏没有打开，请再试一次" : "隐私屏已关闭", seconds: active && covers ? 3 : 5)
         }
+        else if missing { front.popoutController?.showNote("对方的隐私屏没能自动打开，屏幕上的内容可以看到。按 ⌃⌥P 再试一次", seconds: 6) }
         wantsPrivacy = active
     }
     func sendPing() {
@@ -4041,7 +4132,7 @@ final class RemoteTileSession {
                 let act = (payload[1] & 2) != 0
                 DispatchQueue.main.async { [weak self] in
                     guard let self = self, self.connected, self.sessionGen == gen else { return }
-                    self.showPrivacy(supported: sup, active: act, covers: payload[1] & 4 == 0, locked: payload[1] & 8 != 0)
+                    self.showPrivacy(supported: sup, active: act, covers: payload[1] & 4 == 0, locked: payload[1] & 8 != 0, missing: payload[1] & 16 != 0)
                     self.popoutController?.updateTelemetry()
                     self.controller?.refreshTileUI()
                 }
@@ -5336,15 +5427,17 @@ final class SecretField: NSSecureTextField {
 final class PrivacyForm: NSView {
     private(set) var style: PrivacyStyle
     private(set) var newPicture: Data? // not saved yet
-    private let preview = PrivacyShieldView(frame: NSRect(x: 0, y: 196, width: 460, height: 250))
+    private let preview = PrivacyShieldView(frame: NSRect(x: 0, y: 248, width: 460, height: 270))
     let title = PasteField(), text = PasteField(), keys = NSButton(), locks = NSButton(checkboxWithTitle: "解除后立刻锁屏（推荐）", target: nil, action: nil)
+    let automatic = NSButton(checkboxWithTitle: "被控制时自动打开隐私屏", target: nil, action: nil), mottos = NSButton(checkboxWithTitle: "每次打开时，随机显示一句格言", target: nil, action: nil)
     let background = NSPopUpButton(), note = NSTextField(labelWithString: "")
     private let well = NSColorWell(), pick = NSButton()
     private var recorder: Any?
 
     init(_ style: PrivacyStyle) {
         self.style = style
-        super.init(frame: NSRect(x: 0, y: 0, width: 460, height: 446))
+        super.init(frame: NSRect(x: 0, y: 0, width: 460, height: 518))
+        preview.motto = Motto.next(after: nil)
         preview.wantsLayer = true; preview.layer?.cornerRadius = 8; preview.layer?.masksToBounds = true
         addSubview(preview)
         func row(_ name: String, _ y: CGFloat, _ views: [(NSView, CGFloat, CGFloat)]) {
@@ -5352,9 +5445,12 @@ final class PrivacyForm: NSView {
             label.frame = NSRect(x: 0, y: y + 3, width: 62, height: 18); addSubview(label)
             for (view, x, width) in views { view.frame = NSRect(x: x, y: y, width: width, height: 24); addSubview(view) }
         }
-        row("标题", 160, [(title, 70, 390)]); row("说明", 130, [(text, 70, 390)])
-        row("背景", 98, [(background, 68, 110), (well, 186, 54), (pick, 184, 130)]); row("快捷键", 64, [(keys, 68, 250)])
-        locks.frame = NSRect(x: 70, y: 34, width: 390, height: 20); addSubview(locks)
+        row("标题", 212, [(title, 70, 390)]); row("说明", 182, [(text, 70, 390)])
+        row("背景", 150, [(background, 68, 110), (well, 186, 54), (pick, 184, 130)]); row("快捷键", 116, [(keys, 68, 250)])
+        for (box, y) in [(automatic, 86), (mottos, 60), (locks, 34)] as [(NSButton, CGFloat)] {
+            box.frame = NSRect(x: 70, y: y, width: 390, height: 20); addSubview(box)
+            box.target = self; box.action = #selector(changed)
+        }
         note.frame = NSRect(x: 70, y: 6, width: 390, height: 18); note.textColor = .systemRed; addSubview(note)
         for field in [title, text] {
             field.lineBreakMode = .byTruncatingTail; field.usesSingleLineMode = true
@@ -5364,7 +5460,6 @@ final class PrivacyForm: NSView {
         well.target = self; well.action = #selector(changed)
         pick.title = "选择图片…"; pick.bezelStyle = .rounded; pick.target = self; pick.action = #selector(choosePicture)
         keys.bezelStyle = .rounded; keys.target = self; keys.action = #selector(record)
-        locks.target = self; locks.action = #selector(changed)
         NSColorPanel.shared.worksWhenModal = true
         fill()
     }
@@ -5374,6 +5469,7 @@ final class PrivacyForm: NSView {
     func reset() { stopRecording(); style = PrivacyStyle(); newPicture = nil; note.stringValue = ""; fill() }
     private func fill() {
         title.stringValue = style.title; text.stringValue = style.text; locks.state = style.locks ? .on : .off
+        automatic.state = style.isAutomatic ? .on : .off; mottos.state = style.showsMotto ? .on : .off
         background.selectItem(at: style.usesPicture ? 1 : 0); well.color = style.background
         show()
     }
@@ -5385,6 +5481,7 @@ final class PrivacyForm: NSView {
     }
     @objc func changed() {
         style.title = String(title.stringValue.prefix(PrivacyStyle.maxTitle)); style.text = String(text.stringValue.prefix(PrivacyStyle.maxText))
+        style.isAutomatic = automatic.state == .on; style.showsMotto = mottos.state == .on
         style.locks = locks.state == .on; style.usesPicture = background.indexOfSelectedItem == 1
         if let c = well.color.usingColorSpace(.sRGB) {
             func part(_ value: CGFloat) -> UInt32 { UInt32((min(1, max(0, value)) * 255).rounded()) }
@@ -7055,7 +7152,7 @@ final class UnifiedAppController: NSObject, NSApplicationDelegate, NSWindowDeleg
         while true {
             let alert = NSAlert()
             alert.messageText = "本机的隐私屏"
-            alert.informativeText = "其他电脑控制这台 Mac 并开启隐私屏时，这台的屏幕会这样显示。要改另一台的，请在那台上设置。\n解除快捷键会一直显示在屏幕上。"
+            alert.informativeText = "其他电脑控制这台 Mac 时，这台的屏幕会这样显示。要改另一台的，请在那台上设置。\n解除快捷键会一直显示在屏幕上。"
             alert.addButton(withTitle: "保存"); alert.addButton(withTitle: "取消"); alert.addButton(withTitle: "恢复默认")
             alert.accessoryView = form
             let answer = alert.runModal()
